@@ -119,6 +119,30 @@ fn plan(
                     continue;
                 }
             }
+            let key = have_key(client, depot);
+            let held_rev = coming.get(*depot).copied().unwrap_or_else(|| {
+                st.have
+                    .contains_key(&key)
+                    .then(|| st.have_rev.get(&key).copied().unwrap_or(1))
+            });
+            if let Some(rev) = held_rev {
+                let local = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot));
+                if let Some(local) = local {
+                    steps.push(Step {
+                        depot: depot.to_string(),
+                        local,
+                        record: file.without_content(),
+                        want: None,
+                        gone: true,
+                        had: Some(rev),
+                        open: None,
+                        over: None,
+                        forget: false,
+                        read_denied: false,
+                    });
+                    continue;
+                }
+            }
             denied_matched = true;
             continue;
         }
@@ -810,6 +834,20 @@ write user u * //depot/noread/...\n\
         assert!(hidden.is_empty());
         let (_, denied, hidden) = plan_for(&st, "//depot/...");
         assert!(denied.is_empty() && hidden.is_empty());
+
+        // A held read-denied file is removed like the reference server's
+        // "deleted as" rows; not an operand permission warning.
+        let held_depot = "//depot/noread/held.txt";
+        st.files.insert(held_depot.into(), record());
+        let held_local = "/w/noread/held.txt";
+        st.have.insert(have_key("c", held_depot), held_local.into());
+        st.have_rev.insert(have_key("c", held_depot), 1);
+        let (steps, denied, hidden) = plan_for(&st, held_depot);
+        assert!(denied.is_empty() && hidden.is_empty());
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].gone && !steps[0].read_denied && steps[0].open.is_none());
+        assert_eq!(steps[0].had, Some(1));
+        assert_eq!(steps[0].local, held_local);
 
         // An open file whose read right is denied is refused even under -q.
         let local = "/w/noread/n.txt";

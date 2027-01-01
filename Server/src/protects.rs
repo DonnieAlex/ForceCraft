@@ -175,19 +175,21 @@ pub(super) fn rules(table: &str) -> impl Iterator<Item = (usize, Rule<'_>)> {
 pub(super) fn canonical(table: &str) -> String {
     let mut lines = Vec::new();
     for line in table.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        if line.starts_with('#') {
+        let comment = line.trim_start();
+        if comment.starts_with('#') {
             // The reference server drops a lone `#` comment row when saving,
-            // while `##` and `###` rows are kept.
-            if !line.starts_with("##") {
+            // while `##` and `###` rows are kept as written, including any
+            // trailing whitespace on the comment text.
+            if !comment.starts_with("##") {
                 continue;
             }
-            lines.push(line.to_string());
+            lines.push(comment.to_string());
             continue;
         }
+        let line = line.trim();
         let Some((rule, rest)) = split(line) else {
             lines.push(line.to_string());
             continue;
@@ -274,6 +276,11 @@ fn meet(left: &str, right: &str) -> bool {
             let (part, length) = match next {
                 '.' if text.starts_with("...") => (Part::Any, 3),
                 '*' => (Part::Star, 1),
+                '%' if text.as_bytes().get(1) == Some(&b'%')
+                    && text.as_bytes().get(2).is_some_and(u8::is_ascii_digit) =>
+                {
+                    (Part::Star, 3)
+                }
                 _ => (Part::One(next), next.len_utf8()),
             };
             parts.push(part);
@@ -361,37 +368,6 @@ fn glob_tokens(pattern: &str) -> Vec<GlobToken> {
     tokens
 }
 
-fn glob_closure(tokens: &[GlobToken], starts: impl IntoIterator<Item = usize>) -> Vec<usize> {
-    let mut seen = vec![false; tokens.len() + 1];
-    let mut queue = VecDeque::new();
-    for pos in starts {
-        if pos <= tokens.len() && !seen[pos] {
-            seen[pos] = true;
-            queue.push_back(pos);
-        }
-    }
-    while let Some(pos) = queue.pop_front() {
-        if matches!(tokens.get(pos), Some(GlobToken::Star | GlobToken::Any)) && pos + 1 <= tokens.len() && !seen[pos + 1] {
-            seen[pos + 1] = true;
-            queue.push_back(pos + 1);
-        }
-    }
-    (0..=tokens.len()).filter(|pos| seen[*pos]).collect()
-}
-
-fn glob_step(tokens: &[GlobToken], states: &[usize], ch: char) -> Vec<usize> {
-    let mut next = Vec::new();
-    for &pos in states {
-        match tokens.get(pos) {
-            Some(GlobToken::Char(expected)) if *expected == ch => next.push(pos + 1),
-            Some(GlobToken::Star) if ch != '/' => next.push(pos),
-            Some(GlobToken::Any) => next.push(pos),
-            _ => {}
-        }
-    }
-    glob_closure(tokens, next)
-}
-
 fn level_rank(level: &str) -> usize {
     match level {
         "list" => 1,
@@ -404,115 +380,303 @@ fn level_rank(level: &str) -> usize {
     }
 }
 
-fn component_index(
-    components: &mut Vec<Vec<GlobToken>>,
-    indices: &mut HashMap<Vec<GlobToken>, usize>,
-    pattern: &str,
-) -> usize {
-    let tokens = glob_tokens(pattern);
-    if let Some(index) = indices.get(&tokens) {
-        return *index;
+fn synthetic_char(patterns: &[Vec<GlobToken>]) -> char {
+    let mut used = HashSet::new();
+    for tokens in patterns {
+        for token in tokens {
+            if let GlobToken::Char(ch) = token {
+                used.insert(*ch);
+            }
+        }
     }
-    let index = components.len();
-    indices.insert(tokens.clone(), index);
-    components.push(tokens);
-    index
+    for candidate in ['q', 'z', 'x', '\u{1}', '\u{2}'] {
+        if candidate != '/' && !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    let mut code = 1u32;
+    loop {
+        if let Some(candidate) = char::from_u32(code) {
+            if candidate != '/' && !used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        code += 1;
+    }
+}
+
+fn step_intersection(
+    patterns: &[Vec<GlobToken>],
+    state: &[usize],
+    synthetic: char,
+) -> Option<(Vec<usize>, char)> {
+    let mut forced = None;
+    let mut star = false;
+    for (index, tokens) in patterns.iter().enumerate() {
+        match tokens.get(state[index]) {
+            None => return None,
+            Some(GlobToken::Char(ch)) => {
+                if let Some(previous) = forced {
+                    if previous != *ch {
+                        return None;
+                    }
+                }
+                forced = Some(*ch);
+            }
+            Some(GlobToken::Star) => star = true,
+            Some(GlobToken::Any) => {}
+        }
+    }
+    let ch = match forced {
+        Some(ch) => {
+            if star && ch == '/' {
+                return None;
+            }
+            ch
+        }
+        None => {
+            if star && synthetic == '/' {
+                return None;
+            }
+            synthetic
+        }
+    };
+    let mut next = state.to_vec();
+    for (index, tokens) in patterns.iter().enumerate() {
+        match tokens.get(state[index]) {
+            Some(GlobToken::Char(_)) => next[index] += 1,
+            Some(GlobToken::Star | GlobToken::Any) => {}
+            None => return None,
+        }
+    }
+    Some((next, ch))
+}
+
+/// A shortest concrete path matching every pattern, found by a polynomial
+/// product walk over one NFA position per pattern.
+fn intersection_witness(patterns: &[Vec<GlobToken>], synthetic: char) -> Option<String> {
+    let start = vec![0usize; patterns.len()];
+    let goal: Vec<usize> = patterns.iter().map(Vec::len).collect();
+    let mut dist: HashMap<Vec<usize>, usize> = HashMap::new();
+    let mut parent: HashMap<Vec<usize>, (Vec<usize>, Option<char>)> = HashMap::new();
+    let mut queue = VecDeque::new();
+    dist.insert(start.clone(), 0);
+    queue.push_back(start.clone());
+    while let Some(state) = queue.pop_front() {
+        let Some(&distance) = dist.get(&state) else { continue };
+        if state == goal {
+            let mut chars = Vec::new();
+            let mut at = state;
+            while at != start {
+                let (previous, ch) = parent.get(&at)?.clone();
+                if let Some(ch) = ch {
+                    chars.push(ch);
+                }
+                at = previous;
+            }
+            chars.reverse();
+            return Some(chars.into_iter().collect());
+        }
+        for (index, tokens) in patterns.iter().enumerate() {
+            if matches!(tokens.get(state[index]), Some(GlobToken::Star | GlobToken::Any))
+                && state[index] < tokens.len()
+            {
+                let mut next = state.clone();
+                next[index] += 1;
+                if distance < *dist.get(&next).unwrap_or(&usize::MAX) {
+                    dist.insert(next.clone(), distance);
+                    parent.insert(next.clone(), (state.clone(), None));
+                    queue.push_front(next);
+                }
+            }
+        }
+        let Some((next, ch)) = step_intersection(patterns, &state, synthetic) else { continue };
+        let next_distance = distance + 1;
+        if next_distance < *dist.get(&next).unwrap_or(&usize::MAX) {
+            dist.insert(next.clone(), next_distance);
+            parent.insert(next.clone(), (state.clone(), Some(ch)));
+            queue.push_back(next);
+        }
+    }
+    None
+}
+
+fn glob_instantiation(tokens: &[GlobToken], synthetic: char, mode: u8, target: usize) -> String {
+    let mut out = String::new();
+    let mut wildcard = 0usize;
+    for token in tokens {
+        match token {
+            GlobToken::Char(ch) => out.push(*ch),
+            GlobToken::Star | GlobToken::Any => {
+                let index = wildcard;
+                wildcard += 1;
+                let any = matches!(token, GlobToken::Any);
+                match mode {
+                    1 => out.push(synthetic),
+                    2 => {
+                        out.push(synthetic);
+                        if any {
+                            out.push('/');
+                            out.push(synthetic);
+                        }
+                    }
+                    3 if index == target => out.push(synthetic),
+                    4 if index == target => {
+                        out.push(synthetic);
+                        if any {
+                            out.push('/');
+                            out.push(synthetic);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pattern_variants(tokens: &[GlobToken], synthetic: char) -> Vec<String> {
+    let mut variants = Vec::new();
+    for mode in [0u8, 1, 2] {
+        variants.push(glob_instantiation(tokens, synthetic, mode, usize::MAX));
+    }
+    let wildcards = tokens
+        .iter()
+        .filter(|token| matches!(token, GlobToken::Star | GlobToken::Any))
+        .count();
+    for target in 0..wildcards {
+        variants.push(glob_instantiation(tokens, synthetic, 3, target));
+        variants.push(glob_instantiation(tokens, synthetic, 4, target));
+    }
+    variants
+}
+
+fn witness_variants(base: &str, synthetic: char) -> Vec<String> {
+    let mut variants = vec![base.to_string()];
+    let chars: Vec<char> = base.chars().collect();
+    let slash_synthetic = format!("/{synthetic}");
+    let synthetic_text = synthetic.to_string();
+    for at in 0..=chars.len() {
+        let mut next = String::new();
+        next.extend(chars.iter().take(at).copied());
+        next.push_str(&synthetic_text);
+        next.extend(chars.iter().skip(at).copied());
+        variants.push(next);
+        let mut next = String::new();
+        next.extend(chars.iter().take(at).copied());
+        next.push_str(&slash_synthetic);
+        next.extend(chars.iter().skip(at).copied());
+        variants.push(next);
+    }
+    if base.ends_with('/') {
+        variants.push(format!("{base}{synthetic}"));
+        variants.push(format!("{base}{synthetic}/{synthetic}"));
+    } else {
+        variants.push(format!("{base}/{synthetic}"));
+        variants.push(format!("{base}/{synthetic}/{synthetic}"));
+    }
+    variants
+}
+
+fn evaluate_candidate(
+    active: &[&Rule],
+    required: &[&str],
+    path: &str,
+    seen: &mut HashSet<String>,
+) -> Option<&'static str> {
+    if !seen.insert(path.to_string()) {
+        return None;
+    }
+    if !required.iter().all(|pattern| depot_matches_strict(pattern, path)) {
+        return None;
+    }
+    let mut access = Access::default();
+    for rule in active {
+        access.apply(rule, path);
+    }
+    Some(access.level())
 }
 
 /// The highest effective level over paths that match every required pattern.
-/// All matching rules are walked in table order for each path; the regular
-/// path patterns are explored as a finite product automaton so exclusions and
-/// right denials are evaluated per concrete path instead of on the patterns.
+/// Candidate witnesses come from each pattern intersection and bounded shape
+/// variants; every candidate is evaluated by walking all matching rules in
+/// table order, so exclusions and rights are still path-scoped without an
+/// exponential product automaton.
 fn best_access_level(
     rules: &[(usize, Rule)],
     host: &str,
     required: &[&str],
 ) -> Option<&'static str> {
-    let mut components: Vec<Vec<GlobToken>> = Vec::new();
-    let mut indices: HashMap<Vec<GlobToken>, usize> = HashMap::new();
-    let required_components: Vec<usize> = required
+    let active: Vec<&Rule> = rules
         .iter()
-        .map(|pattern| component_index(&mut components, &mut indices, pattern))
+        .filter(|(_, rule)| {
+            host_matches(rule.host, host) && required.iter().all(|pattern| meet(rule.path, pattern))
+        })
+        .map(|(_, rule)| rule)
         .collect();
-    let mut rule_entries: Vec<(&Rule, usize)> = Vec::new();
-    for (_, rule) in rules {
-        if !host_matches(rule.host, host) {
-            continue;
-        }
-        if !required.iter().all(|pattern| meet(rule.path, pattern)) {
-            continue;
-        }
-        let component = component_index(&mut components, &mut indices, rule.path);
-        rule_entries.push((rule, component));
+    if active.is_empty() {
+        return Some("none");
     }
-    let mut required_mask = vec![false; components.len()];
-    for index in &required_components {
-        required_mask[*index] = true;
-    }
-    let mut literal = HashSet::new();
-    for component in &components {
-        for token in component {
-            if let GlobToken::Char(ch) = token {
-                literal.insert(*ch);
-            }
+    let mut upper = Access::default();
+    for rule in &active {
+        let (mode, legacy) = match rule.mode.strip_prefix('-') {
+            Some(mode) => (mode, true),
+            None => (rule.mode, false),
+        };
+        if !rule.exclude && !legacy && mode != "none" && !mode.starts_with('=') {
+            upper.grant(mode);
         }
     }
-    let mut alphabet: Vec<char> = literal.iter().copied().collect();
-    alphabet.sort_unstable();
-    if !literal.contains(&'/') {
-        alphabet.push('/');
+    let upper_rank = level_rank(upper.level());
+    let required_tokens: Vec<Vec<GlobToken>> = required.iter().map(|pattern| glob_tokens(pattern)).collect();
+    let mut all_tokens = required_tokens.clone();
+    for rule in &active {
+        all_tokens.push(glob_tokens(rule.path));
     }
-    let mut other = '\u{0}';
-    while literal.contains(&other) || other == '/' {
-        other = char::from_u32(other as u32 + 1).unwrap_or('\u{10FFFF}');
-    }
-    alphabet.push(other);
-    alphabet.dedup();
-
-    let start: Vec<Vec<usize>> = components.iter().map(|tokens| glob_closure(tokens, [0])).collect();
-    let mut visited: HashSet<Vec<Vec<usize>>> = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(start.clone());
-    queue.push_back(start);
+    let synthetic = synthetic_char(&all_tokens);
+    let mut seen = HashSet::new();
     let mut best: Option<&'static str> = None;
     let mut best_rank = 0usize;
-    while let Some(state) = queue.pop_front() {
-        if required_components
-            .iter()
-            .all(|index| state[*index].contains(&components[*index].len()))
-        {
-            let mut access = Access::default();
-            for (rule, component) in &rule_entries {
-                let matched = state[*component].contains(&components[*component].len());
-                access.apply_matched(rule, matched);
-            }
-            let level = access.level();
-            let rank = level_rank(level);
-            if best.is_none() || rank > best_rank {
-                best = Some(level);
-                best_rank = rank;
-            }
-        }
-        for &ch in &alphabet {
-            let mut next = Vec::with_capacity(components.len());
-            let mut alive = true;
-            for (index, tokens) in components.iter().enumerate() {
-                let stepped = glob_step(tokens, &state[index], ch);
-                if required_mask[index] && stepped.is_empty() {
-                    alive = false;
-                    break;
+    macro_rules! check {
+        ($path:expr) => {{
+            if let Some(level) = evaluate_candidate(&active, required, $path, &mut seen) {
+                let rank = level_rank(level);
+                if best.is_none() || rank > best_rank {
+                    best = Some(level);
+                    best_rank = rank;
                 }
-                next.push(stepped);
+                if best_rank >= upper_rank {
+                    return best;
+                }
             }
-            if !alive {
-                continue;
-            }
-            if visited.insert(next.clone()) {
-                queue.push_back(next);
+        }};
+    }
+    for tokens in &required_tokens {
+        for variant in pattern_variants(tokens, synthetic) {
+            check!(variant.as_str());
+        }
+    }
+    if let Some(base) = intersection_witness(&required_tokens, synthetic) {
+        for variant in witness_variants(&base, synthetic) {
+            check!(variant.as_str());
+        }
+    }
+    let mut seen_rules = HashSet::new();
+    for rule in &active {
+        let tokens = glob_tokens(rule.path);
+        if !seen_rules.insert(tokens.clone()) {
+            continue;
+        }
+        let mut patterns = required_tokens.clone();
+        patterns.push(tokens);
+        if let Some(base) = intersection_witness(&patterns, synthetic) {
+            for variant in witness_variants(&base, synthetic) {
+                check!(variant.as_str());
             }
         }
     }
-    best
+    best.or(Some("none"))
 }
 
 /// Whether the rules give any effective access on a path matching both
@@ -747,12 +911,27 @@ pub(super) fn answer(
             say(stream, &refusal, &[], &[])?;
         } else {
             let path = spec.rsplit_once('#').map_or(spec.as_str(), |(path, _)| path);
-            let has_spec_depot = state
-                .read_ok()
-                .depots
-                .values()
-                .any(|depot| depot.kind == "spec");
-            if !path.starts_with("//") || !has_spec_depot {
+            let in_spec_depot = {
+                let st = state.read_ok();
+                let mut accepted = false;
+                if let Some(rest) = path.strip_prefix("//") {
+                    if let Some(name) = rest.split('/').next() {
+                        if let Some(depot) = stored_get(&st.depots, name).filter(|depot| depot.kind == "spec") {
+                            let map = depot.map.trim().trim_start_matches("//");
+                            accepted = if map.is_empty() {
+                                true
+                            } else {
+                                let prefix = map.strip_suffix("...").unwrap_or(map).trim_end_matches('/');
+                                prefix.is_empty()
+                                    || (rest.starts_with(prefix)
+                                        && rest.as_bytes().get(prefix.len()).is_none_or(|byte| *byte == b'/'))
+                            };
+                        }
+                    }
+                }
+                accepted
+            };
+            if !path.starts_with("//") || !in_spec_depot {
                 send_message_line(
                     stream,
                     "822155366",
@@ -960,6 +1139,9 @@ mod tests {
             ("//d/.../x", "//d/x", false),
             ("//d/x/...", "//d/y/...", false),
             ("//d/é...", "//d/*é", true),
+            ("//depot/w/%%1/x", "//depot/w/a/x", true),
+            ("//depot/w/%%1/x", "//depot/w//x", true),
+            ("//depot/w/%%1/x", "//depot/w/a/b/x", false),
         ] {
             assert_eq!(meet(left, right), expected, "{left} {right}");
             assert_eq!(meet(right, left), expected, "{right} {left}");
@@ -1076,10 +1258,10 @@ mod tests {
 
     #[test]
     fn quoted_table_values_are_canonicalised() {
-        let input = "super user super * //...\n# single\n#no-space\n## note\n### triple\nwrite user \"v\" * \"//depot/a b.txt\" ## why\nlist group \"g h\" \"10.0.0.1, 127.*\" \"-//depot/c d\"\n\nread user v * \"//depot/plain.txt\"";
+        let input = "super user super * //...\n# single\n#no-space\n## note\n## trailing   \n### triple\nwrite user \"v\" * \"//depot/a b.txt\" ## why\nlist group \"g h\" \"10.0.0.1, 127.*\" \"-//depot/c d\"\n\nread user v * \"//depot/plain.txt\"";
         assert_eq!(
             canonical(input),
-            "super user super * //...\n## note\n### triple\nwrite user v * \"//depot/a b.txt\"\t## why\nlist group g_h 10.0.0.1,_127.* \"-//depot/c d\"\nread user v * //depot/plain.txt"
+            "super user super * //...\n## note\n## trailing   \n### triple\nwrite user v * \"//depot/a b.txt\"\t## why\nlist group g_h 10.0.0.1,_127.* \"-//depot/c d\"\nread user v * //depot/plain.txt"
         );
         let parsed: Vec<String> = rules(&canonical(input))
             .map(|(_, rule)| format!("{} {} {} {} {} {}", rule.mode, rule.group, rule.who, rule.host, rule.exclude, rule.path))
@@ -1145,6 +1327,16 @@ mod tests {
             DepotRecord {
                 name: "spec".to_string(),
                 kind: "spec".to_string(),
+                map: "spec/...".to_string(),
+                ..Default::default()
+            },
+        );
+        st.depots.insert(
+            "depot".to_string(),
+            DepotRecord {
+                name: "depot".to_string(),
+                kind: "local".to_string(),
+                map: "depot/...".to_string(),
                 ..Default::default()
             },
         );
@@ -1165,6 +1357,9 @@ mod tests {
         };
         for (spec, want) in [
             ("//spec/1#1", "554768782"),
+            ("//spec/a/b#1", "554768782"),
+            ("//depot/1#1", "822155366"),
+            ("//other/1#1", "822155366"),
             ("//spec/...#1", "822155275"),
             ("//spec/*#1", "822155275"),
             ("//spec/a...b#1", "822155275"),
@@ -1260,5 +1455,38 @@ owner user plain * //depot/owner/...\n";
         ] {
             assert_eq!(protects_answer(table, who, args), want, "{who} {args}");
         }
+    }
+
+    #[test]
+    fn numbered_wildcards_match_rows_and_own_m() {
+        let table = "super user super * //...\nwrite user plain * //depot/w/%%1/x\n";
+        for (args, want) in [
+            ("//depot/w/a/x", "write//depot/w/%%1/x"),
+            ("//depot/w/a0/x", "write//depot/w/%%1/x"),
+            ("-m //depot/w/a/x", "write"),
+            ("-M //depot/w/a/x", "write"),
+            ("//depot/w/a/b/x", ""),
+        ] {
+            assert_eq!(protects_answer(table, "plain", args), want, "{args}");
+        }
+    }
+
+    #[test]
+    fn overlapping_wildcards_stay_fast_and_return_reference_results() {
+        let mut table = "super user super * //...\n".to_string();
+        let mut rows = Vec::new();
+        for index in 0..30 {
+            let path = format!("//depot/a*{index}*");
+            table.push_str(&format!("write user plain * {path}\n"));
+            rows.push(format!("write{path}"));
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(protects_answer(&table, "plain", "-M //depot/..."), "write");
+        assert_eq!(protects_answer(&table, "plain", "//depot/..."), rows.join(" "));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "wildcard protects evaluation took {:?}",
+            started.elapsed()
+        );
     }
 }

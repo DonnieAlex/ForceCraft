@@ -18,17 +18,18 @@ Residuals left outside this issue's owned regions or deliberately bounded:
   revert with the command-level permission error here, while the reference
   server reverts it. Diff of an open or read-denied file also remains
   handler-specific.
-- Sync of a wildcard read-denied operand whose files are already in the
-  workspace still reports the operand-level permission warning here, while
-  the reference server emits deletion rows for those already-held files in
-  that setup. A fresh workspace wildcard and the exact, open-file and quiet
-  paths match the operand warning / open-file refusal wording.
 - Historical protect-spec snapshots are not persisted in a spec depot. The
   -s option validates its argument, including wildcard, dot, empty-component
-  and leading `./` forms, checks for a configured spec depot, and matches the
-  reference errors and missing-file warning, but a valid spec revision always
-  resolves to "no file(s) at that revision." rather than replaying an old
-  table.
+  and leading `./` forms, requires the first path component to name a
+  configured spec depot under its map, and matches the reference errors and
+  missing-file warning, but a valid spec revision always resolves to
+  "no file(s) at that revision." rather than replaying an old table.
+- Wildcard protection evaluation uses bounded concrete candidate witnesses
+  from pattern intersections and shape variants rather than enumerating every
+  path language word; the tested wildcard matrices (including 30 overlapping
+  `//depot/a*N*` rules, exclusions, rights and missing paths) match the
+  reference server with bounded work, and no exponential product traversal is
+  used.
 - Stream protection lines and the streamspec configurable are not implemented.
   -S and -A are accepted with the reference conflict rules; -S returns no
   rows and -A returns the file rows for tables without stream lines.
@@ -39,17 +40,32 @@ Residuals left outside this issue's owned regions or deliberately bounded:
 
 Decisions:
 - The protections table is canonicalised when saved (quotes, spaces in
-  non-path fields, `##`/`###` comment rows kept and single-`#` rows dropped),
-  matching the reference protect form while keeping the server's own form
-  header prose.
-- Own wildcard `protects -M`/`-m` evaluates paths covered by the pattern in
-  table order, including exclusions and rights; own non-super file queries
-  omit rows without effective access, while fileless and super `-a`/`-u other`
-  queries keep raw rows.
-- Lock now orders visibility, open membership and write permission, reporting
-  285219095 for an open write-denied file; wildcard hidden/read-denied operand
-  warnings carry the typed operand in files, print, sync, edit, delete, add,
-  lock, unlock and sizes.
+  non-path fields, `##`/`###` comment rows kept with trailing spaces
+  preserved and single-`#` rows dropped), matching the reference protect form
+  while keeping the server's own form header prose; `spec_field` preserves
+  trailing spaces on kept comment rows through `protect -o`.
+- Own wildcard `protects -M`/`-m` evaluates bounded path-intersection witness
+  candidates in table order, including exclusions and rights; `%%N` numbered
+  wildcards tokenize like `*` in `meet`, rows and own `-m`. Own non-super file
+  queries omit rows without effective access, while fileless and super
+  `-a`/`-u other` queries keep raw rows.
+- Lock orders visibility, open membership and write permission, reporting
+  285219095 for an open write-denied file; relative hidden operands are
+  filtered out of open membership and reported as typed not-opened warnings
+  without touching open records, while absolute hidden operands keep the
+  protected-namespace warning.
+- Relative operand warnings retain the typed path through listing resolution
+  and edit/delete held expansion (including the `fcc` client route).
+  `add` wildcard visible open-denied existing files report concrete
+  `can't add existing file`, and missing open-denied wildcard operands report
+  operand-level permission warnings; `sizes` with no operands returns the
+  reference usage/missing-argument error at exit status 1.
+- Sync now treats held read-denied files as reference deletion steps
+  (`deleted as <local>`) for exact and wildcard operands, while open
+  read-denied files retain the open-file refusal (including under `-q`) and
+  unheld read-denied operands keep the operand permission warning.
+- Wildcard hidden/read-denied operand warnings carry the typed operand in
+  files, print, sync, edit, delete, add, lock, unlock and sizes.
 - Rights are tracked as capabilities in table order: a later grant restores
   the rights it includes; a later exclusion removes them. =write reduces the
   reported level to open; =read and =open keep the level and remove only their

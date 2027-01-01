@@ -4,41 +4,48 @@ not for production or important data.
 
 Targeted and full server tests (release test profile not required):
   cargo test --locked -p forcecraft protects::tests
-    -> 9 passed, 0 failed (rows/quotes/comments; pattern meeting; unreadable
-       table refusal; sees rules about self and -m/-M/-S/-A/-s options;
-       quoted canonical form including comment rules; right order/capabilities;
-       spec depot source; wildcard multi-path -m/-M; own file-query row
-       filtering; spec wildcard and dot-form validation)
+    -> 11 passed, 0 failed (rows/quotes/comments including trailing comment
+       spaces; pattern meeting including %%N; unreadable table refusal; sees
+       rules about self and -m/-M/-S/-A/-s options; quoted canonical form;
+       right order/capabilities; spec depot source with non-spec path refusal;
+       wildcard multi-path -m/-M; own file-query row filtering; spec wildcard
+       and dot-form validation; numbered wildcard rows/-m; 30 overlapping
+       wildcard rules bounded performance)
   cargo test --locked -p forcecraft security_tests::
-    -> 41 passed, 0 failed (includes host CIDR/comma/proxy/mapped tests,
+    -> 42 passed, 0 failed (includes host CIDR/comma/proxy/mapped tests,
        right-denial/open/write tests, hidden/visible helper tests,
-       command-level gate tests, workspace-owner precondition test, and
-       sizes summary/missing/hidden operand tests)
+       command-level gate tests, workspace-owner precondition test, sizes
+       summary/missing/hidden and no-operand usage tests, and protection form
+       trailing-comment test)
   cargo test --locked -p forcecraft lock_enforcement_tests
-    -> 19 passed, 0 failed (includes lock visibility/open/write ordering,
-       unopened/missing/open-denied cases, and typed wildcard hidden warnings
-       in edit/delete/add)
+    -> 21 passed, 0 failed (includes lock visibility/open/write ordering,
+       unopened/missing/open-denied cases, relative hidden open-record
+       lock/unlock, typed relative warnings for files/print/edit/delete on
+       both client paths, wildcard hidden/read-denied warnings in
+       edit/delete/add, and add wildcard open-denied/missing cases)
   cargo test --locked -p forcecraft sync::tests
-    -> 2 passed, 0 failed (includes wildcard hidden/read-denied warnings and
-       the -q open read-denied refusal)
+    -> 2 passed, 0 failed (includes wildcard hidden/read-denied warnings,
+       exact held read-denied deletion step, and the -q open read-denied
+       refusal)
   cargo test --locked -p forcecraft pick::tests
     -> 4 passed, 0 failed (includes typed hidden/read-denied warning operands)
   cargo test --locked -p forcecraft
     -> lib 260 passed, 0 failed
-       bin 719 passed, 0 failed, 1 ignored
+       bin 724 passed, 0 failed, 1 ignored
        replication_forward 23 passed, 0 failed
        server_cli 5 passed, 0 failed
-       total 1007 passed, 0 failed, 1 ignored
-  (merged branch head on current master 0ccab7b, including #744 shelf,
-   #741 structured-answer field completion and #743 changelist parity)
+       total 1012 passed, 0 failed, 1 ignored
+  (blind-review follow-up head on current master 0ccab7b, including #744
+   shelf, #741 structured-answer field completion and #743 changelist parity)
 
 Server parity after merging current master (0ccab7b):
   P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
   P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
-  SERVER_BIN=target/release/forcecraft \
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/fc-wt-751/target/release/forcecraft \
+  PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-751-work \
   scripts/parity-server.sh --keep --timeout 20
     -> 349 passed, 0 failed, 6 known differences, 355 total (exit 0)
-       kept sandbox /tmp/forcecraft-parity-server.Y6ctzq
+       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.vHlc5G
   The active known list matches master's 6 labels: 2 delete, 1 disk revert,
   2 merge and 1 end label; #751 removes none.
 

@@ -1399,6 +1399,9 @@ struct ViewCtx {
 thread_local! {
     static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
     static CLIENT_HOST: RefCell<String> = RefCell::new(String::new());
+    /// Original typed listing operands paired with the depot paths rewritten
+    /// for matching, so warnings still name the operand as typed.
+    static TYPED_LISTING_OPERANDS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// Whether this connection is another program than ours.
     static FOREIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Commit channel for a durable flush before `release`.
@@ -16451,6 +16454,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
         refresh_view_ctx(state, &client, &cwd);
         set_case_insensitive_mode(state.read_ok().case_insensitive);
         split_max(&mut msg);
+        TYPED_LISTING_OPERANDS.with(|operands| operands.borrow_mut().clear());
         if !pick::answers(&msg) {
             resolve_listing_operands(&fname, &cwd, &mut msg);
         }
@@ -18726,7 +18730,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     let table = stored;
                     let body = table
                         .lines()
-                        .map(|l| format!("\t{}", l.trim()))
+                        .map(|line| {
+                            let trimmed_start = line.trim_start();
+                            if trimmed_start.starts_with("##") {
+                                format!("\t{trimmed_start}")
+                            } else {
+                                format!("\t{}", line.trim())
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     let time = if time > 0 {
@@ -19104,25 +19115,54 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut files = file_operands(&args, &["-t", "-c"]);
                 let mut kept = Vec::new();
                 for arg in files.drain(..) {
-                    if is_pattern(&arg) {
+                    if is_pattern(&arg) && arg.starts_with("//") {
                         let pattern = depot_for(&cwd, &arg);
-                        let (hidden, visible) = {
+                        let (hidden, visible, openable, visible_depots) = {
                             let st = state.read_ok();
-                            let (mut hidden, mut visible) = (false, false);
+                            let (mut hidden, mut visible, mut openable) = (false, false, false);
+                            let mut visible_depots = Vec::new();
                             for depot in st.files.keys() {
-                                if depot_matches(&pattern, depot) {
-                                    if has_list_access(&st, &user, depot) {
-                                        visible = true;
-                                    } else {
-                                        hidden = true;
+                                if !depot_matches(&pattern, depot) {
+                                    continue;
+                                }
+                                if has_list_access(&st, &user, depot) {
+                                    visible = true;
+                                    visible_depots.push(depot.clone());
+                                    if has_open_access(&st, &user, depot) {
+                                        openable = true;
                                     }
+                                } else {
+                                    hidden = true;
                                 }
                             }
-                            (hidden, visible)
+                            visible_depots.sort();
+                            (hidden, visible, openable, visible_depots)
                         };
                         if hidden && !visible {
                             send_hidden_path(&mut stream, &arg)?;
                             continue;
+                        }
+                        if visible && !openable {
+                            let refused = if is_foreign(&prog) { "301996326" } else { "805379477" };
+                            for depot in visible_depots {
+                                send_message_line(
+                                    &mut stream,
+                                    refused,
+                                    "%depotFile% - can't add existing file",
+                                    &[("depotFile", &depot)],
+                                )?;
+                            }
+                            continue;
+                        }
+                        if !visible {
+                            let allowed = {
+                                let st = state.read_ok();
+                                has_open_access(&st, &user, &pattern)
+                            };
+                            if !allowed {
+                                send_file_permission_denied(&mut stream, &arg)?;
+                                continue;
+                            }
                         }
                     }
                     kept.push(arg);
@@ -19399,7 +19439,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     None => String::new(),
                 };
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
-                let mut files = Vec::new();
+                let mut files: Vec<(String, String)> = Vec::new();
                 for arg in file_operands(&args, &["-t", "-c"]) {
                     let operand_pattern = depot_for(&cwd, &arg);
                     if is_pattern(&arg) {
@@ -19442,14 +19482,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             if arg.starts_with("//") {
                                 send_hidden_path(&mut stream, &arg)?;
                             } else {
-                                files.push(arg);
+                                files.push((arg.clone(), arg));
                             }
                             continue;
                         }
                     }
                     let named = is_foreign(&prog) && !args.iter().any(|a| *a == b"-v".as_slice());
                     if !is_pattern(&arg) && !named {
-                        files.push(arg);
+                        files.push((arg.clone(), arg));
                         continue;
                     }
                     // Only files the workspace has, or has open.
@@ -19467,9 +19507,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let text = "[%argc% - file(s)|File(s)] not on client.";
                         send_message_line(&mut stream, "554768760", text, &[("argc", &arg)])?;
                     } else if held.is_empty() {
-                        files.push(arg);
+                        files.push((arg.clone(), arg.clone()));
                     }
-                    files.extend(held);
+                    let patterned = is_pattern(&arg);
+                    files.extend(held.into_iter().map(|depot| {
+                        let display = if patterned { depot.clone() } else { arg.clone() };
+                        (depot, display)
+                    }));
                 }
                 let change = match open_change(&state.read_ok(), &args, &user, &client) {
                     Ok(change) => change,
@@ -19479,11 +19523,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                 };
                 opening = 0;
-                for arg in files {
+                for (arg, display) in files {
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
                 if !in_view {
                     let root = VIEW_CTX.with(|v| v.borrow().root.clone());
-                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
+                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &display), ("root", &root)])?;
                     continue;
                 }
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
@@ -19502,11 +19546,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     )
                 };
                 if hidden {
-                    send_hidden_path(&mut stream, &arg)?;
+                    send_hidden_path(&mut stream, &display)?;
                     continue;
                 }
                 if !allowed {
-                    send_file_permission_denied(&mut stream, &arg)?;
+                    send_file_permission_denied(&mut stream, &display)?;
                     continue;
                 }
                 if !target_exists {
@@ -22805,12 +22849,24 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 for arg in paths {
                     if !is_pattern(&arg) {
                         let depot = depot_for(&cwd, &arg);
-                        let hidden = {
+                        let (hidden, visible) = {
                             let st = state.read_ok();
-                            arg.starts_with("//") && hidden_path(&st, &user, &depot)
+                            (
+                                arg.starts_with("//") && hidden_path(&st, &user, &depot),
+                                has_list_access(&st, &user, &depot),
+                            )
                         };
                         if hidden {
                             send_hidden_path(&mut stream, &arg)?;
+                            continue;
+                        }
+                        if !visible {
+                            send_message_line(
+                                &mut stream,
+                                "554768766",
+                                "[%argc% - file(s)|File(s)] not opened on this client.",
+                                &[("argc", &arg)],
+                            )?;
                             continue;
                         }
                         files.push((local_for(&cwd, &arg), depot, arg));
@@ -22842,16 +22898,21 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let st = state.read_ok();
                         let (open, missed) =
                             opened_by_operands(&st, &client, &cwd, std::slice::from_ref(&arg), None);
-                        if arg.starts_with("//") {
-                            let open: Vec<OpenedFile> = open
-                                .into_iter()
-                                .filter(|o| has_list_access(&st, &user, &o.depot_file))
-                                .collect();
-                            (open, missed)
-                        } else {
-                            (open, missed)
-                        }
+                        let open: Vec<OpenedFile> = open
+                            .into_iter()
+                            .filter(|o| has_list_access(&st, &user, &o.depot_file))
+                            .collect();
+                        (open, missed)
                     };
+                    if !arg.starts_with("//") && open.is_empty() {
+                        send_message_line(
+                            &mut stream,
+                            "554768766",
+                            "[%argc% - file(s)|File(s)] not opened on this client.",
+                            &[("argc", &arg)],
+                        )?;
+                        continue;
+                    }
                     files.extend(open.into_iter().map(|o| (o.local_file, o.depot_file, arg.clone())));
                     for path in missed {
                         let text = "[%argc% - file(s)|File(s)] not opened on this client.";
@@ -34390,10 +34451,24 @@ fn resolve_listing_operands(func: &str, cwd: &str, msg: &mut Message) {
         }
         if let Ok(arg) = std::str::from_utf8(value) {
             if arg.contains('/') && !arg.starts_with(['-', '@']) {
-                *value = depot_for(cwd, arg).into_bytes();
+                let resolved = depot_for(cwd, arg);
+                TYPED_LISTING_OPERANDS
+                    .with(|operands| operands.borrow_mut().push((resolved.clone(), arg.to_string())));
+                *value = resolved.into_bytes();
             }
         }
     }
+}
+
+fn typed_listing_operand(resolved: &str) -> String {
+    TYPED_LISTING_OPERANDS.with(|operands| {
+        operands
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(path, _)| path == resolved)
+            .map_or_else(|| resolved.to_string(), |(_, typed)| typed.clone())
+    })
 }
 
 /// The value following a `-x` flag, as text.
@@ -36348,7 +36423,7 @@ fn send_files(
                         hidden = true;
                     }
                 }
-                (hidden && !visible).then(|| (FileWarning::Hidden, pattern.clone()))
+                (hidden && !visible).then(|| (FileWarning::Hidden, typed_listing_operand(pattern)))
             })
             .collect()
     };
@@ -37248,6 +37323,8 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
                     }
                 } else if text && next.starts_with('\t') {
                     parts.push(next[1..].to_string());
+                } else if key == "Protections" && (next.starts_with('\t') || next.starts_with("    ")) {
+                    parts.push(next.trim_start_matches(['\t', ' ']).to_string());
                 } else if next.starts_with('\t') || next.starts_with("    ") {
                     parts.push(next.trim().to_string());
                 } else {
@@ -39046,9 +39123,9 @@ fn send_print_store(
             if readable_flags[index] {
                 None
             } else if denied_flags[index] {
-                Some((FileWarning::Denied, pattern.clone()))
+                Some((FileWarning::Denied, typed_listing_operand(pattern)))
             } else if hidden_flags[index] {
-                Some((FileWarning::Hidden, pattern.clone()))
+                Some((FileWarning::Hidden, typed_listing_operand(pattern)))
             } else {
                 None
             }
@@ -41364,9 +41441,9 @@ fn print_operand_warnings(
             if readable {
                 None
             } else if denied {
-                Some((FileWarning::Denied, pattern.clone()))
+                Some((FileWarning::Denied, typed_listing_operand(pattern)))
             } else if hidden {
-                Some((FileWarning::Hidden, pattern.clone()))
+                Some((FileWarning::Hidden, typed_listing_operand(pattern)))
             } else {
                 None
             }
@@ -42202,9 +42279,32 @@ fn send_sizes_at(
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let summary = args.iter().any(|a| a == "-s");
-    let mut patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let mut patterns: Vec<String> = Vec::new();
+    let mut at = 0usize;
+    while at < args.len() {
+        let arg = &args[at];
+        if arg == "-b" || arg == "-m" {
+            at += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            patterns.push(arg.clone());
+        }
+        at += 1;
+    }
     if patterns.is_empty() {
-        patterns.push(String::new());
+        let mut usage = Message::new();
+        usage
+            .put("code0", "805372935")
+            .put("fmt0", "Missing/wrong number of arguments.")
+            .put("code1", "805379413")
+            .put(
+                "fmt1",
+                "Usage: %'sizes [ -a ] [ -s | -z ] [ -b blocksize ] [ -h | -H ] [ -m max ] [ [--ignore-changeview] -S | -U | -A ] files...'%",
+            )
+            .put("func", "client-Message");
+        send(stream, &usage)?;
+        return send_release(stream);
     }
     for typed in patterns {
         let pattern = if cwd.is_empty() {
@@ -43232,9 +43332,20 @@ list user alice * -//depot/hidden/...\n"
                 .to_string();
             state.files.insert("//depot/noopen.txt".into(), file_record("text", "one"));
             state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+            std::fs::create_dir_all(format!("{ws1}/hidden")).unwrap();
+            std::fs::write(format!("{ws1}/hidden/h.txt"), "one").unwrap();
+            state.have.insert(have_key("ws1", "//depot/hidden/h.txt"), format!("{ws1}/hidden/h.txt"));
+            state.have_rev.insert(have_key("ws1", "//depot/hidden/h.txt"), 1);
             state
                 .opened
                 .open(opened_record("//depot/noopen.txt", "ws1", &format!("{ws1}/noopen.txt"), false, "text"));
+            state.opened.open(opened_record(
+                "//depot/hidden/h.txt",
+                "ws1",
+                &format!("{ws1}/hidden/h.txt"),
+                false,
+                "text",
+            ));
         });
         let lock = |args: &[&str]| {
             let mut request = message("user-lock", "alice", "ws1", &fixture.ws1);
@@ -43257,8 +43368,105 @@ list user alice * -//depot/hidden/...\n"
         assert!(saw(&frames, "//depot/hidden/... - protected namespace - access denied."));
         let frames = lock(&["//depot/hidden/h.txt"]);
         assert!(saw(&frames, "//depot/hidden/h.txt - protected namespace - access denied."));
+        for (func, arg) in [
+            ("user-lock", "hidden/h.txt"),
+            ("user-lock", "hidden/..."),
+            ("user-unlock", "hidden/h.txt"),
+            ("user-unlock", "hidden/..."),
+        ] {
+            let mut request = message(func, "alice", "ws1", &fixture.ws1);
+            request.put("", arg);
+            let frames = run(&fixture.root_s, &fixture.state, &[request]);
+            let text = frame_text(&frames);
+            assert!(text.contains(arg) && text.contains("not opened on this client"), "{func} {arg}: {text}");
+            assert!(!text.contains("protected namespace"), "{func} {arg}: {text}");
+            assert!(!text.contains("no permission to lock file"), "{func} {arg}: {text}");
+            assert!(!text.contains("already unlocked"), "{func} {arg}: {text}");
+        }
         let st = fixture.state.read_ok();
         assert!(!st.opened.values().any(|entry| entry.locked));
+        assert!(st
+            .opened
+            .values()
+            .any(|entry| entry.depot_file == "//depot/hidden/h.txt" && !entry.locked));
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn relative_operand_warnings_keep_the_typed_path() {
+        let fixture = fixture("relative-typed-warnings", |state, ws1, _| {
+            state.protects = "super user root * //...\n\
+write user alice * //...\n\
+list user alice * -//depot/hidden/...\n\
+=open user alice * -//depot/noopen/...\n"
+                .to_string();
+            for depot in ["//depot/hidden/h.txt", "//depot/noopen/no.txt"] {
+                state.files.insert(depot.into(), file_record("text", "one"));
+                let relative = depot.strip_prefix("//depot/").unwrap();
+                let local = format!("{ws1}/{relative}");
+                let parent = std::path::Path::new(&local).parent().unwrap();
+                std::fs::create_dir_all(parent).unwrap();
+                std::fs::write(&local, "one").unwrap();
+                state.have.insert(have_key("ws1", depot), local.clone());
+                state.have_rev.insert(have_key("ws1", depot), 1);
+            }
+        });
+        for foreign in [false, true] {
+            for (func, arg, needle) in [
+                ("user-files", "hidden/h.txt", "hidden/h.txt - protected namespace - access denied."),
+                ("user-print", "hidden/h.txt", "hidden/h.txt - protected namespace - access denied."),
+                ("user-edit", "noopen/no.txt", "noopen/no.txt"),
+                ("user-delete", "noopen/no.txt", "noopen/no.txt"),
+            ] {
+                let mut request = message(func, "alice", "ws1", &fixture.ws1);
+                if func == "user-edit" || func == "user-delete" {
+                    request.put("", "-n");
+                }
+                if foreign {
+                    request.put("prog", "p4");
+                }
+                request.put("", arg);
+                let frames = run(&fixture.root_s, &fixture.state, &[request]);
+                let text = frame_text(&frames);
+                assert!(text.contains(needle), "{func} {arg} foreign={foreign}: {text}");
+                assert!(!text.contains(&format!("//depot/{arg}")), "{func} {arg} foreign={foreign}: {text}");
+                if func == "user-edit" || func == "user-delete" {
+                    assert!(text.contains("permission for operation on file(s)"), "{text}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
+    fn add_wildcard_visible_open_denied_and_missing_operands() {
+        let fixture = fixture("add-open-denied-missing", |state, _, _| {
+            state.protects = "super user root * //...\n\
+read user alice * //...\n\
+open user alice * //depot/openonly/...\n\
+list user alice * -//depot/hidden/...\n"
+                .to_string();
+            state.files.insert("//depot/noopen/no.txt".into(), file_record("text", "one"));
+            state.files.insert("//depot/hidden/h.txt".into(), file_record("text", "one"));
+        });
+        for (arg, operand_shown, want) in [
+            ("//depot/noopen/...", false, "//depot/noopen/no.txt - can't add existing file"),
+            ("//depot/noopen/no.txt", true, "permission for operation on file(s)"),
+            ("//depot/missing/...", true, "permission for operation on file(s)"),
+            ("//depot/missing/x.txt", true, "permission for operation on file(s)"),
+            ("//depot/hidden/...", true, "//depot/hidden/... - protected namespace - access denied."),
+            ("//depot/hidden/h.txt", true, "//depot/hidden/h.txt - protected namespace - access denied."),
+        ] {
+            let mut request = message("user-add", "alice", "ws1", &fixture.ws1);
+            request.put("", "-n").put("", arg);
+            let frames = run(&fixture.root_s, &fixture.state, &[request]);
+            let text = frame_text(&frames);
+            if operand_shown {
+                assert!(text.contains(arg), "{arg}: {text}");
+            }
+            assert!(text.contains(want), "{arg}: {text}");
+            assert!(!text.contains("no such file(s)"), "{arg}: {text}");
+        }
         let _ = std::fs::remove_dir_all(&fixture.root);
     }
 
@@ -56692,6 +56900,15 @@ mod security_tests {
     use super::*;
 
     #[test]
+    fn protection_form_field_keeps_comment_trailing_space() {
+        let spec = "Protections:\n\tsuper user root * //...\n\t## trailing   \n";
+        assert_eq!(
+            spec_field(spec, "Protections").as_deref(),
+            Some("super user root * //...\n## trailing   ")
+        );
+    }
+
+    #[test]
     fn sizes_warns_for_hidden_and_missing_and_stays_quiet_for_summary() {
         let mut st = default_state();
         st.protects = "super user root * //...\n\
@@ -56735,6 +56952,17 @@ list user plain * -//depot/hidden/...\n"
         let mixed = run(&["//depot/..."]);
         assert!(mixed.contains("//depot/public/p.txt"), "{mixed}");
         assert!(!mixed.contains("554768754") && !mixed.contains("//depot/hidden/h.txt"), "{mixed}");
+        for args in [&[][..], &["-s"][..]] {
+            let usage = run(args);
+            assert!(
+                usage.contains("805372935")
+                    && usage.contains("805379413")
+                    && usage.contains("Missing/wrong number of arguments.")
+                    && usage.contains("Usage: %'sizes"),
+                "{args:?}: {usage}"
+            );
+            assert!(!usage.contains("335550910") && !usage.contains("335550918"), "{usage}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
