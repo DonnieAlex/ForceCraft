@@ -25,22 +25,22 @@ Targeted and full server tests (release test profile not required):
     -> 4 passed, 0 failed (includes typed hidden/read-denied warning operands)
   cargo test --locked -p forcecraft
     -> lib 260 passed, 0 failed
-       bin 712 passed, 0 failed, 1 ignored
+       bin 719 passed, 0 failed, 1 ignored
        replication_forward 23 passed, 0 failed
        server_cli 5 passed, 0 failed
-       total 1000 passed, 0 failed, 1 ignored
-  (merged branch head on current master 4fb760d, including #744 shelf and
-   #741 structured-answer field completion)
+       total 1007 passed, 0 failed, 1 ignored
+  (merged branch head on current master 0ccab7b, including #744 shelf,
+   #741 structured-answer field completion and #743 changelist parity)
 
-Server parity after merging current master (4fb760d):
+Server parity after merging current master (0ccab7b):
   P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
   P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
   SERVER_BIN=target/release/forcecraft \
   scripts/parity-server.sh --keep --timeout 20
-    -> 340 passed, 0 failed, 15 known differences, 355 total (exit 0)
-       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.XVUBWJ
-  The active known list matches master's 15 labels: 2 delete, 1 disk revert,
-  2 merge, 8 change and 2 end labels; #751 removes none.
+    -> 349 passed, 0 failed, 6 known differences, 355 total (exit 0)
+       kept sandbox /tmp/forcecraft-parity-server.Y6ctzq
+  The active known list matches master's 6 labels: 2 delete, 1 disk revert,
+  2 merge and 1 end label; #751 removes none.
 
 Authorization parity (local reference client and our client against our
 server, shadowing the reference server behaviour):
