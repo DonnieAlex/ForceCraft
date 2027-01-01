@@ -63,6 +63,14 @@ fn held_rows(st: &State, client: &str) -> HashMap<String, u32> {
 
 /// Seconds since 1970 of `2026/12/31`, with `:12:30:00` or ` 12:30:00` after it.
 pub(super) fn date_seconds(text: &str) -> Option<i64> {
+    date_seconds_in(text, None)
+}
+
+pub(super) fn date_seconds_in(text: &str, tz: Option<&str>) -> Option<i64> {
+    date_seconds_in_at(text, tz, crate::datetime::current_epoch())
+}
+
+pub(super) fn date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Option<i64> {
     let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
     let numbers = |text: &str, mark| -> Option<Vec<i64>> {
         text.split(mark).map(|part| part.parse::<u32>().ok().map(i64::from)).collect()
@@ -73,13 +81,16 @@ pub(super) fn date_seconds(text: &str) -> Option<i64> {
     else {
         return None;
     };
-    // Counting from March puts the leap day last.
-    let (year, month) = if *month > 2 { (*year, month - 3) } else { (year - 1, month + 9) };
-    let days = year * 365 + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400)
-        + (month * 153 + 2) / 5
-        + day
-        - 719_469;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+    Some(crate::datetime::local_epoch_at_in(
+        tz,
+        now,
+        *year,
+        *month as u32,
+        *day as u32,
+        *hour,
+        *minute,
+        *second,
+    ))
 }
 
 fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusal> {
@@ -695,14 +706,80 @@ mod tests {
 
     #[test]
     fn a_date_is_counted_like_the_calendar() {
-        for seconds in [0, 86_399, 951_782_400, 951_868_800, 1_735_689_599, 1_798_675_200, 4_107_542_400] {
-            assert_eq!(date_seconds(&fmt_date_time(seconds)), Some(seconds), "{}", fmt_date_time(seconds));
-            assert_eq!(date_seconds(&fmt_date(seconds)), Some(seconds - seconds.rem_euclid(86_400)));
+        crate::datetime::with_timezone("UTC", || {
+            for seconds in [0, 86_399, 951_782_400, 951_868_800, 1_735_689_599, 1_798_675_200, 4_107_542_400] {
+                assert_eq!(date_seconds(&fmt_date_time(seconds)), Some(seconds), "{}", fmt_date_time(seconds));
+                assert_eq!(date_seconds(&fmt_date(seconds)), Some(seconds - seconds.rem_euclid(86_400)));
+            }
+            assert_eq!(date_seconds("1970/01/02:00:00:01"), Some(86_401));
+            for bad in ["2026", "2026/13/01", "2026/01/00", "x", "", "2026/01/01:25:00:00"] {
+                assert_eq!(date_seconds(bad), None, "{bad}");
+            }
+        });
+    }
+
+    #[test]
+    fn date_specs_use_the_server_timezone() {
+        let seconds = 1_798_827_203; // 2027/01/01 18:13:23 UTC
+        assert_eq!(date_seconds_in("2027/01/01 18:13:23", Some("UTC")), Some(seconds));
+        if Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            assert_eq!(
+                date_seconds_in("2027/01/01 13:13:23", Some("America/New_York")),
+                Some(seconds)
+            );
+            assert_eq!(
+                date_seconds_in("2027/01/01", Some("America/New_York")),
+                Some(seconds - 13 * 3600 - 13 * 60 - 23)
+            );
         }
-        assert_eq!(date_seconds("1970/01/02:00:00:01"), Some(86_401));
-        for bad in ["2026", "2026/13/01", "2026/01/00", "x", "", "2026/01/01:25:00:00"] {
-            assert_eq!(date_seconds(bad), None, "{bad}");
+        if Path::new("/usr/share/zoneinfo/Australia/Sydney").is_file() {
+            assert_eq!(
+                date_seconds_in("2027/01/02 05:13:23", Some("Australia/Sydney")),
+                Some(seconds)
+            );
         }
+        assert_eq!(date_seconds_in("1970/01/02:00:00:01", Some("UTC")), Some(86_401));
+    }
+
+    #[test]
+    fn ambiguous_date_specs_prefer_the_current_offset() {
+        let summer = 1_814_443_200; // 2027/07/01 12:00 UTC
+        let winter = 1_798_827_203; // 2027/01/01 18:13:23 UTC
+        if Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            assert_eq!(
+                date_seconds_in_at("2024/11/03:01:30:00", Some("America/New_York"), summer),
+                Some(1_730_611_800)
+            );
+            assert_eq!(
+                date_seconds_in_at("2024/11/03:01:30:00", Some("America/New_York"), winter),
+                Some(1_730_615_400)
+            );
+        }
+        if Path::new("/usr/share/zoneinfo/Australia/Sydney").is_file() {
+            assert_eq!(
+                date_seconds_in_at("2024/04/07:02:30:00", Some("Australia/Sydney"), winter),
+                Some(1_712_417_400)
+            );
+            assert_eq!(
+                date_seconds_in_at("2024/04/07:02:30:00", Some("Australia/Sydney"), summer),
+                Some(1_712_421_000)
+            );
+        }
+        if Path::new("/usr/share/zoneinfo/Europe/Dublin").is_file() {
+            assert_eq!(
+                date_seconds_in_at("2024/10/27:01:30:00", Some("Europe/Dublin"), winter),
+                Some(1_729_992_600)
+            );
+            assert_eq!(
+                date_seconds_in_at("2024/10/27:01:30:00", Some("Europe/Dublin"), summer),
+                Some(1_729_989_000)
+            );
+        }
+        let tz = Some("EST5EDT,M3.2.0,M11.1.0");
+        assert_eq!(date_seconds_in_at("2024/11/03:01:00:00", tz, summer), Some(1_730_610_000));
+        assert_eq!(date_seconds_in_at("2024/11/03:01:00:00", tz, winter), Some(1_730_613_600));
+        assert_eq!(date_seconds_in_at("2024/03/10:02:30:00", tz, summer), Some(1_710_055_800));
+        assert_eq!(date_seconds_in_at("2024/03/10:02:30:00", tz, winter), Some(1_710_055_800));
     }
 
     #[test]

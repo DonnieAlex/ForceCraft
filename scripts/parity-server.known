@@ -1,16 +1,6 @@
 # Cases of parity-server.sh whose difference is known and open. One label a
 # line. A case that matches again fails until its line is gone.
 
-# Changelists: wording, and pending changes described without their files.
-change: opened -c
-change: reopen
-change: retype
-change: describe pending
-change: submit again
-change: files
-change: delete twice
-change: submit empty
 
 # Undo of a first revision, and what differs at the end because of it.
-end: changes
 end: verify

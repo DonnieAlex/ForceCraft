@@ -321,6 +321,10 @@ mod tests {
 
     #[test]
     fn changes_are_chosen_by_files_revisions_and_options() {
+        crate::datetime::with_timezone("UTC", || changes_are_chosen_by_files_revisions_and_options_in_utc());
+    }
+
+    fn changes_are_chosen_by_files_revisions_and_options_in_utc() {
         let mut st = default_state();
         let record = |number: u32, status: &str, user: &str, text: &str, files: &[&str]| ChangeRecord {
             number,
@@ -411,6 +415,21 @@ mod tests {
         }
         let with = |long, medium| Asked { long, medium, ..Default::default() };
         assert_eq!(description(&with(false, false), long), " 'thirty characters are too few '");
+        assert_eq!(description(&with(false, false), "numbered\n"), " 'numbered '");
+        assert_eq!(
+            description(
+                &with(false, false),
+                &format!("{}ä{}", "A".repeat(29), "B".repeat(10)),
+            ),
+            format!(" '{}ä'", "A".repeat(29))
+        );
+        assert_eq!(
+            description(
+                &with(false, false),
+                &format!("{}ä{}", "A".repeat(30), "B".repeat(10)),
+            ),
+            format!(" '{}'", "A".repeat(30))
+        );
         assert_eq!(description(&with(true, false), "a\n\n\tb\n"), "\n\n\ta\n\t\n\t\tb\n");
         assert_eq!(description(&with(true, true), &"x".repeat(300)), format!("\n\n\t{}\n", "x".repeat(250)));
     }

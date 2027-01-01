@@ -6,6 +6,10 @@
 use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::charset::{Charset, CharsetError, Encoder};
+use datetime::{
+    fmt_date, fmt_date_time, fmt_date_time_utc, fmt_date_utc, local_now, spec_time,
+    timezone_suffix, tz_offset_at, tz_offset_now,
+};
 use forcecraft::dvcs_transfer;
 use forcecraft::linediff;
 use forcecraft::merge::{merge, regions, MergeStats, RegionKind};
@@ -39,6 +43,7 @@ mod hosted_review;
 mod clients;
 mod annotate;
 mod changes;
+mod datetime;
 mod grep;
 mod integrate;
 mod jobs;
@@ -18990,13 +18995,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 )?;
                             }
                         }
+                        Some(rec) if matches!(rec.status.as_str(), "" | "submitted") => {
+                            drop(st);
+                            send_message_line(
+                                &mut stream,
+                                "822286363",
+                                "%change% is already committed.",
+                                &[("change", &format!("Change {}", n))],
+                            )?;
+                        }
                         _ => {
                             drop(st);
                             send_message_line(
                                 &mut stream,
-                                "554768749",
-                                "[%argc% - no|No] such changelist.",
-                                &[("argc", &n.to_string())],
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
                             )?;
                         }
                     }
@@ -22053,6 +22067,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 for of in targets {
                     let (depot, local) = (of.depot_file.clone(), of.local_file.clone());
                     let mut type_arg = type_arg.clone();
+                    let mut type_changed = false;
                     if !type_arg.is_empty() {
                         let current = if of.file_type.is_empty() {
                             state
@@ -22064,8 +22079,23 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         } else {
                             of.file_type.clone()
                         };
-                        match merge_partial_filetype(&current, &type_arg) {
-                            Ok(kind) => type_arg = kind,
+                        // A partial `+modifier` merges onto the current type.
+                        // A full type follows the reference's stored form: a
+                        // text-storage base carries the compatibility `+C`
+                        // display marker unless it selects another storage form.
+                        let partial = type_arg.starts_with('+');
+                        let resolved = if partial {
+                            merge_partial_filetype(&current, &type_arg)
+                                .map(|kind| reopen_effective_type(&kind))
+                        } else {
+                            validate_typemap_type(&type_arg)
+                                .map(|kind| reopen_effective_type(&kind))
+                        };
+                        match resolved {
+                            Ok(kind) => {
+                                type_arg = kind;
+                                type_changed = type_arg != current;
+                            }
                             Err(reason) => {
                                 send_message_line(
                                     &mut stream,
@@ -22104,7 +22134,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         }
                     }
                     let new_change = change_arg.unwrap_or(of.change);
-                    if new_change == of.change && type_arg.is_empty() {
+                    if new_change == of.change && !type_changed {
                         let held = state.read_ok().have_rev.get(&have_key(&client, &depot)).copied();
                         let work = format!("#{}", held.filter(|rev| *rev > 0).unwrap_or(1));
                         send_message_line(
@@ -22114,7 +22144,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             &[("depotFile", &depot), ("workRev", &work), ("user", ""), ("type", ""), ("change", "")],
                         )?;
                     } else {
-                        if !type_arg.is_empty() {
+                        if type_changed {
                             let head_type = {
                                 let st = state.read_ok();
                                 st.files
@@ -22186,12 +22216,19 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         if let Some(o) = state.write_ok().opened.get_mut(&open_key(&client, &local)) {
                             o.change = new_change;
                         }
-                        let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
+                        let change = if new_change == of.change {
+                            String::new()
+                        } else if new_change > 0 {
+                            format!("change {}", new_change)
+                        } else {
+                            "default change".to_string()
+                        };
+                        let type_out = if type_changed { type_arg.as_str() } else { "" };
                         send_message_line(
                             &mut stream,
                             "352328002",
                             "%depotFile%%workRev% - reopened[; user %user%][; type %type%][; %change%]",
-                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", &type_arg), ("change", &change)],
+                            &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", type_out), ("change", &change)],
                         )?;
                     }
                 }
@@ -28610,6 +28647,34 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let reopen = args.iter().any(|a| *a == b"-r".as_slice());
                 let file_args = submit_file_args(&args);
+                if let Some(n) = requested_change {
+                    // A named changelist must exist and still be open before
+                    // there can be files to submit from it.
+                    let record = { state.read_ok().changes.get(&n).cloned() };
+                    match record {
+                        None => {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                        Some(rec) if matches!(rec.status.as_str(), "" | "submitted") => {
+                            send_message_line(
+                                &mut stream,
+                                "822286363",
+                                "%change% is already committed.",
+                                &[("change", &format!("Change {}", n))],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                        _ => {}
+                    }
+                }
                 let mut opened: Vec<OpenedFile> = {
                     let st = state.write_ok();
                     st.opened
@@ -29857,7 +29922,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let user_filter = flag_value(&args, "-u");
                 let with_host = args.iter().any(|a| *a == b"-h".as_slice());
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-                let (_, date) = utc_now();
+                let (_, date) = local_now();
                 let show_all = {
                     let st = state.read_ok();
                     is_super_user(&st, &user)
@@ -30153,7 +30218,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let change_field = spec_field(&spec, "Change").unwrap_or_default();
-                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let desc = change_spec_description(&spec);
                     let listed = change_form_files(&spec);
                     let mut st = state.write_ok();
                     let new = change_field == "new" || change_field.is_empty();
@@ -31335,7 +31400,7 @@ fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) ->
         .put("server2", "61")
         .put("serverID", "")
         .put("revver", "10")
-        .put("tzoffset", "0");
+        .put("tzoffset", tz_offset_now().to_string());
     if security > 0 {
         m.put("security", security.to_string());
     }
@@ -31384,7 +31449,10 @@ fn send_info(
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let server_str = advertised_addr(local);
 
-    let (date, _) = utc_now();
+    let now_secs = unix_now();
+    let date = fmt_date_time(now_secs);
+    let time_zone = timezone_suffix(now_secs);
+    let offset = tz_offset_at(now_secs).to_string();
     let uptime = format_uptime(started.elapsed().as_secs());
 
     if tagged::on() {
@@ -31405,7 +31473,7 @@ fn send_info(
         fields.push(("clientCwd", cwd));
         fields.push(("clientHost", host));
         fields.push(("clientCase", case_handling));
-        let now = format!("{date} +0000 GMT");
+        let now = format!("{date} {time_zone}");
         let version = format!("{SERVER_VERSION} ({SERVER_VERSION_DATE})");
         fields.extend([
             ("peerAddress", peer_str.as_str()),
@@ -31414,7 +31482,7 @@ fn send_info(
             ("serverAddress", server_str.as_str()),
             ("serverRoot", root),
             ("serverDate", now.as_str()),
-            ("tzoffset", "0"),
+            ("tzoffset", offset.as_str()),
             ("serverUptime", uptime.as_str()),
             ("serverVersion", version.as_str()),
             ("serverServices", "standard"),
@@ -31456,7 +31524,7 @@ fn send_info(
         stream,
         "301997174",
         "Server date: %serverDate% %serverTimeZone%",
-        &[("serverDate", &date), ("serverTimeZone", "+0000 GMT")],
+        &[("serverDate", &date), ("serverTimeZone", &time_zone)],
     )?;
     send_message_line(stream, "285220207", "Server uptime: %uptime%", &[("uptime", &uptime)])?;
     send_message_line(
@@ -34012,7 +34080,7 @@ fn read_resolve_upload(
 
 /// Format a timestamp the way `p4 diff -du` headers do.
 fn fmt_diff_date(t: i64) -> String {
-    format!("{}.000000000 0000", fmt_date_time(t).replace('/', "-"))
+    datetime::fmt_diff_date(t)
 }
 
 /// Render a local path relative to the workspace root.
@@ -34607,7 +34675,7 @@ fn send_depots(
     state: &Arc<RwLock<State>>,
     user: &str,
 ) -> std::io::Result<()> {
-    let (_, date) = utc_now();
+    let (_, date) = local_now();
     let stored: Vec<DepotRecord> = { state.read_ok().depots.values().cloned().collect() };
     let has_default = stored.iter().any(|d| d.name == "depot");
     let mut records = stored;
@@ -37015,6 +37083,17 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
     None
 }
 
+/// The Description field of a change form keeps the end of its last line.
+/// Short listings turn that newline into the same trailing space the
+/// reference prints for a form-entered description.
+fn change_spec_description(data: &str) -> String {
+    let mut text = spec_field(data, "Description").unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 /// Binary storage bases are never converted; every other base follows the
 /// connection's text-body conversion when one is selected.
 fn wire_binary_type(file_type: &str) -> bool {
@@ -37539,11 +37618,9 @@ fn send_describe(
             return Ok(false);
         }
     }
-    let most = flag_value(&msg.args(), "-m").and_then(|most| most.parse().ok());
-    if let Some(most) = most.filter(|most| *most > 0) {
-        rec.files.sort();
-        rec.files.truncate(most);
-    }
+    let most = flag_value(&msg.args(), "-m")
+        .and_then(|most| most.parse().ok())
+        .filter(|most| *most > 0);
     let args: Vec<String> = msg
         .args()
         .iter()
@@ -37558,10 +37635,15 @@ fn send_describe(
     let show_shelf =
         shelf_requested && matches!(rec.status.as_str(), "pending" | "shelved");
     if tagged::on() {
+        if let Some(most) = most {
+            rec.files.sort();
+            rec.files.truncate(most);
+        }
         tagged::describe(stream, state, root, user, &rec, show_shelf, use_store)?;
         return Ok(true);
     }
-    let pending_mark = if show_shelf { " *pending*" } else { "" };
+    let submitted = matches!(rec.status.as_str(), "" | "submitted");
+    let pending_mark = if submitted { "" } else { " *pending*" };
     let header = format!(
         "Change {} by {}@{} on {}{}\n\n\t{}\n\n",
         rec.number,
@@ -37741,8 +37823,30 @@ fn send_describe(
         return Ok(true);
     }
     send_output_text(stream, "Affected files ...\n\n")?;
+    // A pending change lists the files currently open in it; a submitted one
+    // lists the files recorded with the change.
+    let pending_opens: Vec<OpenedFile> = if submitted {
+        Vec::new()
+    } else {
+        let mut open: Vec<OpenedFile> = state
+            .read_ok()
+            .opened
+            .values()
+            .filter(|open| open.change == num)
+            .cloned()
+            .collect();
+        open.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+        open
+    };
     let mut affected = rec.files.clone();
+    for open in &pending_opens {
+        affected.push(open.depot_file.clone());
+    }
     affected.sort();
+    affected.dedup();
+    if let Some(most) = most {
+        affected.truncate(most);
+    }
     let files = records_for_paths(state, root, &affected, use_store);
     for depot in &affected {
         let listed = {
@@ -37752,7 +37856,24 @@ fn send_describe(
         if !listed {
             continue;
         }
-        if let Some(f) = files.get(depot) {
+        if let Some(open) = pending_opens.iter().find(|open| open.depot_file == *depot) {
+            let held = state
+                .read_ok()
+                .have_rev
+                .get(&have_key(&open.client, depot))
+                .copied();
+            let rev = format!("#{}", held.filter(|rev| *rev > 0).unwrap_or(1));
+            send_message_line(
+                stream,
+                "318839001",
+                "%depotFile%%depotRev% %action%",
+                &[
+                    ("depotFile", depot),
+                    ("depotRev", &rev),
+                    ("action", open.action.as_str()),
+                ],
+            )?;
+        } else if let Some(f) = files.get(depot) {
             let (rev_number, action) = f
                 .revisions
                 .iter()
@@ -39232,7 +39353,11 @@ fn send_filelog(
                 let change = format!("change {}", rev.change);
                 let date = fmt_date(rev.time);
                 let (cu, cc, cdesc) = match changes.get(&rev.change) {
-                    Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", one_line(&c.description))),
+                    Some(c) => (
+                        c.user.clone(),
+                        c.client.clone(),
+                        format!(" '{}'", one_line(changes::short(&c.description))),
+                    ),
                     None => (String::new(), String::new(), String::new()),
                 };
                 send_message_line(
@@ -39464,6 +39589,55 @@ fn merge_partial_filetype(current: &str, requested: &str) -> Result<String, Stri
     }
 }
 
+/// The display type stored by `reopen -t`, for both full and partial requests.
+/// This is deliberately separate from the typemap applied-type helper. Text
+/// storage carries the reference compatibility `+C` marker unless `F` selects
+/// full storage, and modifiers follow the reference order: storage, k/ko, l,
+/// S<n>, m, w, x.
+fn reopen_effective_type(kind: &str) -> String {
+    const TEXT_STORAGE: &[&str] = &[
+        "text", "unicode", "utf8", "utf16", "utf16be", "utf16le", "utf32",
+        "utf32be", "utf32le", "symlink",
+    ];
+    let (base, modifiers) = filetype_parts(kind);
+    let mut tokens = parse_filetype_modifiers(&modifiers).unwrap_or_default();
+    let text_storage = TEXT_STORAGE
+        .iter()
+        .any(|known| base.eq_ignore_ascii_case(known));
+    let has_full_storage = tokens.iter().any(|token| token == "F");
+    if has_full_storage {
+        tokens.retain(|token| token != "C");
+    }
+    if text_storage {
+        if !has_full_storage
+            && !tokens
+                .iter()
+                .any(|token| matches!(token.as_str(), "C" | "D" | "X"))
+        {
+            tokens.push("C".to_string());
+        }
+        tokens.retain(|token| token != "D");
+    } else {
+        tokens.retain(|token| token != "C");
+    }
+    tokens.sort_by_key(|token| match token.as_str() {
+        "C" | "F" | "D" | "X" => 0,
+        "k" | "ko" => 1,
+        "l" => 2,
+        _ if token.starts_with('S') => 3,
+        "m" => 4,
+        "w" => 5,
+        "x" => 6,
+        _ => 7,
+    });
+    let mut out = base;
+    if !tokens.is_empty() {
+        out.push('+');
+        out.push_str(&tokens.join(""));
+    }
+    out
+}
+
 /// Keyword mode for a type: `Some(false)` is the limited `+ko` subset,
 /// `Some(true)` is full expansion and `None` means no keyword handling.
 fn filetype_keyword_mode(kind: &str) -> Option<bool> {
@@ -39579,8 +39753,8 @@ fn filetype_preserves_modtime(kind: &str) -> bool {
     filetype_parts(kind).1.contains('m')
 }
 
-/// Keyword value for one expansion. Times are server-side wall-clock values;
-/// this server reports UTC and labels the TZ form with `+0000`.
+/// Keyword value for one expansion. Plain date forms use the server
+/// timezone, the UTC forms stay in UTC, and the TZ form adds offset and zone.
 fn keyword_value(
     name: &str,
     depot: &str,
@@ -39595,9 +39769,11 @@ fn keyword_value(
         "Revision" => format!("#{rev}"),
         "Change" => change.to_string(),
         "Author" => user.to_string(),
-        "Date" | "DateUTC" => fmt_date(time),
-        "DateTime" | "DateTimeUTC" => fmt_date_time(time),
-        "DateTimeTZ" => format!("{} +0000", fmt_date_time(time)),
+        "Date" => fmt_date(time),
+        "DateUTC" => fmt_date_utc(time),
+        "DateTime" => fmt_date_time(time),
+        "DateTimeUTC" => fmt_date_time_utc(time),
+        "DateTimeTZ" => format!("{} {}", fmt_date_time(time), timezone_suffix(time)),
         _ => String::new(),
     }
 }
@@ -39909,6 +40085,13 @@ fn send_opened(
         return send_release(stream);
     }
     let owner_filter = flag_value(&args, "-u");
+    // Opening with a client, changelist or user selection identifies the
+    // owner and workspace in the reference output; the default view of the
+    // current client does not. The default changelist is implicit.
+    let show_attribution = args.iter().any(|arg| *arg == b"-a".as_slice())
+        || owner_filter.is_some()
+        || flag_value(&args, "-C").is_some()
+        || change_number.is_some_and(|change| change != 0);
     let operands: Vec<String> = file_operands(&args, &["-c", "-C", "-m", "-u"])
         .iter()
         .map(|operand| depot_for(cwd, operand))
@@ -40015,13 +40198,22 @@ fn send_opened(
         } else {
             files.get(&of.depot_file).map(|r| r.head_type.clone()).unwrap_or_else(|| "text".to_string())
         };
-        let (code, fmt) = if of.locked && filetype_is_exclusive(&ftype) {
-            ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *exclusive*")
+        let lock_marker = if of.locked && filetype_is_exclusive(&ftype) {
+            Some("*exclusive*")
         } else if of.locked {
-            ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *locked*")
+            Some("*locked*")
         } else {
-            ("352327982", "%depotFile%%workRev% - %action% %change% (%type%)")
+            None
         };
+        let code = if of.locked { "352327984" } else { "352327982" };
+        let mut fmt = "%depotFile%%workRev% - %action% %change% (%type%)".to_string();
+        if show_attribution {
+            fmt.push_str(" by %user%@%client%");
+        }
+        if let Some(marker) = lock_marker {
+            fmt.push(' ');
+            fmt.push_str(marker);
+        }
         let mut fields = vec![
             ("depotFile", &*of.depot_file),
             ("workRev", &*rev),
@@ -40037,7 +40229,11 @@ fn send_opened(
         let place = VIEW_CTX.with(|view| view.borrow().depot_to_client(&of.depot_file));
         let place = place.filter(|_| owner == client).unwrap_or_default();
         let held = had.filter(|rev| *rev > 0).map_or("none".to_string(), |rev| rev.to_string());
-        let holder = if tagged::on() { opened_user(&state.read_ok(), owner, user) } else { String::new() };
+        let holder = if tagged::on() || show_attribution {
+            opened_user(&state.read_ok(), owner, user)
+        } else {
+            String::new()
+        };
         fields.extend([
             ("+clientFile", place.as_str()),
             ("+movedFile", &of.moved),
@@ -40046,7 +40242,11 @@ fn send_opened(
             ("+client", owner),
             ("+ourLock", if of.locked && owner == client { "1" } else { "" }),
         ]);
-        send_message_line(stream, code, fmt, &fields)?;
+        if show_attribution {
+            fields.push(("user", holder.as_str()));
+            fields.push(("client", owner));
+        }
+        send_message_line(stream, code, &fmt, &fields)?;
     }
     if empty && !tagged::on() {
         let message = if all {
@@ -41052,7 +41252,7 @@ fn send_users(
     }
     names.truncate(max);
     names.sort();
-    let (_, today) = utc_now();
+    let (_, today) = local_now();
     for name in names {
         let (email, full_name, access) = match specs.get(&name) {
             Some(u) => (
@@ -41113,7 +41313,7 @@ fn send_user_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &st
         return send_spec(stream, &data);
     }
     let email = email.unwrap_or_else(|| format!("{}@unknown", name));
-    let (full, _) = utc_now();
+    let (full, _) = local_now();
     let data = format!(
         "# A ForceCraft User Specification.\n\
          #\n\
@@ -41663,60 +41863,6 @@ fn send_prompt(
     let mut fl = Message::new();
     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
     send(stream, &fl)
-}
-
-/// Date-only form of a unix timestamp: `YYYY/MM/DD`.
-fn fmt_date(secs: i64) -> String {
-    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
-    format!("{y:04}/{mo:02}/{d:02}")
-}
-
-/// Full form of a unix timestamp: `YYYY/MM/DD HH:MM:SS`.
-fn fmt_date_time(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, mo, d) = civil_from_days(days);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}")
-}
-
-/// The time a form has as `2026/12/31 12:00:00`; 0 when it is something else.
-fn spec_time(text: &str) -> i64 {
-    let parts: Vec<i64> = text.split(['/', ' ', ':']).map_while(|part| part.parse().ok()).collect();
-    let [year, month @ 1..=12, day @ 1..=31, ref clock @ ..] = parts[..] else { return 0 };
-    let days = forcecraft::tls_revocation::days_from_civil(year, month as u32, day as u32);
-    let at = |place: usize| clock.get(place).copied().unwrap_or(0);
-    days * 86_400 + at(0) * 3600 + at(1) * 60 + at(2)
-}
-
-/// Current UTC wall-clock time as `(full, date-only)`.
-fn utc_now() -> (String, String) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let (y, mo, d) = civil_from_days(days);
-    (
-        format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}"),
-        format!("{y:04}/{mo:02}/{d:02}"),
-    )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian (year, month, day).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097); // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -42692,6 +42838,68 @@ mod stream_creation_tests {
                 .map(|text| text.contains(needle))
                 .unwrap_or(false)
         })
+    }
+
+    fn rendered_messages(frames: &[Message]) -> String {
+        fn group_has_empty(group: &str, message: &Message) -> bool {
+            group
+                .split('%')
+                .enumerate()
+                .any(|(at, part)| at % 2 == 1 && message.get_str(part).is_none_or(str::is_empty))
+        }
+        fn expand(fmt: &str, message: &Message) -> String {
+            let chars: Vec<char> = fmt.chars().collect();
+            let mut out = String::new();
+            let mut at = 0;
+            while at < chars.len() {
+                if chars[at] == '[' {
+                    let mut depth = 1;
+                    let mut end = at + 1;
+                    while end < chars.len() && depth > 0 {
+                        match chars[end] {
+                            '[' => depth += 1,
+                            ']' => depth -= 1,
+                            _ => {}
+                        }
+                        end += 1;
+                    }
+                    if depth == 0 {
+                        let inner: String = chars[at + 1..end - 1].iter().collect();
+                        if !group_has_empty(&inner, message) {
+                            out.push_str(&expand(&inner, message));
+                        }
+                        at = end;
+                        continue;
+                    }
+                }
+                if chars[at] == '%' {
+                    if let Some(rel) = chars[at + 1..].iter().position(|ch| *ch == '%') {
+                        let key: String = chars[at + 1..at + 1 + rel].iter().collect();
+                        if let Some(value) = message.get_str(&key) {
+                            out.push_str(value);
+                        } else {
+                            out.push('%');
+                            out.push_str(&key);
+                            out.push('%');
+                        }
+                        at = at + rel + 2;
+                        continue;
+                    }
+                }
+                out.push(chars[at]);
+                at += 1;
+            }
+            out
+        }
+        let mut out = Vec::new();
+        for message in frames {
+            if let Some(fmt) = message.get_str("fmt0") {
+                out.push(expand(fmt, message));
+            } else if let Some(data) = message.get_str("data") {
+                out.push(data.to_string());
+            }
+        }
+        out.join("\n")
     }
 
     fn saved(frames: &[Message], name: &str) -> bool {
@@ -46526,6 +46734,534 @@ mod stream_creation_tests {
         state.write_ok().changes.get_mut(&7).unwrap().shelved.clear();
         assert!(delete().contains("deleted"));
         assert!(!state.read_ok().changes.contains_key(&7));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reopen_reports_default_change_and_reference_filetype() {
+        let (root, state, ws) = case_workspace("reopen-wording");
+        for name in ["x", "y"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}.txt"), b"one\n", "add");
+        }
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa", "description": "",
+            "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        state.write_ok().changes.insert(5, change);
+        let open_of = |depot: &str| {
+            state
+                .read_ok()
+                .opened
+                .values()
+                .find(|open| open.depot_file == depot)
+                .cloned()
+        };
+        run(&root, &state, &[cwd_args("user-edit", &ws, &["x.txt", "y.txt"])]);
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-c", "5", "//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("//depot/x.txt#1 - reopened; change 5"),
+            "{text}"
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-t", "text+x", "//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("//depot/x.txt#1 - reopened; type text+Cx"),
+            "{text}"
+        );
+        assert!(!text.contains("change 5"), "{text}");
+        assert_eq!(
+            open_of("//depot/x.txt").map(|open| open.file_type),
+            Some("text+Cx".to_string())
+        );
+
+        for same in ["text+x", "text+Cx"] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-reopen", &ws, &["-t", same, "//depot/x.txt"])],
+            );
+            assert!(
+                rendered_messages(&frames).contains("//depot/x.txt#1 - nothing changed"),
+                "{same}: {frames:?}"
+            );
+        }
+
+        // Partial modifiers merge onto the stored type and canonicalise order.
+        for (asked, wanted) in [("+w", "text+Cwx"), ("+k", "text+Ckwx")] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-reopen", &ws, &["-t", asked, "//depot/x.txt"])],
+            );
+            let text = rendered_messages(&frames);
+            assert!(
+                text.contains(&format!("//depot/x.txt#1 - reopened; type {wanted}")),
+                "{asked}: {text}"
+            );
+            assert_eq!(
+                open_of("//depot/x.txt").map(|open| open.file_type),
+                Some(wanted.to_string()),
+                "{asked}"
+            );
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-c", "default", "//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("//depot/x.txt#1 - reopened; default change"),
+            "{text}"
+        );
+        assert_eq!(
+            open_of("//depot/x.txt").map(|open| open.change),
+            Some(0)
+        );
+
+        // A combined move and type request reports type then change.
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-reopen",
+                &ws,
+                &["-c", "5", "-t", "text+xw", "//depot/y.txt"],
+            )],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains(
+                "//depot/y.txt#1 - reopened; type text+Cwx; change 5"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            open_of("//depot/y.txt").map(|open| (open.file_type, open.change)),
+            Some(("text+Cwx".to_string(), 5))
+        );
+        for (asked, wanted) in [
+            ("text+lx", "text+Clx"),
+            ("text+S2kwlx", "text+CklS2wx"),
+            ("text+xF", "text+Fx"),
+        ] {
+            let frames = run(
+                &root,
+                &state,
+                &[cwd_args("user-reopen", &ws, &["-t", asked, "//depot/y.txt"])],
+            );
+            let text = rendered_messages(&frames);
+            assert!(
+                text.contains(&format!("//depot/y.txt#1 - reopened; type {wanted}")),
+                "{asked}: {text}"
+            );
+            assert_eq!(
+                open_of("//depot/y.txt").map(|open| open.file_type),
+                Some(wanted.to_string()),
+                "{asked}"
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-reopen", &ws, &["-t", "text+Fx", "//depot/y.txt"])],
+        );
+        assert!(
+            rendered_messages(&frames).contains("//depot/y.txt#1 - nothing changed"),
+            "{frames:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opened_with_a_selection_names_the_owner_and_client() {
+        let (root, state, ws) = case_workspace("opened-selection");
+        for name in ["a", "b"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}.txt"), b"one\n", "add");
+        }
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa", "description": "",
+            "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(5, change);
+            for (name, change) in [("a", 5), ("b", 0)] {
+                st.opened.open(OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: format!("//depot/{name}.txt"),
+                    action: "edit".to_string(),
+                    local_file: format!("{ws}/{name}.txt"),
+                    change,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+        }
+
+        let plain = rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &[])]));
+        assert!(
+            plain.contains("//depot/a.txt#1 - edit change 5 (text)"),
+            "{plain}"
+        );
+        assert!(!plain.contains("by alice@wsa"), "{plain}");
+
+        let selected =
+            rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-c", "5"])]));
+        assert!(
+            selected.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{selected}"
+        );
+        assert!(!selected.contains("//depot/b.txt"), "{selected}");
+
+        let default_selection = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &ws, &["-c", "default"])],
+        ));
+        assert!(
+            default_selection.contains("//depot/b.txt#1 - edit default change (text)"),
+            "{default_selection}"
+        );
+        assert!(!default_selection.contains("by alice@wsa"), "{default_selection}");
+
+        let all = rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-a"])]));
+        assert!(
+            all.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{all}"
+        );
+        assert!(
+            all.contains("//depot/b.txt#1 - edit default change (text) by alice@wsa"),
+            "{all}"
+        );
+
+        let limited =
+            rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-m", "1"])]));
+        assert!(
+            limited.contains("//depot/a.txt#1 - edit change 5 (text)"),
+            "{limited}"
+        );
+        assert!(!limited.contains("//depot/b.txt"), "{limited}");
+        assert!(!limited.contains("by alice@wsa"), "{limited}");
+
+        let by_user = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &ws, &["-u", "alice"])],
+        ));
+        assert!(
+            by_user.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{by_user}"
+        );
+        assert!(
+            by_user.contains("//depot/b.txt#1 - edit default change (text) by alice@wsa"),
+            "{by_user}"
+        );
+
+        let by_client = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-opened", &ws, &["-C", "wsa"])],
+        ));
+        assert!(
+            by_client.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa"),
+            "{by_client}"
+        );
+        assert!(
+            by_client.contains("//depot/b.txt#1 - edit default change (text) by alice@wsa"),
+            "{by_client}"
+        );
+        let key = open_key("wsa", &format!("{ws}/a.txt"));
+        state.write_ok().opened.get_mut(&key).unwrap().locked = true;
+        let locked =
+            rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-c", "5"])]));
+        assert!(
+            locked.contains("//depot/a.txt#1 - edit change 5 (text) by alice@wsa *locked*"),
+            "{locked}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_pending_marks_the_change_and_lists_open_files() {
+        let (root, state, ws) = case_workspace("describe-pending");
+        for name in ["a", "d"] {
+            seed_source_file(&root, &state, &format!("//depot/{name}.txt"), b"one\n", "add");
+        }
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 5, "user": "alice", "client": "wsa",
+            "description": "numbered\n", "time": 0, "files": [], "status": "pending"
+        }))
+        .unwrap();
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(5, change);
+            st.files.get_mut(&"//depot/a.txt".to_string()).unwrap().head_rev = 2;
+            st.have_rev.insert(have_key("wsa", "//depot/a.txt"), 1);
+            for (name, action) in [("a", "edit"), ("d", "edit"), ("new", "add")] {
+                st.opened.open(OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: format!("//depot/{name}.txt"),
+                    action: action.to_string(),
+                    local_file: format!("{ws}/{name}.txt"),
+                    change: 5,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "5"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Change 5 by alice@wsa on "), "{text}");
+        assert!(text.contains(" *pending*"), "{text}");
+        assert!(text.contains("Affected files ..."), "{text}");
+        let a = text.find("//depot/a.txt#1 edit").expect("a listed");
+        let d = text.find("//depot/d.txt#1 edit").expect("d listed");
+        let new = text.find("//depot/new.txt#1 add").expect("add listed");
+        assert!(a < d && d < new, "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_pending_respects_the_file_limit() {
+        let (root, state, ws) = case_workspace("describe-pending-limit");
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 7, "user": "alice", "client": "wsa",
+            "description": "limited\n", "time": 0,
+            "files": ["//depot/a.txt"], "status": "pending"
+        }))
+        .unwrap();
+        {
+            let mut st = state.write_ok();
+            for name in ["a", "b"] {
+                let depot = format!("//depot/{name}.txt");
+                let digest = md5_hex(b"one\n");
+                st.files.insert(
+                    depot.clone(),
+                    FileRecord {
+                        head_rev: 2,
+                        head_action: "edit".to_string(),
+                        head_type: "text".to_string(),
+                        head_time: 1,
+                        head_change: 2,
+                        head_mod_time: 1,
+                        content: b"one\n".to_vec(),
+                        content_size: 4,
+                        content_digest: digest.clone(),
+                        revisions: vec![Revision {
+                            rev: 2,
+                            action: "edit".to_string(),
+                            change: 2,
+                            time: 1,
+                            content: b"one\n".to_vec(),
+                            content_size: 4,
+                            content_digest: digest,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                st.have_rev.insert(have_key("wsa", &depot), 2);
+                st.opened.open(OpenedFile {
+                    moved: String::new(),
+                    epoch: 0,
+                    depot_file: depot,
+                    action: "edit".to_string(),
+                    local_file: format!("{ws}/{name}.txt"),
+                    change: 7,
+                    locked: false,
+                    client: "wsa".to_string(),
+                    file_type: "text".to_string(),
+                });
+            }
+            st.changes.insert(7, change);
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "-m", "1", "7"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("//depot/a.txt#2 edit"), "{text}");
+        assert!(!text.contains("//depot/b.txt"), "{text}");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "-m", "2", "7"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("//depot/a.txt#2 edit"), "{text}");
+        assert!(text.contains("//depot/b.txt#2 edit"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changelist_submit_and_delete_errors_match_the_reference() {
+        let (root, state, ws) = case_workspace("change-errors");
+        let insert = |number: u32, status: &str| {
+            let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+                "number": number, "user": "alice", "client": "wsa", "description": "",
+                "time": 0, "files": [], "status": status
+            }))
+            .unwrap();
+            state.write_ok().changes.insert(number, change);
+        };
+        insert(5, "pending");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-submit", &ws, &["-c", "5"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Submitting change 5."), "{text}");
+        assert!(text.contains("No files to submit."), "{text}");
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-change", &ws, &["-d", "5"])],
+        );
+        assert!(
+            rendered_messages(&frames).contains("Change 5 deleted."),
+            "{frames:?}"
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-change", &ws, &["-d", "5"])],
+        );
+        assert_eq!(
+            has_fmt(&frames, "Change %change% unknown."),
+            true,
+            "{frames:?}"
+        );
+        assert!(
+            rendered_messages(&frames).contains("Change 5 unknown."),
+            "{frames:?}"
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-submit", &ws, &["-c", "5"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Change 5 unknown."), "{text}");
+        assert!(!text.contains("Submitting change"), "{text}");
+
+        insert(6, "submitted");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-submit", &ws, &["-c", "6"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(text.contains("Change 6 is already committed."), "{text}");
+        assert!(!text.contains("No files to submit"), "{text}");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-change", &ws, &["-d", "6"])],
+        );
+        assert!(
+            rendered_messages(&frames).contains("Change 6 is already committed."),
+            "{frames:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn form_descriptions_keep_their_last_line_end_in_short_listings() {
+        let (root, state, ws) = case_workspace("change-desc-end");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateChangeSpec",
+                "Change:\tnew\nDescription:\n\tnumbered\n",
+            )],
+        );
+        assert!(rendered_messages(&frames).contains("created"), "{frames:?}");
+        let first = state.read_ok().next_change - 1;
+        assert_eq!(state.read_ok().changes[&first].description, "numbered\n");
+
+        let long = format!("{}ä{}", "A".repeat(29), "B".repeat(10));
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateChangeSpec",
+                &format!("Change:\tnew\nDescription:\n\t{long}\n"),
+            )],
+        );
+        assert!(rendered_messages(&frames).contains("created"), "{frames:?}");
+        let second = state.read_ok().next_change - 1;
+
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-changes", &ws, &["-s", "pending"])],
+        );
+        let rendered = rendered_messages(&frames);
+        assert!(
+            rendered.contains(&format!("Change {first} on ")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("*pending* 'numbered '"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("'{}ä'", "A".repeat(29))),
+            "{rendered}"
+        );
+        assert_eq!(state.read_ok().changes[&second].description, format!("{long}\n"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_short_description_uses_the_31_byte_limit() {
+        let (root, state, ws) = case_workspace("filelog-desc-limit");
+        seed_source_file(&root, &state, "//depot/x.txt", b"one\n", "add");
+        let long = "a very long description that exceeds thirty one bytes";
+        let change: ChangeRecord = serde_json::from_value(serde_json::json!({
+            "number": 1, "user": "alice", "client": "wsa",
+            "description": long, "time": 0,
+            "files": ["//depot/x.txt"], "status": "submitted"
+        }))
+        .unwrap();
+        state.write_ok().changes.insert(1, change);
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-filelog", &ws, &["//depot/x.txt"])],
+        );
+        let text = rendered_messages(&frames);
+        assert!(
+            text.contains("'a very long description that ex'"),
+            "{text}"
+        );
+        assert!(!text.contains(long), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -52830,25 +53566,56 @@ mod filetype_semantics_tests {
 
     #[test]
     fn keyword_expansion_covers_the_documented_set() {
-        let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
-        let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
-        let text = String::from_utf8(expanded.clone()).unwrap();
-        assert!(text.contains("$Id: //depot/a.txt#3 $"));
-        assert!(text.contains("$Header: //depot/a.txt#3 $"));
-        assert!(text.contains("$Author: alice $"));
-        assert!(text.contains("$Date: 2023/11/14 $"));
-        assert!(text.contains("$DateUTC: 2023/11/14 $"));
-        assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
-        assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
-        assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 $"));
-        assert!(text.contains("$Change: 42 $"));
-        assert!(text.contains("$File: //depot/a.txt $"));
-        assert!(text.contains("$Revision: #3 $"));
-        // A second run over the already expanded body is byte-identical.
+        crate::datetime::with_timezone("UTC", || {
+            let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
+            let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
+            let text = String::from_utf8(expanded.clone()).unwrap();
+            assert!(text.contains("$Id: //depot/a.txt#3 $"));
+            assert!(text.contains("$Header: //depot/a.txt#3 $"));
+            assert!(text.contains("$Author: alice $"));
+            assert!(text.contains("$Date: 2023/11/14 $"));
+            assert!(text.contains("$DateUTC: 2023/11/14 $"));
+            assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
+            assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
+            assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 UTC $"));
+            assert!(text.contains("$Change: 42 $"));
+            assert!(text.contains("$File: //depot/a.txt $"));
+            assert!(text.contains("$Revision: #3 $"));
+            // A second run over the already expanded body is byte-identical.
+            assert_eq!(
+                expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
+                expanded
+            );
+        });
+    }
+
+    #[test]
+    fn keyword_expansion_follows_the_server_timezone() {
+        let body = b"$Date$ $DateTime$ $DateUTC$ $DateTimeUTC$ $DateTimeTZ$\n";
+        let expand = |tz: &str| {
+            crate::datetime::with_timezone(tz, || {
+                expand_keywords(body, "text+k", "//depot/a.txt", 2, 2, "alice", 1_798_827_203)
+            })
+        };
+        let utc = String::from_utf8(expand("UTC")).unwrap();
         assert_eq!(
-            expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
-            expanded
+            utc.trim_end(),
+            "$Date: 2027/01/01 $ $DateTime: 2027/01/01 18:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/01 18:13:23 +0000 UTC $"
         );
+        if std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            let ny = String::from_utf8(expand("America/New_York")).unwrap();
+            assert_eq!(
+                ny.trim_end(),
+                "$Date: 2027/01/01 $ $DateTime: 2027/01/01 13:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/01 13:13:23 -0500 EST $"
+            );
+        }
+        if std::path::Path::new("/usr/share/zoneinfo/Australia/Sydney").is_file() {
+            let sydney = String::from_utf8(expand("Australia/Sydney")).unwrap();
+            assert_eq!(
+                sydney.trim_end(),
+                "$Date: 2027/01/02 $ $DateTime: 2027/01/02 05:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/02 05:13:23 +1100 AEDT $"
+            );
+        }
     }
 
     #[test]
@@ -67462,12 +68229,13 @@ mod admin_surface_tests {
         let taken = save("Change:\tnew\n\nDescription:\n\tx\n\nFiles:\n\t//depot/b\n");
         assert!(taken.contains("can't be added"), "{taken}");
         assert_eq!(state.read_ok().next_change, number + 1);
-        assert_eq!(state.read_ok().changes[&number].description, "y");
+        assert_eq!(state.read_ok().changes[&number].description, "y\n");
         assert_eq!(holds(number), "b new old");
-        // All lines of a description come back as they were sent.
+        // All lines of a description come back as they were sent, ending the
+        // last line like a form does.
         let long = "one\n\n  two\n\tthree";
         save(&format!("Change:\t{number}\n\nDescription:\n\tone\n\n\t  two\n\t\tthree\n\n"));
-        assert_eq!(state.read_ok().changes[&number].description, long);
+        assert_eq!(state.read_ok().changes[&number].description, format!("{long}\n"));
         let read = [with_args("user-change", &["-o", &number.to_string()])];
         let read = format!("{:?}", text(&run(&root, &state, &read)));
         assert!(read.contains(r"\n\tone\n\t\n\t  two\n\t\tthree\n"), "{read}");
@@ -67515,6 +68283,274 @@ mod admin_surface_tests {
             "the manual refusal audit record is missing or duplicated: {funcs:?}"
         );
         clear_log_env();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_timezone_fixture(state: &Arc<RwLock<State>>, time: i64) {
+        let mut st = state.write_ok();
+        let mut file = file_record("alpha\nbeta\n");
+        file.head_rev = 1;
+        file.head_action = "add".to_string();
+        file.head_type = "text".to_string();
+        file.head_time = time;
+        file.head_change = 1;
+        file.head_mod_time = time;
+        if let Some(revision) = file.revisions.first_mut() {
+            revision.time = time;
+            revision.change = 1;
+        }
+        st.files.insert("//depot/file.txt".to_string(), file);
+        st.changes.insert(
+            1,
+            ChangeRecord {
+                number: 1,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time,
+                description: "first change".to_string(),
+                files: vec!["//depot/file.txt".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        st.label_specs.insert(
+            "testlabel".to_string(),
+            LabelRecord {
+                name: "testlabel".to_string(),
+                owner: "alice".to_string(),
+                time,
+                description: "test".to_string(),
+                options: "unlocked noautoreload".to_string(),
+                view: "//depot/...".to_string(),
+            },
+        );
+        st.jobs.insert(
+            "testjob".to_string(),
+            JobRecord {
+                name: "testjob".to_string(),
+                status: "open".to_string(),
+                user: "alice".to_string(),
+                time,
+                description: "test job".to_string(),
+            },
+        );
+        st.user_specs.insert(
+            "alice".to_string(),
+            UserRecord {
+                name: "alice".to_string(),
+                email: "alice@example.com".to_string(),
+                full_name: "Alice".to_string(),
+                update: time,
+                access: time,
+            },
+        );
+        st.depots.insert(
+            "testdepot".to_string(),
+            DepotRecord {
+                name: "testdepot".to_string(),
+                time,
+                description: "test".to_string(),
+                kind: "local".to_string(),
+                map: "testdepot/...".to_string(),
+                stream_depth: String::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn date_rendering_follows_the_server_timezone_in_commands_and_forms() {
+        let _env = env_guard();
+        let root = scratch("timezone-render");
+        clear_log_env();
+        let state = admin_state();
+        let time = 1_798_827_203;
+        seed_timezone_fixture(&state, time);
+
+        let cases: &[(&str, &str, &str, &str, &str, &str)] = &[
+            (
+                "UTC",
+                "2027/01/01",
+                "2027/01/01 18:13:23",
+                "+0000 UTC",
+                "2027-01-01 18:13:23.000000000 0000",
+                "2027/01/01 18:13:23",
+            ),
+            (
+                "America/New_York",
+                "2027/01/01",
+                "2027/01/01 13:13:23",
+                "-0500 EST",
+                "2027-01-01 18:13:23.000000000 -0500",
+                "2027/01/01 13:13:23",
+            ),
+            (
+                "Australia/Sydney",
+                "2027/01/02",
+                "2027/01/02 05:13:23",
+                "+1100 AEDT",
+                "2027-01-01 18:13:23.000000000 1100",
+                "2027/01/02 05:13:23",
+            ),
+        ];
+        for (tz, date, datetime, suffix, diff, wall) in cases {
+            if *tz != "UTC" && !std::path::Path::new("/usr/share/zoneinfo").join(tz).is_file() {
+                continue;
+            }
+            {
+                let mut st = state.write_ok();
+                st.clients.insert(
+                    "wsa".to_string(),
+                    format!(
+                        "Client:\twsa\n\nUpdate:\t{wall}\n\nAccess:\t{wall}\n\nOwner:\talice\n\nRoot:\t/ws/wsa\n\nDescription:\n\t\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //wsa/...\n"
+                    ),
+                );
+            }
+            crate::datetime::with_timezone(tz, || {
+                let output = |frames: &[Message]| {
+                    let mut rendered = String::new();
+                    for frame in frames {
+                        if let Some(data) = frame.get_str("data") {
+                            rendered.push_str(data);
+                        } else if let Some(fmt) = frame.get_str("fmt0") {
+                            let mut line = fmt.to_string();
+                            for (key, value) in &frame.fields {
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                line = line.replace(
+                                    &format!("%{}%", String::from_utf8_lossy(key)),
+                                    &String::from_utf8_lossy(value),
+                                );
+                            }
+                            rendered.push_str(&line);
+                            rendered.push('\n');
+                        }
+                    }
+                    rendered
+                };
+                let frames = run(&root, &state, &[with_args("user-changes", &[])]);
+                assert_eq!(
+                    output(&frames),
+                    format!("Change 1 on {date} by alice@wsa 'first change'\n"),
+                    "{tz} changes"
+                );
+                let frames = run(&root, &state, &[with_args("user-changes", &["-t"])]);
+                assert_eq!(
+                    output(&frames),
+                    format!("Change 1 on {datetime} by alice@wsa 'first change'\n"),
+                    "{tz} changes -t"
+                );
+                let frames = run(&root, &state, &[with_args("user-describe", &["-s", "1"])]);
+                let described = output(&frames);
+                assert!(
+                    described.starts_with(&format!(
+                        "Change 1 by alice@wsa on {datetime}\n\n\tfirst change\n\nAffected files ...\n\n"
+                    )) && described.contains("//depot/file.txt#1 add"),
+                    "{tz} describe: {described}"
+                );
+                let frames = run(&root, &state, &[with_args("user-filelog", &["//depot/file.txt"])]);
+                assert_eq!(
+                    output(&frames),
+                    format!(
+                        "//depot/file.txt\n#1 change 1 add on {date} by alice@wsa (text) 'first change'\n"
+                    ),
+                    "{tz} filelog"
+                );
+                let frames = run(&root, &state, &[with_args("user-annotate", &["-u", "//depot/file.txt"])]);
+                let annotated = output(&frames);
+                assert_eq!(
+                    annotated,
+                    format!(
+                        "//depot/file.txt#1 - add change 1 (text)\n1: alice {date} alpha\n1: alice {date} beta\n"
+                    ),
+                    "{tz} annotate"
+                );
+                let frames = run(&root, &state, &[with_args("user-label", &["-o", "testlabel"])]);
+                let spec = spec_output(&frames);
+                assert!(
+                    spec.contains(&format!("Update:\t{datetime}"))
+                        && spec.contains(&format!("Access:\t{datetime}")),
+                    "{tz} label form: {spec}"
+                );
+                let frames = run(&root, &state, &[with_args("user-job", &["-o", "testjob"])]);
+                assert!(
+                    spec_output(&frames).contains(&format!("Date:\t{datetime}")),
+                    "{tz} job form: {}",
+                    spec_output(&frames)
+                );
+                let frames = run(&root, &state, &[with_args("user-user", &["-o", "alice"])]);
+                let spec = spec_output(&frames);
+                assert!(
+                    spec.contains(&format!("Update:\t{datetime}"))
+                        && spec.contains(&format!("Access:\t{datetime}")),
+                    "{tz} user form: {spec}"
+                );
+                let frames = run(&root, &state, &[with_args("user-depot", &["-o", "testdepot"])]);
+                assert!(
+                    spec_output(&frames).contains(&format!("Date:\t{datetime}")),
+                    "{tz} depot form: {}",
+                    spec_output(&frames)
+                );
+                assert_eq!(fmt_diff_date(time), *diff, "{tz} diff header");
+
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz} info: {info}"
+                );
+                let mut tagged_info = with_args("user-info", &[]);
+                tagged_info.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+                let frames = run(&root, &state, &[tagged_info]);
+                let record = frames.iter().find(|frame| frame.func() == Some("client-FstatInfo")).expect("info record");
+                assert!(
+                    record.get_str("serverDate").is_some_and(|value| value.ends_with(suffix)),
+                    "{tz} tagged info: {record:?}"
+                );
+                let offset = crate::datetime::tz_offset_at(unix_now()).to_string();
+                assert_eq!(
+                    record.get_str("tzoffset"),
+                    Some(offset.as_str()),
+                    "{tz} tagged info offset: {record:?}"
+                );
+
+                let mut tagged_clients = with_args("user-clients", &[]);
+                tagged_clients.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+                let frames = run(&root, &state, &[tagged_clients]);
+                let client = frames
+                    .iter()
+                    .find(|frame| frame.get_str("client") == Some("wsa"))
+                    .expect("client record");
+                assert_eq!(client.get_str("Update"), Some("1798827203"), "{tz} client Update epoch");
+                assert_eq!(client.get_str("Access"), Some("1798827203"), "{tz} client Access epoch");
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn info_timezone_labels_match_reference_for_invalid_tz() {
+        let _env = env_guard();
+        let root = scratch("tz-invalid");
+        clear_log_env();
+        let state = admin_state();
+        for (tz, suffix) in [
+            ("garbage", "+0000 garbage"),
+            ("America/NoSuchZone", "+0000 America"),
+            ("/nonexistent/zone", "+0000 "),
+        ] {
+            crate::datetime::with_timezone(tz, || {
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz}: {info}"
+                );
+            });
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
