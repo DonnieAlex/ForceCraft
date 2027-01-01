@@ -17649,7 +17649,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
 
             "user-files" => {
                 let args = msg.args();
-                if pick::answers(&msg) {
+                let operands = file_operands(&args, &["-m"]);
+                if !tagged::on()
+                    && !operands.is_empty()
+                    && operands
+                        .iter()
+                        .all(|operand| split_shelf_spec(operand).is_some())
+                    && shelf_operands_are_shelves(state, &operands)
+                {
+                    let exclude_deleted = args
+                        .iter()
+                        .any(|arg| *arg == b"-e".as_slice());
+                    for operand in &operands {
+                        send_shelf_files(
+                            &mut stream,
+                            state,
+                            root,
+                            &user,
+                            operand,
+                            exclude_deleted,
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                } else if pick::answers(&msg) {
                     pick::files(&mut stream, state, root, (&client, &user, &cwd), &args)?;
                 } else {
                     send_files(&mut stream, state, root, &client, &user, &msg)?;
@@ -18822,8 +18844,33 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-print" if pick::answers(&msg) => {
-                let who = (client.as_str(), user.as_str(), cwd.as_str());
-                pick::print(&mut stream, &mut deferred, state, root, who, &msg, download_resume, wire_charset)?;
+                let args = msg.args();
+                let operands = file_operands(&args, &["-m", "-T", "-o"]);
+                if !tagged::on()
+                    && !operands.is_empty()
+                    && operands
+                        .iter()
+                        .all(|operand| split_shelf_spec(operand).is_some())
+                    && shelf_operands_are_shelves(state, &operands)
+                {
+                    let quiet = args.iter().any(|arg| *arg == b"-q".as_slice());
+                    for operand in &operands {
+                        send_shelf_print(
+                            &mut stream,
+                            &mut deferred,
+                            state,
+                            root,
+                            &user,
+                            operand,
+                            quiet,
+                            wire_charset,
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    let who = (client.as_str(), user.as_str(), cwd.as_str());
+                    pick::print(&mut stream, &mut deferred, state, root, who, &msg, download_resume, wire_charset)?;
+                }
             }
 
             "user-print" => {
@@ -18888,7 +18935,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 send_message_line(
                                     &mut stream,
                                     "805379477",
-                                    "Change %change% still has a shelf, which would be lost. Delete it with 'shelve -d -c %change%' first.",
+                                    "Change %change% has shelved files associated with it and can't be deleted.",
                                     &[("change", &n.to_string())],
                                 )?;
                             } else if count > 0 {
@@ -20857,6 +20904,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let args = msg.args();
                 let change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let delete = args.iter().any(|a| *a == b"-d".as_slice());
+                let force = args.iter().any(|a| *a == b"-f".as_slice());
                 let promote = args
                     .iter()
                     .any(|a| *a == b"-g".as_slice() || *a == b"--global".as_slice());
@@ -20931,72 +20979,146 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     continue;
                 }
                 if delete {
-                    let owner_ok = {
-                        let st = state.write_ok();
+                    let state_check: Result<Vec<String>, u8> = {
+                        let st = state.read_ok();
                         match st.changes.get(&n) {
-                            Some(rec) => rec.user == user || is_super_user(&st, &user),
-                            None => true,
+                            None => Err(0),
+                            Some(rec) if rec.user != user && !is_super_user(&st, &user) => Err(1),
+                            Some(rec) if rec.status != "pending" && rec.status != "shelved" => Err(2),
+                            Some(rec) => Ok(rec
+                                .shelved
+                                .iter()
+                                .map(|f| f.depot_file.clone())
+                                .collect()),
                         }
                     };
-                    if !owner_ok {
-                        deny_permission(&mut stream)?;
-                        send_release(&mut stream)?;
-                        continue;
-                    }
-                    let mut st = state.write_ok();
-                    let removed = if let Some(rec) = st.changes.get_mut(&n) {
-                        let before = rec.shelved.len() + rec.shelf_specs.len();
-                        if operands.is_empty() {
-                            rec.shelved.clear();
-                            rec.shelf_specs.clear();
-                        } else {
-                            let named = |depot: &str| operands.iter().any(|path| operand_names(&cwd, path, depot));
-                            rec.shelved.retain(|file| !named(&file.depot_file));
-                            rec.files.retain(|depot| !named(depot));
-                        }
-                        let left = rec.shelved.len() + rec.shelf_specs.len();
-                        if left > 0 {
-                            drop(st);
-                            let (left_text, number) = (left.to_string(), n.to_string());
+                    let shelved_paths = match state_check {
+                        Ok(value) => value,
+                        Err(0) => {
                             send_message_line(
                                 &mut stream,
-                                "285220253",
-                                match left < before {
-                                    true => "Shelved change %change% partially deleted, still contains %left% file(s).",
-                                    false => "No shelved file in change %change% matches the selected paths.",
-                                },
-                                &[("change", &number), ("left", &left_text)],
+                                "822220069",
+                                "Change %change% unknown.",
+                                &[("change", &n.to_string())],
                             )?;
                             send_release(&mut stream)?;
                             continue;
                         }
-                        let had = before > 0;
-                        // A deleted shelf is gone; a later private shelf on the
-                        // same changelist must not inherit global visibility.
-                        rec.global = false;
-                        if rec.status == "shelved" {
-                            rec.status = "pending".to_string();
+                        Err(1) => {
+                            deny_permission(&mut stream)?;
+                            send_release(&mut stream)?;
+                            continue;
                         }
-                        had
-                    } else {
-                        false
+                        Err(_) => {
+                            send_message_line(
+                                &mut stream,
+                                "822286363",
+                                "%change% is already committed.",
+                                &[("change", &format!("Change {}", n))],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
                     };
-                    drop(st);
-                    if removed {
-                        send_message_line(
-                            &mut stream,
-                            "285220253",
-                            "%change% shelved files deleted.",
-                            &[("change", &format!("Change {}", n))],
-                        )?;
-                    } else {
-                        send_message_line(
-                            &mut stream,
-                            "285220254",
-                            "%change% has no shelved files.",
-                            &[("change", &format!("Change {}", n))],
-                        )?;
+                    let mut unmatched = Vec::new();
+                    for operand in &operands {
+                        if !shelved_paths
+                            .iter()
+                            .any(|depot| operand_names(&cwd, operand, depot))
+                        {
+                            unmatched.push(depot_for(&cwd, operand));
+                        }
                     }
+                    if !unmatched.is_empty() {
+                        for path in &unmatched {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - file(s) not opened in that changelist.",
+                                &[("depotFile", path)],
+                            )?;
+                        }
+                        send_message_line(
+                            &mut stream,
+                            "805379471",
+                            "No shelved files in changelist to delete.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let mut st = state.write_ok();
+                    let Some(rec) = st.changes.get_mut(&n) else {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Change %change% unknown.",
+                            &[("change", &n.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    let before = rec.shelved.len() + rec.shelf_specs.len();
+                    let deleted_any = if operands.is_empty() {
+                        rec.shelved.clear();
+                        rec.shelf_specs.clear();
+                        before > 0
+                    } else {
+                        let named = |depot: &str| {
+                            operands.iter().any(|path| operand_names(&cwd, path, depot))
+                        };
+                        let old = rec.shelved.len();
+                        rec.shelved.retain(|file| !named(&file.depot_file));
+                        rec.files.retain(|depot| !named(depot));
+                        rec.shelved.len() < old
+                    };
+                    let left = rec.shelved.len() + rec.shelf_specs.len();
+                    if left > 0 {
+                        drop(st);
+                        if deleted_any {
+                            let (left_text, number) = (left.to_string(), n.to_string());
+                            send_message_line(
+                                &mut stream,
+                                "285220253",
+                                "Shelved change %change% partially deleted, still contains %left% file(s).",
+                                &[("change", &number), ("left", &left_text)],
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "805379471",
+                                "No shelved files in changelist to delete.",
+                                &[],
+                            )?;
+                        }
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    if before == 0 {
+                        drop(st);
+                        send_message_line(
+                            &mut stream,
+                            "805379471",
+                            "No shelved files in changelist to delete.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    // A deleted shelf is gone; a later private shelf on the
+                    // same changelist must not inherit global visibility.
+                    rec.global = false;
+                    if rec.status == "shelved" {
+                        rec.status = "pending".to_string();
+                    }
+                    drop(st);
+                    send_message_line(
+                        &mut stream,
+                        "285220253",
+                        "Shelved change %change% deleted.",
+                        &[("change", &n.to_string())],
+                    )?;
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -21154,16 +21276,6 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     })
                     .collect();
                 opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
-                if subset && opened.is_empty() {
-                    send_message_line(
-                        &mut stream,
-                        "285220264",
-                        "No open file in change %change% matches the selected paths.",
-                        &[("change", &n.to_string())],
-                    )?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
                 send_message_line(
                     &mut stream,
                     "285220241",
@@ -21171,9 +21283,46 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     &[("change", &n.to_string())],
                 )?;
                 if opened.is_empty() {
+                    if subset {
+                        for operand in &operands {
+                            let path = depot_for(&cwd, operand);
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - file(s) not opened in that changelist.",
+                                &[("depotFile", &path)],
+                            )?;
+                        }
+                    }
                     send_message_line(&mut stream, "805379471", "No files to shelve.", &[])?;
                     send_release(&mut stream)?;
                     continue;
+                }
+                if !force {
+                    let conflict = {
+                        let st = state.read_ok();
+                        st.changes.get(&n).and_then(|rec| {
+                            opened
+                                .iter()
+                                .find(|of| {
+                                    rec.shelved.iter().any(|sf| {
+                                        names_equal(&sf.depot_file, &of.depot_file)
+                                            || sf.depot_file == of.depot_file
+                                    })
+                                })
+                                .map(|of| of.depot_file.clone())
+                        })
+                    };
+                    if let Some(depot) = conflict {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - already shelved, use -f to update.",
+                            &[("depotFile", &depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
                 let mut files = Vec::new();
                 let mut file_types = HashMap::new();
@@ -21390,7 +21539,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 match rec {
                     Some(rec) if !rec.shelved.is_empty() => {
-                        let files: Vec<ShelvedFile> = rec
+                        let mut files: Vec<ShelvedFile> = rec
                             .shelved
                             .into_iter()
                             .filter(|file| {
@@ -21400,6 +21549,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     })
                             })
                             .collect();
+                        files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
                         if files.is_empty() {
                             send_message_line(
                                 &mut stream,
@@ -21458,9 +21608,17 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 client: client.clone(),
                                 file_type: kind.clone(),
                             };
-                            let rev = match f.base_rev {
-                                0 => record.as_ref().map_or(1, |record| record.head_rev),
-                                base => base,
+                            let rev = if matches!(
+                                f.action.as_str(),
+                                "add" | "branch" | "move/add"
+                            ) {
+                                "none".to_string()
+                            } else {
+                                let rev = match f.base_rev {
+                                    0 => record.as_ref().map_or(1, |record| record.head_rev),
+                                    base => base,
+                                };
+                                rev.to_string()
                             };
                             let said = format!(
                                 "{}#{rev} - unshelved, opened for {}",
@@ -21581,8 +21739,8 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     Some(_) => {
                         send_message_line(
                             &mut stream,
-                            "285220254",
-                            "%change% has no shelved files.",
+                            "554768759",
+                            "%change% - no file(s) to unshelve.",
                             &[("change", &format!("Change {}", n))],
                         )?;
                         send_release(&mut stream)?;
@@ -21590,9 +21748,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     None => {
                         send_message_line(
                             &mut stream,
-                            "822286363",
-                            "%change% is already committed.",
-                            &[("change", &format!("Change {}", n))],
+                            "822220069",
+                            "Change %change% unknown.",
+                            &[("change", &n.to_string())],
                         )?;
                         send_release(&mut stream)?;
                     }
@@ -22395,8 +22553,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             "dm-UnshelveFile" | "dm-UnshelveFileFailed" => {
                 // Answers come in the order the files were sent.
                 let sent = unshelving.pop_front();
-                if let Some((file, base, said)) = sent.filter(|_| msg.func() == Some("dm-UnshelveFile")) {
-                    open_unshelved(&mut state.write_ok(), file, base);
+                if let Some((file, base, said)) = sent {
+                    if msg.func() == Some("dm-UnshelveFile") {
+                        open_unshelved(&mut state.write_ok(), file, base);
+                    }
                     tell_unshelved(&mut stream, &said)?;
                 }
                 if unshelving.is_empty() {
@@ -28199,6 +28359,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 };
                 opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
                 if opened.is_empty() {
+                    if let Some(n) = requested_change {
+                        let pending = {
+                            let st = state.read_ok();
+                            st.changes.get(&n).is_some_and(|record| {
+                                record.status == "pending" || record.status == "shelved"
+                            })
+                        };
+                        if pending {
+                            send_message_line(
+                                &mut stream,
+                                "285219968",
+                                "Submitting change %change%.",
+                                &[("change", &n.to_string())],
+                            )?;
+                        }
+                    }
                     let text = match requested_change {
                         Some(_) => "No files to submit.",
                         None => "No files to submit from the default changelist.",
@@ -28258,14 +28434,25 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let blocked = {
+                let (blocked, shelf_block) = {
                     let st = state.read_ok();
-                    let refused = requested_change.and_then(|n| {
-                        submitted_blocks_submit(&st, n).or_else(|| shelf_blocks_submit(&st, n))
-                    });
-                    refused.or_else(|| half_move(&st, &opened))
+                    let shelf = requested_change.and_then(|n| shelf_blocks_submit(&st, n));
+                    let refused = requested_change
+                        .and_then(|n| submitted_blocks_submit(&st, n))
+                        .or_else(|| shelf.clone());
+                    (refused.or_else(|| half_move(&st, &opened)), shelf)
                 };
                 if let Some(message) = blocked {
+                    if shelf_block.is_some() {
+                        if let Some(n) = requested_change {
+                            send_message_line(
+                                &mut stream,
+                                "285219968",
+                                "Submitting change %change%.",
+                                &[("change", &n.to_string())],
+                            )?;
+                        }
+                    }
                     send_message_line(
                         &mut stream,
                         "805379471",
@@ -31567,12 +31754,8 @@ fn refuse_change_file(stream: &mut impl Write, path: &str) -> std::io::Result<()
 /// A submitted changelist keeps no shelf, so its shelved files would be lost.
 fn shelf_blocks_submit(st: &State, change: u32) -> Option<String> {
     let record = st.changes.get(&change)?;
-    (!record.shelved.is_empty() || !record.shelf_specs.is_empty()).then(|| {
-        format!(
-            "Change {change} still has a shelf, which a submit would lose. \
-             Delete it with 'shelve -d -c {change}', then submit again."
-        )
-    })
+    (!record.shelved.is_empty() || !record.shelf_specs.is_empty())
+        .then(|| format!("Change {change} has shelved files --  cannot submit."))
 }
 
 /// Unresolved records that block submitting any of the selected open files.
@@ -34574,6 +34757,230 @@ fn for_each_listing_row(
     for_each_snapshot_listing_row(state, user, patterns, max, visit)
 }
 
+/// Split a filespec that names a shelved change (`path@=N` or `@=N`).
+fn split_shelf_spec(pattern: &str) -> Option<(&str, u32)> {
+    let (path, number) = pattern.rsplit_once("@=")?;
+    let change = number.parse::<u32>().ok()?;
+    Some((path, change))
+}
+
+fn shelved_rev_number(file: &ShelvedFile, record: Option<&FileRecord>) -> u32 {
+    if matches!(file.action.as_str(), "add" | "branch" | "move/add") {
+        return 0;
+    }
+    if file.base_rev > 0 {
+        return file.base_rev;
+    }
+    record.map_or(0, |record| record.head_rev)
+}
+
+fn shelved_rev_text(file: &ShelvedFile, record: Option<&FileRecord>) -> String {
+    let number = shelved_rev_number(file, record);
+    if number == 0 {
+        "#none".to_string()
+    } else {
+        format!("#{number}")
+    }
+}
+
+fn shelved_describe_rev(file: &ShelvedFile, record: Option<&FileRecord>) -> String {
+    let number = shelved_rev_number(file, record);
+    if number == 0 {
+        "#1".to_string()
+    } else {
+        format!("#{number}")
+    }
+}
+
+fn shelved_kind(file: &ShelvedFile, record: Option<&FileRecord>) -> String {
+    if !file.file_type.is_empty() {
+        return file.file_type.clone();
+    }
+    record
+        .map(|record| record.head_type.clone())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "text".to_string())
+}
+
+enum ShelfSelection {
+    Matched(u32, Vec<ShelvedFile>),
+    MissingChange,
+    EmptyShelf,
+    NoMatch,
+}
+
+fn select_shelf(
+    state: &Arc<RwLock<State>>,
+    user: &str,
+    pattern: &str,
+) -> ShelfSelection {
+    let Some((path, change)) = split_shelf_spec(pattern) else {
+        return ShelfSelection::NoMatch;
+    };
+    let (record, visible) = {
+        let st = state.read_ok();
+        match st.changes.get(&change) {
+            Some(record) => (
+                Some(record.clone()),
+                shelf_visible_to(&st, user, record),
+            ),
+            None => (None, false),
+        }
+    };
+    let Some(record) = record else {
+        return ShelfSelection::MissingChange;
+    };
+    if !visible {
+        return ShelfSelection::MissingChange;
+    }
+    if record.shelved.is_empty() {
+        return ShelfSelection::EmptyShelf;
+    }
+    let mut files: Vec<ShelvedFile> = record
+        .shelved
+        .into_iter()
+        .filter(|file| {
+            path.is_empty()
+                || file.depot_file == path
+                || depot_matches(path, &file.depot_file)
+                || bare_name_eq(path, &file.depot_file)
+        })
+        .collect();
+    files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+    if files.is_empty() {
+        ShelfSelection::NoMatch
+    } else {
+        ShelfSelection::Matched(change, files)
+    }
+}
+
+fn report_shelf_miss(
+    stream: &mut impl Write,
+    pattern: &str,
+    selection: ShelfSelection,
+) -> std::io::Result<()> {
+    let (code, text) = match selection {
+        ShelfSelection::EmptyShelf => {
+            ("554768759", "%pattern% - no file(s) at that changelist number.")
+        }
+        _ => ("554768759", "%pattern% - no such file(s)."),
+    };
+    send_message_line(stream, code, text, &[("pattern", pattern)])
+}
+
+fn send_shelf_files(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    pattern: &str,
+    exclude_deleted: bool,
+) -> std::io::Result<()> {
+    match select_shelf(state, user, pattern) {
+        ShelfSelection::Matched(change, files) => {
+            for file in files {
+                if exclude_deleted && deletes_file(&file.action) {
+                    continue;
+                }
+                let record = record_for_path(state, root, &file.depot_file, metadata_store_reads());
+                let rev = shelved_rev_text(&file, record.as_ref());
+                let kind = shelved_kind(&file, record.as_ref());
+                let change_text = format!("change {change}");
+                send_message_line(
+                    stream,
+                    "352327915",
+                    "%depotFile%%depotRev% - %action% %change% (%type%)",
+                    &[
+                        ("depotFile", file.depot_file.as_str()),
+                        ("depotRev", rev.as_str()),
+                        ("action", file.action.as_str()),
+                        ("change", change_text.as_str()),
+                        ("type", kind.as_str()),
+                    ],
+                )?;
+            }
+            Ok(())
+        }
+        other => report_shelf_miss(stream, pattern, other),
+    }
+}
+
+fn send_shelf_print(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    pattern: &str,
+    quiet: bool,
+    charset: Charset,
+) -> std::io::Result<()> {
+    match select_shelf(state, user, pattern) {
+        ShelfSelection::Matched(change, files) => {
+            let attributes: DirtyMap<String, HashMap<String, String>> = DirtyMap::default();
+            let archives: Vec<ArchiveEntry> = Vec::new();
+            for file in files {
+                let record =
+                    record_for_path(state, root, &file.depot_file, metadata_store_reads());
+                let kind = shelved_kind(&file, record.as_ref());
+                let rev = shelved_rev_number(&file, record.as_ref());
+                let synthetic = FileRecord {
+                    head_rev: rev,
+                    head_action: file.action.clone(),
+                    head_type: kind,
+                    head_time: 0,
+                    head_change: change,
+                    head_mod_time: 0,
+                    ..FileRecord::default()
+                };
+                let revision = Revision {
+                    rev,
+                    action: file.action.clone(),
+                    change,
+                    time: 0,
+                    content: file.content.clone(),
+                    content_id: file.content_id.clone(),
+                    content_size: file.content_size,
+                    content_digest: file.content_digest.clone(),
+                };
+                send_print_revision(
+                    stream,
+                    deferred,
+                    &file.depot_file,
+                    &synthetic,
+                    &revision,
+                    quiet,
+                    "",
+                    &attributes,
+                    &archives,
+                    None,
+                    true,
+                    root,
+                    charset,
+                )?;
+            }
+            Ok(())
+        }
+        other => report_shelf_miss(stream, pattern, other),
+    }
+}
+
+fn shelf_operands_are_shelves(
+    state: &Arc<RwLock<State>>,
+    operands: &[String],
+) -> bool {
+    let st = state.read_ok();
+    operands.iter().all(|operand| match split_shelf_spec(operand) {
+        Some((_, change)) => st
+            .changes
+            .get(&change)
+            .map_or(true, |record| {
+                record.status == "pending" || record.status == "shelved"
+            }),
+        None => false,
+    })
+}
+
 fn send_files(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -34607,6 +35014,20 @@ fn send_files(
                 patterns.push(arg);
                 index += 1;
             }
+        }
+    }
+    if patterns.iter().any(|p| split_shelf_spec(p).is_some()) {
+        let mut normal = Vec::new();
+        for pattern in patterns.drain(..) {
+            if split_shelf_spec(&pattern).is_some() {
+                send_shelf_files(stream, state, root, user, &pattern, exclude_deleted)?;
+            } else {
+                normal.push(pattern);
+            }
+        }
+        patterns = normal;
+        if patterns.is_empty() {
+            return send_release(stream);
         }
     }
     if let Some(p) = patterns.first() {
@@ -35964,17 +36385,36 @@ fn send_describe(
         rec.files.sort();
         rec.files.truncate(most);
     }
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let show_shelf = args.iter().any(|arg| {
+        arg == "-S"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..].contains('S'))
+    });
     if tagged::on() {
-        let shelf = msg.args().iter().any(|arg| *arg == b"-S");
-        tagged::describe(stream, state, root, user, &rec, shelf, use_store)?;
+        tagged::describe(stream, state, root, user, &rec, show_shelf, use_store)?;
         return Ok(true);
     }
+    let pending_mark = if show_shelf
+        && !rec.status.is_empty()
+        && rec.status != "submitted"
+    {
+        " *pending*"
+    } else {
+        ""
+    };
     let header = format!(
-        "Change {} by {}@{} on {}\n\n\t{}\n\n",
+        "Change {} by {}@{} on {}{}\n\n\t{}\n\n",
         rec.number,
         rec.user,
         rec.client,
         fmt_date_time(rec.time),
+        pending_mark,
         text_block(&rec.description)
     );
     send_output_text(stream, &header)?;
@@ -36009,6 +36449,143 @@ fn send_describe(
             }
         }
     }
+    let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
+    let short = args.iter().any(|a| a == "-s");
+    let show_summary = args.iter().any(|a| a == "-ds");
+    if show_shelf {
+        send_output_text(stream, "Shelved files ...\n\n")?;
+        let mut shelf_files = rec.shelved.clone();
+        shelf_files.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+        let shelf_paths: Vec<String> = shelf_files
+            .iter()
+            .map(|file| file.depot_file.clone())
+            .collect();
+        let shelf_records = records_for_paths(state, root, &shelf_paths, use_store);
+        for file in &shelf_files {
+            let listed = {
+                let st = state.read_ok();
+                has_list_access(&st, &user, &file.depot_file)
+            };
+            if !listed {
+                continue;
+            }
+            let record = shelf_records.get(&file.depot_file);
+            let rev = shelved_describe_rev(file, record);
+            send_message_line(
+                stream,
+                "318839001",
+                "%depotFile%%depotRev% %action%",
+                &[
+                    ("depotFile", &file.depot_file),
+                    ("depotRev", &rev),
+                    ("action", &file.action),
+                ],
+            )?;
+        }
+        if !short {
+            send_output_text(stream, "\nDifferences ...\n")?;
+            for file in &shelf_files {
+                if matches!(
+                    file.action.as_str(),
+                    "add" | "branch" | "move/add"
+                ) {
+                    continue;
+                }
+                let readable = {
+                    let st = state.read_ok();
+                    has_read_access(&st, &user, &file.depot_file)
+                };
+                if !readable {
+                    continue;
+                }
+                let record = shelf_records.get(&file.depot_file);
+                let kind = shelved_kind(file, record);
+                let binary = kind.starts_with("binary");
+                let rev = shelved_describe_rev(file, record);
+                send_output_text(
+                    stream,
+                    &format!("\n==== {}{} ({}) ====\n\n", file.depot_file, rev, kind),
+                )?;
+                let old = record.map(|rec| {
+                    let base = if file.base_rev > 0 {
+                        file.base_rev
+                    } else {
+                        rec.head_rev
+                    };
+                    if let Some(revision) =
+                        rec.revisions.iter().find(|revision| revision.rev == base)
+                    {
+                        load_text_content(
+                            root,
+                            &revision.content,
+                            revision.content_size,
+                            &revision.content_id,
+                            binary,
+                        )
+                    } else if base == rec.head_rev {
+                        load_text_content(
+                            root,
+                            &rec.content,
+                            rec.content_size,
+                            &rec.content_id,
+                            binary,
+                        )
+                    } else {
+                        Some(String::new())
+                    }
+                }).unwrap_or_else(|| Some(String::new()));
+                let new = if deletes_file(&file.action) {
+                    Some(String::new())
+                } else {
+                    load_text_content(
+                        root,
+                        &file.content,
+                        file.content_size,
+                        &file.content_id,
+                        binary,
+                    )
+                };
+                let (Some(old), Some(new)) = (old, new) else {
+                    send_output_text(stream, "Binary file - no diff.\n")?;
+                    continue;
+                };
+                if show_summary {
+                    let (add_chunks, add_lines, del_chunks, del_lines, chg_chunks, chg_old, chg_new) =
+                        diff_summary_counts(&old, &new);
+                    send_output_text(
+                        stream,
+                        &format!(
+                            "add {add_chunks} chunks {add_lines} lines\ndeleted {del_chunks} chunks {del_lines} lines\nchanged {chg_chunks} chunks {chg_old} / {chg_new} lines\n"
+                        ),
+                    )?;
+                } else {
+                    let diff = linediff::diff_text(&old, &new, true);
+                    if charset.is_utf8() {
+                        send_output_text(stream, &diff)?;
+                    } else {
+                        match charset.encode_utf8(diff.as_bytes()) {
+                            Ok(encoded) => send_output_text_bytes(stream, &encoded)?,
+                            Err(error) => {
+                                let error = error.to_string();
+                                send_message_line(
+                                    stream,
+                                    "822220069",
+                                    "%message%",
+                                    &[("message", &error)],
+                                )?;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if short {
+            send_output_text(stream, "\n")?;
+        }
+        send_output_text(stream, "")?;
+        return Ok(true);
+    }
     send_output_text(stream, "Affected files ...\n\n")?;
     let mut affected = rec.files.clone();
     affected.sort();
@@ -36037,14 +36614,6 @@ fn send_describe(
             )?;
         }
     }
-    let args: Vec<String> = msg
-        .args()
-        .iter()
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
-    let short = args.iter().any(|a| a == "-s");
-    let show_summary = args.iter().any(|a| a == "-ds");
     if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
@@ -36716,7 +37285,11 @@ fn send_print_revision(
     root: &str,
     charset: Charset,
 ) -> std::io::Result<bool> {
-    let rev = format!("#{}", revision.rev);
+    let rev = if revision.rev == 0 {
+        "#none".to_string()
+    } else {
+        format!("#{}", revision.rev)
+    };
     let is_head = revision.rev == rec.head_rev;
     let action = if is_head {
         rec.head_action.clone()
@@ -37111,7 +37684,21 @@ fn send_print(
         .collect();
     let quiet = args.iter().any(|a| a == "-q");
     let all_revs = args.iter().any(|a| a == "-a");
-    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let mut patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let shelf_patterns: Vec<String> = patterns
+        .iter()
+        .filter(|pattern| split_shelf_spec(pattern).is_some())
+        .cloned()
+        .collect();
+    if !shelf_patterns.is_empty() {
+        patterns.retain(|pattern| split_shelf_spec(pattern).is_none());
+        for pattern in &shelf_patterns {
+            send_shelf_print(stream, deferred, state, root, user, pattern, quiet, charset)?;
+        }
+        if patterns.is_empty() {
+            return send_release(stream);
+        }
+    }
     // All revisions, an explicit `#rev` or a label need the history rows. A
     // bare head print reconstructs the head from the record fields instead.
     let needs_history = all_revs
@@ -43170,7 +43757,7 @@ mod stream_creation_tests {
             let frames = run(&root, &state, &[cwd_args("user-change", &ws, &["-d", "7"])]);
             frames.iter().filter_map(|f| f.get_str("fmt0")).collect::<Vec<_>>().join(" ")
         };
-        assert!(delete().contains("still has a shelf"));
+        assert!(delete().contains("has shelved files associated with it"));
         assert_eq!(state.read_ok().changes[&7].shelved.len(), 1);
         state.write_ok().changes.get_mut(&7).unwrap().shelved.clear();
         assert!(delete().contains("deleted"));
@@ -43317,8 +43904,8 @@ mod stream_creation_tests {
 
         // The open file is not sent; the client keeps its own copy of the last.
         let (yes, no) = (answer("dm-UnshelveFile"), answer("dm-UnshelveFileFailed"));
-        let frames = run(&root, &state, &[ask(&[]), yes.clone(), yes.clone(), no]);
-        let paths: Vec<_> = ["a", "new", "m2"].iter().map(|name| (format!("{ws}/{name}"), true)).collect();
+        let frames = run(&root, &state, &[ask(&[]), yes.clone(), no, yes.clone()]);
+        let paths: Vec<_> = ["a", "m2", "new"].iter().map(|name| (format!("{ws}/{name}"), true)).collect();
         assert_eq!(sent(&frames), paths, "{frames:?}");
         assert_eq!(released(&frames), 1);
         {
@@ -43398,13 +43985,507 @@ mod stream_creation_tests {
         let asks = |frames: &[Message]| frames.iter().any(|f| f.func() == Some("client-SendFile"));
 
         let frames = submit();
-        let told = |f: &Message| f.get_str("message").is_some_and(|t| t.contains("still has a shelf"));
+        let told = |f: &Message| {
+            f.get_str("message")
+                .is_some_and(|t| t.contains("has shelved files --  cannot submit"))
+        };
         assert!(frames.iter().any(told) && !asks(&frames), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("Submitting change %change%.")
+                && f.get_str("change") == Some("9")
+        }), "{frames:?}");
         assert_eq!(state.read_ok().changes[&9].shelf_specs.len(), 1);
         assert_eq!(state.read_ok().opened.len(), 1);
 
         state.write_ok().changes.get_mut(&9).unwrap().shelf_specs.clear();
         assert!(asks(&submit()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn shelved_entry(
+        depot: &str,
+        action: &str,
+        content: &[u8],
+        base_rev: u32,
+        kind: &str,
+    ) -> ShelvedFile {
+        ShelvedFile {
+            depot_file: depot.to_string(),
+            action: action.to_string(),
+            content: content.to_vec(),
+            content_id: String::new(),
+            content_size: content.len() as u64,
+            content_digest: md5_hex(content),
+            base_rev,
+            file_type: kind.to_string(),
+            moved: String::new(),
+        }
+    }
+
+    #[test]
+    fn shelve_refuses_second_shelf_without_force_and_preserves_it() {
+        let (root, state, ws) = case_workspace("shelf-force");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![depot.clone()],
+                    status: "shelved".to_string(),
+                    shelved: vec![shelved_entry(&depot, "edit", b"old shelf\n", 1, "text")],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.clone(),
+                action: "edit".to_string(),
+                local_file: format!("{ws}/a.txt"),
+                change: 7,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(&root, &state, &[cwd_args("user-shelve", &ws, &["-c", "7"])]);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("Shelving files for change %change%.")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%depotFile% - already shelved, use -f to update.")
+                && f.get_str("depotFile") == Some("//depot/a.txt")
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.func() == Some("client-SendFile")), "{frames:?}");
+        assert!(!frames.iter().any(|f| {
+            f.get_str("fmt0").is_some_and(|text| text.contains("files shelved"))
+        }), "{frames:?}");
+        assert_eq!(
+            state.read_ok().changes[&7].shelved[0].content_digest,
+            md5_hex(b"old shelf\n")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_and_print_resolve_shelf_text_binary_add_and_delete() {
+        let (root, state, ws) = case_workspace("shelf-read");
+        for depot in ["//depot/a.txt", "//depot/bin.dat", "//depot/gone.txt"] {
+            seed_source_file(&root, &state, depot, b"head\n", "add");
+        }
+        let bin_depot = "//depot/bin.dat".to_string();
+        state.write_ok().files.get_mut(&bin_depot).unwrap().head_type =
+            "binary".to_string();
+        let binary = b"\x00\xffbinary-shelf".to_vec();
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![
+                        "//depot/a.txt".to_string(),
+                        "//depot/bin.dat".to_string(),
+                        "//depot/gone.txt".to_string(),
+                        "//depot/new.txt".to_string(),
+                    ],
+                    status: "shelved".to_string(),
+                    shelved: vec![
+                        shelved_entry("//depot/a.txt", "edit", b"shelved a\n", 1, "text"),
+                        shelved_entry("//depot/bin.dat", "edit", &binary, 1, "binary"),
+                        shelved_entry("//depot/gone.txt", "delete", b"head\n", 1, "text"),
+                        shelved_entry("//depot/new.txt", "add", b"shelved new\n", 0, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let frames = run(&root, &state, &[cwd_args("user-files", &ws, &["@=7"])]);
+        let mut rows: Vec<(String, String, String, String, String)> = frames
+            .iter()
+            .filter(|f| {
+                f.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%)")
+            })
+            .map(|f| {
+                (
+                    f.get_str("depotFile").unwrap().to_string(),
+                    f.get_str("depotRev").unwrap().to_string(),
+                    f.get_str("action").unwrap().to_string(),
+                    f.get_str("change").unwrap().to_string(),
+                    f.get_str("type").unwrap().to_string(),
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "//depot/a.txt".to_string(),
+                    "#1".to_string(),
+                    "edit".to_string(),
+                    "change 7".to_string(),
+                    "text".to_string(),
+                ),
+                (
+                    "//depot/bin.dat".to_string(),
+                    "#1".to_string(),
+                    "edit".to_string(),
+                    "change 7".to_string(),
+                    "binary".to_string(),
+                ),
+                (
+                    "//depot/gone.txt".to_string(),
+                    "#1".to_string(),
+                    "delete".to_string(),
+                    "change 7".to_string(),
+                    "text".to_string(),
+                ),
+                (
+                    "//depot/new.txt".to_string(),
+                    "#none".to_string(),
+                    "add".to_string(),
+                    "change 7".to_string(),
+                    "text".to_string(),
+                ),
+            ]
+        );
+
+        let print = |pattern: &str| run(&root, &state, &[cwd_args("user-print", &ws, &[pattern])]);
+        let frames = print("//depot/a.txt@=7");
+        let header = frames
+            .iter()
+            .find(|f| f.get_str("fmt0").is_some_and(|text| text.starts_with("%depotFile%%depotRev%")))
+            .expect("print header");
+        assert_eq!(header.get_str("depotFile"), Some("//depot/a.txt"));
+        assert_eq!(header.get_str("depotRev"), Some("#1"));
+        assert_eq!(header.get_str("action"), Some("edit"));
+        assert_eq!(header.get_str("change"), Some("change 7"));
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelved a\n");
+
+        let frames = print("//depot/bin.dat@=7");
+        let header = frames
+            .iter()
+            .find(|f| f.get_str("fmt0").is_some_and(|text| text.starts_with("%depotFile%%depotRev%")))
+            .expect("binary header");
+        assert_eq!(header.get_str("type"), Some("binary"));
+        let mut body = Vec::new();
+        for frame in &frames {
+            if frame.func() == Some("client-OutputBinary") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(&data);
+                }
+            }
+        }
+        assert_eq!(body, binary);
+
+        let frames = print("//depot/new.txt@=7");
+        let header = frames
+            .iter()
+            .find(|f| f.get_str("fmt0").is_some_and(|text| text.starts_with("%depotFile%%depotRev%")))
+            .expect("add header");
+        assert_eq!(header.get_str("depotRev"), Some("#none"));
+        assert_eq!(header.get_str("action"), Some("add"));
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert_eq!(text, "shelved new\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn describe_shelf_shows_pending_header_and_shelved_actions() {
+        let (root, state, ws) = case_workspace("shelf-describe");
+        for depot in ["//depot/a.txt", "//depot/gone.txt"] {
+            seed_source_file(&root, &state, depot, b"head\n", "add");
+        }
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 5,
+                    description: "shelf".to_string(),
+                    files: Vec::new(),
+                    status: "shelved".to_string(),
+                    shelved: vec![
+                        shelved_entry("//depot/new.txt", "add", b"new\n", 0, "text"),
+                        shelved_entry("//depot/gone.txt", "delete", b"head\n", 1, "text"),
+                        shelved_entry("//depot/a.txt", "edit", b"edit\n", 1, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-describe", &ws, &["-s", "-S", "7"])],
+        );
+        let text: String = frames
+            .iter()
+            .filter(|f| f.func() == Some("client-OutputText"))
+            .filter_map(|f| f.get_str("data"))
+            .collect();
+        assert!(text.contains("*pending*"), "{text}");
+        assert!(text.contains("Shelved files ..."), "{text}");
+        assert!(!text.contains("Affected files ..."), "{text}");
+        let mut rows: Vec<(String, String, String)> = frames
+            .iter()
+            .filter(|f| f.get_str("fmt0") == Some("%depotFile%%depotRev% %action%"))
+            .map(|f| {
+                (
+                    f.get_str("depotFile").unwrap().to_string(),
+                    f.get_str("depotRev").unwrap().to_string(),
+                    f.get_str("action").unwrap().to_string(),
+                )
+            })
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("//depot/a.txt".to_string(), "#1".to_string(), "edit".to_string()),
+                ("//depot/gone.txt".to_string(), "#1".to_string(), "delete".to_string()),
+                ("//depot/new.txt".to_string(), "#1".to_string(), "add".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unshelve_reports_failed_add_with_none_revision_and_sorted_entries() {
+        let (root, state, ws) = case_workspace("shelf-unshelve-lines");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"head\n", "add");
+        state.write_ok().changes.insert(
+            9,
+            ChangeRecord {
+                number: 9,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "shelf".to_string(),
+                files: vec![depot.clone(), "//depot/new.txt".to_string()],
+                status: "shelved".to_string(),
+                shelved: vec![
+                    shelved_entry("//depot/new.txt", "add", b"shelf new\n", 0, "text"),
+                    shelved_entry(&depot, "edit", b"shelf a\n", 1, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let answer = |func: &str| {
+            let mut answer = cwd_args(func, &ws, &[]);
+            answer.put("user", "alice").put("client", "wsa");
+            answer
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[
+                cwd_args("user-unshelve", &ws, &["-s", "9", "-c", "9"]),
+                answer("dm-UnshelveFile"),
+                answer("dm-UnshelveFileFailed"),
+            ],
+        );
+        let told: Vec<String> = frames
+            .iter()
+            .filter(|f| f.get_str("fmt0") == Some("%message%"))
+            .filter_map(|f| f.get_str("message").map(str::to_string))
+            .collect();
+        assert_eq!(
+            told,
+            vec![
+                "//depot/a.txt#1 - unshelved, opened for edit".to_string(),
+                "//depot/new.txt#none - unshelved, opened for add".to_string(),
+            ],
+            "{frames:?}"
+        );
+        let st = state.read_ok();
+        assert!(st.opened.contains_key(&open_key("wsa", &format!("{ws}/a.txt"))));
+        assert!(!st.opened.contains_key(&open_key("wsa", &format!("{ws}/new.txt"))));
+        assert_eq!(st.changes[&9].shelved.len(), 2);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shelve_delete_reports_reference_text_and_keeps_shelf_on_refusal() {
+        let (root, state, ws) = case_workspace("shelf-delete");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![],
+                    status: "pending".to_string(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let say = |args: &[&str]| {
+            run(&root, &state, &[cwd_args("user-shelve", &ws, args)])
+                .into_iter()
+                .filter(|f| f.func() == Some("client-Message"))
+                .map(|f| {
+                    (
+                        f.get_str("fmt0").unwrap_or_default().to_string(),
+                        f.get_str("depotFile").unwrap_or_default().to_string(),
+                        f.get_str("change").unwrap_or_default().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let frames = say(&["-d", "-c", "7"]);
+        assert!(frames.iter().any(|(fmt, _, _)| {
+            fmt == "No shelved files in changelist to delete."
+        }), "{frames:?}");
+        state
+            .write_ok()
+            .changes
+            .get_mut(&7)
+            .unwrap()
+            .shelved
+            .push(shelved_entry(&depot, "edit", b"shelf\n", 1, "text"));
+        let frames = say(&["-d", "-c", "7", "//depot/nope.txt"]);
+        assert!(frames.iter().any(|(fmt, path, _)| {
+            fmt == "%depotFile% - file(s) not opened in that changelist."
+                && path == "//depot/nope.txt"
+        }), "{frames:?}");
+        assert!(frames.iter().any(|(fmt, _, _)| {
+            fmt == "No shelved files in changelist to delete."
+        }), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&7].shelved.len(), 1);
+        let frames = say(&["-d", "-c", "7"]);
+        assert!(frames.iter().any(|(fmt, _, change)| {
+            fmt == "Shelved change %change% deleted." && change == "7"
+        }), "{frames:?}");
+        let st = state.read_ok();
+        assert!(st.changes[&7].shelved.is_empty());
+        assert_eq!(st.changes[&7].status, "pending");
+        drop(st);
+        let frames = say(&["-d", "-c", "99"]);
+        assert!(frames.iter().any(|(fmt, _, change)| {
+            fmt == "Change %change% unknown." && change == "99"
+        }), "{frames:?}");
+        state.write_ok().changes.insert(
+            8,
+            ChangeRecord {
+                number: 8,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time: 0,
+                description: "done".to_string(),
+                files: Vec::new(),
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let frames = say(&["-d", "-c", "8"]);
+        assert!(frames.iter().any(|(fmt, _, change)| {
+            fmt == "%change% is already committed." && change == "Change 8"
+        }), "{frames:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn submit_and_delete_refusals_keep_the_shelf() {
+        let (root, state, ws) = case_workspace("shelf-refusals");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let local = format!("{ws}/a.txt");
+        {
+            let mut st = state.write_ok();
+            st.changes.insert(
+                9,
+                ChangeRecord {
+                    number: 9,
+                    user: "alice".to_string(),
+                    client: "wsa".to_string(),
+                    time: 0,
+                    description: "shelf".to_string(),
+                    files: vec![depot.clone()],
+                    status: "shelved".to_string(),
+                    shelved: vec![shelved_entry(&depot, "edit", b"shelf\n", 1, "text")],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.opened.open(OpenedFile {
+                moved: String::new(),
+                epoch: 0,
+                depot_file: depot.clone(),
+                action: "edit".to_string(),
+                local_file: local,
+                change: 9,
+                locked: false,
+                client: "wsa".to_string(),
+                file_type: "text".to_string(),
+            });
+        }
+        let frames = run(&root, &state, &[cwd_args("user-submit", &ws, &["-c", "9"])]);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("Submitting change %change%.")
+                && f.get_str("change") == Some("9")
+        }), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("message") == Some("Change 9 has shelved files --  cannot submit.")
+        }), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.func() == Some("client-SendFile")), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&9].shelved.len(), 1);
+        assert_eq!(state.read_ok().opened.len(), 1);
+        let frames = run(&root, &state, &[cwd_args("user-change", &ws, &["-d", "9"])]);
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0")
+                == Some("Change %change% has shelved files associated with it and can't be deleted.")
+                && f.get_str("change") == Some("9")
+        }), "{frames:?}");
+        assert_eq!(state.read_ok().changes[&9].shelved.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -56932,7 +58013,7 @@ mod lazy_write_tests {
             state.changes.insert(7, rec);
         });
         let mut shelve = message("user-shelve", "alice", "ws1", "/ws");
-        shelve.put("", "-c").put("", "7").put("", a);
+        shelve.put("", "-f").put("", "-c").put("", "7").put("", a);
         let mut open = Message::new();
         open.put("func", "dm-ShelveOpen")
             .put("path", "/ws/a.txt")

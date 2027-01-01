@@ -5089,3 +5089,19 @@ records; `configure show` adds `security`, `dataset.id` and
 | [`1841-server-2026-fields-design.txt`](1841-server-2026-fields-design.txt) | #740 | Design and emitted fields for counters, configure and group spec. |
 | [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Nine focused tests pass; full server suite 937 passed, 1 ignored; checks recorded. |
 | [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |
+
+## Shelf semantics, @=N and refusal contracts (issue #744, 2027-01-01)
+
+The server now refuses a second `shelve -c N` without `-f`, resolves shelved
+revisions in `files @=N` and `print @=N` for text and binary content, shows the
+pending/shelved header and shelved rows in `describe -S`, orders and reports
+unshelve clobbers as the reference does, and matches the reference text and
+exit codes for submit, change delete and shelf delete refusals. The stored
+shelf format is unchanged. Every release tag remains a testing-only build not
+for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1844-shelf-parity-behaviour.txt`](1844-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the nine shelf gaps, refusal wording and exit codes, binary round-trip probe and residual boundary. |
+| [`1845-shelf-parity-tests.txt`](1845-shelf-parity-tests.txt) | #744 | Focused shelf tests 16 passed, unshelve 6 passed, full server suite 943 passed, 1 ignored; prose, diff and evidence checks. |
+| [`1846-shelf-parity-parity.txt`](1846-shelf-parity-parity.txt) | #744 | Final parity run 337 passed, 0 failed, 18 known; nine shelf labels removed and all 22 shelf cases pass. |

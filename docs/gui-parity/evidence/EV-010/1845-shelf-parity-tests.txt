@@ -1,0 +1,48 @@
+Shelf tests and checks for issue #744
+Date: 2027-01-01
+Linux x86_64.
+
+Focused shelf tests:
+  cargo test --locked -p forcecraft shelf
+  16 passed, 0 failed
+
+The focused shelf run covers the existing shelf, subset, store and global
+shelf tests plus five new cases:
+  shelve_refuses_second_shelf_without_force_and_preserves_it
+  files_and_print_resolve_shelf_text_binary_add_and_delete
+  describe_shelf_shows_pending_header_and_shelved_actions
+  shelve_delete_reports_reference_text_and_keeps_shelf_on_refusal
+  submit_and_delete_refusals_keep_the_shelf
+
+Focused unshelve tests:
+  cargo test --locked -p forcecraft unshelve
+  6 passed, 0 failed
+
+The new unshelve case
+unshelve_reports_failed_add_with_none_revision_and_sorted_entries checks sorted
+depot order, the `#none` add line and the failed-add message while leaving the
+shelf and unopened file unchanged.
+
+Full server suite:
+  cargo test --locked -p forcecraft
+  260 library tests passed
+  655 binary tests passed, 1 ignored (656 run)
+  23 replication_forward integration tests passed
+  5 server_cli integration tests passed
+  total: 943 passed, 0 failed, 1 ignored
+
+Release build:
+  cargo build --locked --release -p forcecraft --bin forcecraft
+  finished cleanly with only the pre-existing `moves` unused-assignment warning
+
+Checks:
+  ./scripts/check-original-prose.sh
+  original-prose: ok
+  git diff --check
+  clean
+  scripts/check-evidence-index.sh
+  ok after adding records 1844-1846 (contiguous 1..1846, all indexed)
+
+Existing shelf/spec suites pass; the subset shelve test now uses `-f` because
+replacing an already shelved file without force is the reference refusal fixed
+by this issue.

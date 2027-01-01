@@ -1,0 +1,90 @@
+Shelf semantics, @=N and refusal contracts: behaviour
+Date: 2027-01-01
+Linux x86_64. Reference server 2026.2, build 3151160, observed from the outside only.
+
+This record lists the shelf behaviours changed for issue #744. The stored
+changelist and ShelvedFile shape is unchanged; the work uses the existing
+base_rev, file_type, content, content_id, content_size and content_digest
+fields.
+
+1. A second shelf without -f is refused
+
+Before: `shelve -c N` replaced the shelf and exited 0.
+After: the command still prints `Shelving files for change N.` on stdout, then
+prints `//depot/path - already shelved, use -f to update.` on stderr when one of
+the selected open files is already on that shelf, exits 1, starts no transfer
+and leaves the shelf unchanged. `-f` still replaces the selected entries.
+
+2. Shelved revisions in files and print
+
+`files @=N`, `files //depot/path@=N` and `print //depot/path@=N` now resolve the
+files on the shelf of a pending or shelved changelist:
+
+- files rows use the reference layout
+  `//depot/file#rev - action change N (type)`, with `#none` for an add and the
+  shelved base revision for edit/delete. Rows are ordered by depot path,
+  permission-gated by the shelf visibility rule, and filtered by the path
+  operand. An existing shelf with no matching path reports
+  `path@=N - no such file(s).`; a pending change with no shelf reports
+  `path@=N - no file(s) at that changelist number.`; a missing change reports
+  `@=N - no such file(s).`.
+- print emits the same header line and then the shelved text or binary body.
+  A shelved delete emits only its header. `-q` suppresses the header.
+  Missing or non-matching paths use the same messages as files. Submitted
+  changelist selectors still take the existing submitted-change path, so
+  `files //depot/...@=submitted` is unchanged.
+
+3. describe -S
+
+Before: `describe -s -S N` printed an `Affected files ...` section without a
+pending marker and without the shelf rows.
+After: the header ends with ` *pending*`; the section is `Shelved files ...`
+followed by sorted rows `... //depot/file#rev action` using `#1` for an add and
+the shelved revision otherwise. A non-short describe also lists shelf
+differences. Without `-S`, pending describe output is unchanged.
+
+4. unshelve ordering and clobber reporting
+
+Unshelve walks the selected shelf entries in depot-path order. A shelved add
+reports `//depot/new#none - unshelved, opened for add`; a client-side clobber
+failure for a writable local file still reports `Can't clobber writable file`
+and exits 1, but the failed file is not opened while the other entries are.
+The line is reported for the failed entry as the reference does. The shelf
+remains intact, and no open record or have revision is recorded for a failed
+file. A missing shelf change reports `Change N unknown.`; a change without a
+shelf reports `Change N - no file(s) to unshelve.`. The existing safety rule
+for a file already open in the workspace is kept: it is not overwritten and
+the command explains that the file is already open; this deliberate fork
+#92/#93 boundary is recorded in evidence 1802.
+
+5. submit, change -d and shelve -d refusal contracts
+
+- `submit -c N` on a shelved change with open files prints `Submitting change
+  N.` on stdout and `Change N has shelved files --  cannot submit.` on stderr,
+  exits 1, and leaves the shelf and opens untouched. With no open files it
+  prints `Submitting change N.` and `No files to submit.`, matching the
+  reference.
+- `change -d N` on a shelved change prints `Change N has shelved files
+  associated with it and can't be deleted.` on stderr, exits 1, and leaves the
+  shelf and change untouched.
+- `shelve -d -c N` deleting the last entry prints `Shelved change N deleted.`
+  on stdout, exits 0, clears the global flag and returns the change to pending.
+  Deleting one of several prints `Shelved change N partially deleted, still
+  contains M file(s).`; deleting with no shelf prints `No shelved files in
+  changelist to delete.` on stderr and exits 1 without changing the record.
+  An unknown change reports `Change N unknown.`; a submitted change reports
+  `Change N is already committed.`; an unmatched path operand reports
+  `//depot/path - file(s) not opened in that changelist.` followed by the
+  no-shelved-files line, without deleting any shelf entry.
+
+6. Live round-trip check
+
+A release server driven by the reference client shelved a binary edit, a text
+edit and a text add on change 2. `files @=2` listed the binary as
+`//depot/bin/data.bin#1 - edit change 2 (binary)` and the add as
+`//depot/ws/new.txt#none - add change 2 (text)`. `print
+//depot/bin/data.bin@=2` returned the header
+`//depot/bin/data.bin#1 - edit change 2 (binary)` followed by the exact shelf
+bytes (body md5 501cd77f3a3ba08f7229448fb16d78e0); unshelve restored the same
+bytes into the workspace. Refusals left the shelf and opened files in place.
+The server remains a testing-only build, not for production or important data.
