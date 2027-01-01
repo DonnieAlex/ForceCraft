@@ -381,15 +381,18 @@ pub(super) fn files(
             let mut found = false;
             for (depot, file) in &named {
                 for (rev, action, change) in pick.revisions(&st, depot, file, every) {
+                    if living && deletes_file(action) {
+                        continue;
+                    }
                     found = true;
-                    if rows.len() < left && !(living && deletes_file(action)) {
+                    if rows.len() < left {
                         let time = file.revisions.iter().find(|known| known.rev == rev).map_or(file.head_time, |known| known.time);
                         let kind = file.head_type.clone();
                         rows.push((depot.to_string(), rev, action.to_string(), change, kind, time.to_string()));
                     }
                 }
             }
-            (!found).then(|| pick.nothing(&st, client, !named.is_empty()))
+            (!found).then(|| pick.nothing(&st, client, !living && !named.is_empty()))
         };
         if let Some(refusal) = refusal {
             refuse(stream, &refusal)?;

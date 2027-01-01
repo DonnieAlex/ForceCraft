@@ -1,0 +1,70 @@
+EV-010 1854 — Deleted-file and merge/sync server parity run (issue #746, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #746
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from branch
+              issue/746-delete-merge-wording; fresh temporary roots, homes,
+              tickets, workspaces and loopback ports.
+
+Result
+------
+Before the change (master b6a4c3f, same harness):
+
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+
+After the code changes but before removing the five labels from the known
+list, all five cases matched and the harness reported:
+
+  parity-server: 331 passed, 5 failed, 19 known differences, 355 total
+  each of the five failures was "matches now; remove it from
+  parity-server.known"
+
+After removing the five known-list labels:
+
+  parity-server: 336 passed, 0 failed, 19 known differences, 355 total
+  exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-746-work/forcecraft-parity-server.6ASAaZ
+  (local scratch directory, not committed)
+
+The five cases now match reference stdout, stderr and exit status:
+
+  PASS  delete: files -e
+  PASS  delete: edit old
+  PASS  disk: revert
+  PASS  merge: outdated submit
+  PASS  merge: sync
+
+No previously passing case regressed. The `counters` case matched in this
+run; no depotStats timestamp race appeared.
+
+Known-list lines removed
+------------------------
+scripts/parity-server.known lost these lines (their two comment headings were
+removed as well because their only labels were these five):
+
+  # Deleted files: wording, an edit without a synced copy.
+  delete: files -e
+  delete: edit old
+  disk: revert
+
+  # Around merging: wording.
+  merge: outdated submit
+  merge: sync
+
+No other known-list line was added or changed by this issue. The remaining 19
+known differences are the prior 24 minus these five: 8 changelist cases
+(opened -c, reopen, retype, describe pending, submit again, files, delete
+twice, submit empty), 9 shelf cases (shelve again, describe -S, files, print,
+submit refused, change -d refused, unshelve, delete all, delete none), and 2
+end cases (changes, verify).
+
+Baseline cross-reference: EV-010 1838 records the 325 matched / 30 known
+baseline, EV-010 1843 records 328 matched / 27 known after #740, and EV-010
+1849 records 331 matched / 24 known after #742. This branch records 336
+matched / 19 known, 0 failed of 355.
+
+Every release tag remains a testing-only build not for production or
+important data.

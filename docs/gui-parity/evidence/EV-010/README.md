@@ -5129,3 +5129,20 @@ important data.
 | [`1849-move-history-parity-run.txt`](1849-move-history-parity-run.txt) | #742 | Final server parity run 331 passed, 0 failed, 24 known; three move cases removed from known list. |
 | [`1850-move-history-tests-and-checks.txt`](1850-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
 | [`1851-move-history-summary.txt`](1851-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
+
+## Deleted-file, revert/disk and merge/sync wording (issue #746, 2027-01-01)
+
+`files -e` on a deleted path reports no such file; editing a deleted file
+warns that it is deleted while keeping the old-revision refusal rules;
+reverting a locked open reports `unlocked and reverted`; an outdated submit
+reports the out-of-date resolve lines and errors in reference order and keeps
+the workspace revision; and syncing an opened file already recorded for
+resolve reports it is opened and not being changed without repeating the
+warning. Every release tag remains a testing-only build not for production or
+important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1852-delete-merge-behavior.txt`](1852-delete-merge-behavior.txt) | #746 | Per-case before/after behavior, reference probes and residual boundaries. |
+| [`1853-delete-merge-tests-and-checks.txt`](1853-delete-merge-tests-and-checks.txt) | #746 | Five focused tests, full server suite 956 passed / 1 ignored, release build and checks. |
+| [`1854-delete-merge-parity-run.txt`](1854-delete-merge-parity-run.txt) | #746 | Final server parity run 336 passed, 0 failed, 19 known; five labels removed. |

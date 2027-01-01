@@ -392,6 +392,13 @@ fn sync_open_file(
     let depot = step.depot.as_str();
     let (had, want) = (step.had.unwrap_or(0), step.want.unwrap_or(0));
     let work = format!("#{had}");
+    let key = resolve_key(asker.client, depot);
+    // An earlier failed submit already recorded this exact revision to resolve.
+    let covered = state.read_ok().resolves.get(&key).is_some_and(|record| {
+        !record.resolved
+            && record.source_rev == want
+            && (record.source_depot.is_empty() || record.source_depot == depot)
+    });
     if step.gone || want < had {
         if quiet {
             return Ok(());
@@ -424,6 +431,9 @@ fn sync_open_file(
     let text = "%depotFile%%workRev% - is opened and not being changed";
     let shown = format!("#{want}");
     send_message_line(stream, "301996379", text, &[("depotFile", depot), ("workRev", &shown)])?;
+    if covered {
+        return Ok(());
+    }
     let (code, text) = match is_foreign(asker.prog) {
         true => ("302061919", "%depotFile% - must %'resolve'% %revRange% before submitting"),
         false => ("352327942", "... %depotFile% - must resolve %revRange% before submitting"),
