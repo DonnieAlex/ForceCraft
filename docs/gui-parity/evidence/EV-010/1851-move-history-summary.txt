@@ -19,9 +19,9 @@ Changed files
 - Server/src/tagged.rs: filelog section rendering uses the shared history
   credits and section revisions.
 - docs/gui-parity/evidence/EV-010/README.md
-- docs/gui-parity/evidence/EV-010/1844-move-history-behavior.txt
-- docs/gui-parity/evidence/EV-010/1845-move-history-parity-run.txt
-- docs/gui-parity/evidence/EV-010/1846-move-history-tests-and-checks.txt
+- docs/gui-parity/evidence/EV-010/1848-move-history-behavior.txt
+- docs/gui-parity/evidence/EV-010/1849-move-history-parity-run.txt
+- docs/gui-parity/evidence/EV-010/1850-move-history-tests-and-checks.txt
 - docs/gui-parity/evidence/EV-010/1851-move-history-summary.txt
 - Orchestrator-owned integration edits in this PR: PARITY.md,
   Server/PARITY.md and scripts/parity-server.known (parity counts and removal
@@ -50,7 +50,7 @@ Acceptance state
 
 Tests and checks
 ----------------
-See EV-010 1846 for exact counts: the new focused filters pass, the full server
+See EV-010 1850 for exact counts: the new focused filters pass, the full server
 suite passes (951 passed, 0 failed, 1 ignored), and the prose, evidence-index
 and diff checks pass on the branch tree.
 
