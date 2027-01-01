@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1860 numbered records, contiguous 1-1860, and every
+Index status (2027-01-01): 1863 numbered records, contiguous 1-1863, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -35,7 +35,8 @@ fields (#740), 1844-1847 the fcc option and structured-output parity slice
 (#750), 1848-1851 move metadata and history continuity (#742), 1852-1854 shelf
 semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
 structured-answer field completion (#741), and 1858-1860 changelist lifecycle
-wording and pending describe (#743).
+wording and pending describe (#743), and 1861-1863 timezone-aware server
+date rendering (#747).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5181,3 +5182,18 @@ tag remains a testing-only build not for production or important data.
 | [`1858-changelist-behavior.txt`](1858-changelist-behavior.txt) | #743 | Per-command before/after behavior and reference probes for opened -c attribution and -m/-u/-C, reopen default/type and canonical modifier order, retype, pending describe including -m, submit/delete errors, description line ends and 31-byte changes/filelog short forms. |
 | [`1859-changelist-parity-run.txt`](1859-changelist-parity-run.txt) | #743 | Merged server parity run 349 passed, 0 failed, 6 known of 355; nine #743 labels removed from the merged 15 (base 24 minus #744 shelf nine), with shelf, move and #741 structured cases retained. |
 | [`1860-changelist-tests-and-checks.txt`](1860-changelist-tests-and-checks.txt) | #743 | Targeted filters, merged full server suite 993 passed and 1 ignored, release build, parity, prose/diff/evidence checks, changed files, residual boundaries and summary. |
+
+## Timezone-aware server date rendering (issue #747, 2027-01-01)
+
+Server date and time output follows the configured timezone (`TZ`) with TZif
+zone files, POSIX rules and DST transitions: `info`, handshake `tzoffset`,
+changes, describe, filelog, annotate, jobs/users/labels, forms, keyword
+expansion and diff headers. Stored Unix timestamps are unchanged and numeric
+formats stay untranslated. Every release tag remains a testing-only build not
+for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1861-timezone-rendering-behavior.txt`](1861-timezone-rendering-behavior.txt) | #747 | Reference comparison matrix under UTC, New York, Sydney DST and Rome for info, changes, describe, filelog, annotate, forms, keywords, diff headers and date specifications, with before/after behavior, ambiguous-time/invalid-TZ notes and DST coverage. |
+| [`1862-timezone-rendering-parity-run.txt`](1862-timezone-rendering-parity-run.txt) | #747 | Server parity runs under UTC and America/New_York on old base and merged reruns, kept sandboxes and timezone-pinning note. |
+| [`1863-timezone-rendering-tests-and-summary.txt`](1863-timezone-rendering-tests-and-summary.txt) | #747 | Changed files, targeted and full test counts, release build, checks, environment assumptions and residual bounds. |
