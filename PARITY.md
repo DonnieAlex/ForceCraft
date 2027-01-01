@@ -29,7 +29,7 @@ against version 2026.2; [Server parity](Server/PARITY.md) has that result.
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence | Last recorded |
 |---|---|---|---:|---:|---:|---|
-| Server, with writing | `p4d` `2026.2/3151160` | fork | 355 | **325** | **30 known** | 2027-01-01 |
+| Server, with writing | `p4d` `2026.2/3151160` | fork | 355 | **328** | **27 known** | 2027-01-01 |
 | Server | `p4d` `2025.2/2882317` | `forcecraft` `0.2.0` | 81 | **81** | **0** | 2026-12-07 |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.2.0` | 69 | **69** | **0** | 2026-12-07 |
 
@@ -119,7 +119,7 @@ wording or unsupported tunables; all of them are now fixed.
 
 | Harness | Cases | What it checks |
 |---|---:|---|
-| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 355 | Now also covers writing against version 2026.2: 325 match, 30 are [known differences](scripts/parity-server.known). Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
+| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 355 | Now also covers writing against version 2026.2: 328 match, 27 are [known differences](scripts/parity-server.known). Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
 | [`scripts/parity-client.sh`](scripts/parity-client.sh) | 69 | Official `p4` vs `fcc` on one ForceCraft server: specs, diffs, binary print, sync bytes/permissions, status/reconcile/clean/revert, aliases, error streams, `FCC*` aliases, ticket interop. |
 | [`scripts/parity.sh`](scripts/parity.sh) | 42 | Broad command/output parity between `p4` and `fcc`. |
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
@@ -128,7 +128,7 @@ wording or unsupported tunables; all of them are now fixed.
 | `cargo test --workspace` | 1803 | Server 905, client 330, egui 568. Two ignored. GPUI adds 50 opt-in checks. |
 
 All of the above pass at the recorded heads; the server suite is 81/81 on
-version 2025.2, the longer one matches 325 of 355 on 2026.2, and the client suite
+version 2025.2, the longer one matches 328 of 355 on 2026.2, and the client suite
 is 69/69.
 
 ## Running the parity suites
@@ -140,7 +140,7 @@ Requirements: a release build of ForceCraft and the official reference server
 ```sh
 cargo build --release
 
-scripts/parity-server.sh            # expected to exit 0 (325 match, 30 known differences)
+scripts/parity-server.sh            # expected to exit 0 (328 match, 27 known differences)
 scripts/parity-client.sh            # expected to exit 0
 scripts/parity.sh                   # p4 vs fcc command parity
 scripts/parity-authz.sh             # authorization parity
