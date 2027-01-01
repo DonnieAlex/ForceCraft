@@ -39,15 +39,40 @@ and reconcile adds carry the normalised type (`text` for a plain new file,
 `depotFile rev action change type digest fileSize expectedDigest expectedFileSize`;
 `resolve -n` and interactive previews carry
 `clientFile fromFile startFromRev endFromRev resolveType resolveFlag contentResolveType`
-(`3waytext` for text, `2wayraw` for binary); `resolved` carries
+(`3waytext` for a text merge prompt, `2wayraw` for binary sides and direct
+`-at`/`-ay` picks, text or binary); `resolved` carries
 `path toFile fromFile startToRev endToRev startFromRev endFromRev how resolveType`.
 
-`-Mj -ztag` was checked for have, opened -s, status, review, verify and
-client -o; all matched after the same normalisation.
+Status behaviour, including the `-A` and subdirectory cases, was re-probed
+against the reference server:
+
+- `status -A` opens files instead of previewing: used files become open for
+  `edit`/`delete` and untracked files for `add`, matching `opened` afterwards;
+  its structured records keep the status field shape and plain lines use local
+  paths.
+- From a subdirectory, `status`, `status -s` and `reconcile -n` only emit
+  entries under that directory; root-level opened, changed, deleted and added
+  files are omitted, and `localFile` is relative to the command directory.
+- Structured `status -s` orders opened records first, then the sorted merge of
+  non-add reconcile records and `dir/...` summaries, then ungrouped adds sorted
+  by local path; plain status lines sort all plan entries by local path.
+- `status -a -s`, `status -A -s`, `status -A -a/-e/-d` and other mixed summary
+  or all/subset combinations exit 1 with the reference usage line.
+- A typemap row such as `text+x //depot/tx/...` makes status preview report
+  `type text+x` for a new file, matching the actual open path.
+- `info` emits `depotStats` after `resourcePressureMem` for marshalled requests
+  (`-G`, `-Mj -ztag`, which carry `specstring`) with the readable counter body;
+  plain `-ztag info` omits it (the reference also omits it on its first request
+  before the counter cache exists; this server limits it to marshalled form
+  requests). The opaque `depotStatsEnc` field remains an explicit boundary.
+
+`-Mj -ztag` was checked for have, opened -s, status, review, verify, client -o
+and info; all matched after the same normalisation, with `depotStats` present
+in `-G info` and `-Mj -ztag info` after `resourcePressureMem`.
 
 `info` differs only in environment/boundary fields: server address spelling
 (`localhost` vs loopback address), random dataset ID, and the deliberately
-omitted `memoryManager` and `transportInfo` fields.
+omitted `memoryManager`, `transportInfo` and `depotStatsEnc` fields.
 
 ## Typemap application
 
@@ -64,19 +89,21 @@ is unchanged.
 The changed value was read back identically on reference and ForceCraft for
 client, label, branch, job, group, depot, stream, user, typemap and protect
 forms; the change form key layout also matched. Plain form output was left
-unchanged.
+unchanged. A legacy database with a non-empty protections table and no stored
+`protects_time` returns a non-zero `Update` value on load (database file time,
+persisted on the next save), so the protections form keeps that field.
 
 ## Parity harness
 
 Command shape:
 
   P4D_BIN=... P4BIN=... SERVER_BIN=target/release/forcecraft \
-    scripts/parity-server.sh --timeout 20
+    scripts/parity-server.sh --keep --timeout 20
 
-Result after merging master (#742/#750):
+Result after merging master (#742/#750) and the review fixes:
 
   parity-server: 331 passed, 0 failed, 24 known differences, 355 total
-  exit status 0; kept sandbox /tmp/forcecraft-parity-server.hRnsIe
+  exit status 0; kept sandbox under the issue scratch directory
 
 `scripts/parity-server.known` was not edited by this issue; it inherits the 24
 entries from master (#740/#742 removed six), and no previously passing case
@@ -84,7 +111,8 @@ regressed.
 
 ## Boundaries
 
-- `info` omits `memoryManager` and `transportInfo` as documented in 1844.
+- `info` omits `memoryManager` and `transportInfo` as documented in 1852, and
+  omits `depotStatsEnc` as an opaque-signature boundary.
 - `protects -g NAME` for a nonexistent group remains governed by the existing
   protection filter in `Server/src/protects.rs`; options/files and structured
   field order match for existing rules.

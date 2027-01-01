@@ -21,6 +21,12 @@ pub(super) fn on() -> bool {
     ON.get()
 }
 
+/// Whether the request carried a specification definition (marshalled forms
+/// and `-G`/`-Mj` replies do, `-ztag` does not).
+pub(super) fn forms() -> bool {
+    FORMS.get()
+}
+
 /// A new connection asks for nothing yet.
 pub(super) fn start() {
     ALWAYS.set(false);

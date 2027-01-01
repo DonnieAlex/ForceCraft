@@ -5143,6 +5143,6 @@ tag remains a testing-only build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1852-server-ztag-fields-design.txt`](1852-server-ztag-fields-design.txt) | #741 | Structured fields corrected, before/after field lists, form round-trips and explicit info/protects boundaries. |
-| [`1853-server-ztag-fields-tests.txt`](1853-server-ztag-fields-tests.txt) | #741 | Focused structured tests, metadata/typemap coverage, full server suite 963 passed, 1 ignored, and checks recorded. |
-| [`1854-server-ztag-fields-parity.txt`](1854-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes, typemap/form matrices, parity 331 passed/24 known, and boundaries. |
+| [`1852-server-ztag-fields-design.txt`](1852-server-ztag-fields-design.txt) | #741 | Structured fields corrected, status scoping/ordering/-A, typemap preview, resolve take types, marshalled info, legacy protections time, form round-trips and explicit boundaries. |
+| [`1853-server-ztag-fields-tests.txt`](1853-server-ztag-fields-tests.txt) | #741 | Focused structured/status/resolve/metadata tests, full server suite 973 passed, 1 ignored, and checks recorded. |
+| [`1854-server-ztag-fields-parity.txt`](1854-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes including review findings, typemap/form matrices, parity 331 passed/24 known, and boundaries. |

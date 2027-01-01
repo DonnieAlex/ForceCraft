@@ -2292,6 +2292,21 @@ fn load_spec_set(conn: &Connection, kind: &str) -> io::Result<HashSet<String>> {
     Ok(values)
 }
 
+/// Give a legacy protections table without a recorded update time a stable
+/// value from the database file instead of leaving the form field empty.
+fn backfill_protects_time(path: &Path, state: &mut State) {
+    if state.protects_time > 0 || state.protects.trim().is_empty() {
+        return;
+    }
+    let from_file = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .filter(|time| *time > 0);
+    state.protects_time = from_file.unwrap_or_else(crate::unix_now);
+}
+
 fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
     let conn = Connection::open(path).map_err(io_err)?;
     // Repair/upgrade the schema before reading: a pre-cutover database has no
@@ -2319,6 +2334,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
             state.dataset_id = id.to_string();
         }
     }
+    backfill_protects_time(path, &mut state);
     let legacy_files = state.files.clone_inner();
     let legacy_changes = state.changes.clone_inner();
     let legacy_opened = state.opened.clone_inner();
@@ -3607,6 +3623,9 @@ pub(crate) fn save_on(
 
 /// One-time (or repair) import from the legacy JSON state: everything is dirty.
 pub fn migrate_from_json(root: &str, state: &mut State) -> io::Result<()> {
+    if state.protects_time <= 0 && !state.protects.trim().is_empty() {
+        state.protects_time = crate::unix_now();
+    }
     state.files.mark_all_dirty();
     state.changes.mark_all_dirty();
     state.opened.mark_all_dirty();
@@ -4419,6 +4438,19 @@ mod tests {
         assert_eq!(upgraded, 0);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn legacy_protections_get_an_update_time_on_load() {
+        let root = scratch("legacy-protects-time");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.protects = "super user alice * //...\n".to_string();
+        state.protects_time = 0;
+        save(&root_s, &mut state).unwrap();
+        let loaded = load(&root_s).expect("metadata db");
+        assert!(loaded.protects_time > 0, "missing backfilled protections update time");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
