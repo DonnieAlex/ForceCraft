@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1847 numbered records, contiguous 1-1847, and every
+Index status (2027-01-01): 1851 numbered records, contiguous 1-1851, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -31,8 +31,8 @@ consolidation (PR #735), 1768-1770 the end-user guide and state audit
 (PR #734), 1771-1773 shipping the guide in both 17-entry archives,
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
 2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server surface
-fields (#740), and 1844-1847 the fcc option and structured-output parity slice
-(#750).
+fields (#740), 1844-1847 the fcc option and structured-output parity slice
+(#750), and 1848-1851 move metadata and history continuity (#742).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5112,3 +5112,20 @@ revision forms (#748) remain separate.
 | [`1845-fcc-tests.txt`](1845-fcc-tests.txt) | #750 | Focused client suites: 353 passed, 0 failed, 0 ignored; release build clean. |
 | [`1846-fcc-checks.txt`](1846-fcc-checks.txt) | #750 | 69/69 client parity, reference-server 34/34 and 31/31 matrices, prose, evidence index and diff checks. |
 | [`1847-fcc-summary.txt`](1847-fcc-summary.txt) | #750 | Delivered client surface, review-round fixes, residual server-side identity differences and dependencies on #741/#748. |
+
+## Move metadata and history continuity (issue #742, 2027-01-01)
+
+Moved files now match the reference across listings, history, attribution and
+integration: `fstat` names the other half and its revisions, `revert` reports
+the move/delete half first, `filelog` continues into the old name with
+relationship lines, `annotate` follows branches and moves (including legacy
+move actions), and integration enforces the both-halves rule and the old-name
+action. Every release tag remains a testing-only build not for production or
+important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1848-move-history-behavior.txt`](1848-move-history-behavior.txt) | #742 | Per-command before/after behavior for fstat, revert, filelog, annotate and integrate, with file kinds and legacy records. |
+| [`1849-move-history-parity-run.txt`](1849-move-history-parity-run.txt) | #742 | Final server parity run 331 passed, 0 failed, 24 known; three move cases removed from known list. |
+| [`1850-move-history-tests-and-checks.txt`](1850-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
+| [`1851-move-history-summary.txt`](1851-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
