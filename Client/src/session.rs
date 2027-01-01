@@ -396,14 +396,18 @@ fn is_warning_or_error(code: &str) -> bool {
     code.starts_with('5') || code.starts_with('8')
 }
 
-/// Indentation the server's continuation records expect before their text.
-fn message_indent(code: &str) -> String {
-    let indent = match code {
+/// Indentation level the server's continuation records expect.
+fn message_level(code: &str) -> u32 {
+    match code {
         "335694874" | "318904554" => 2,
         "402725097" | "318839001" | "369171432" => 1,
         _ => 0,
-    };
-    "... ".repeat(indent)
+    }
+}
+
+/// Human and tagged text prefix for a continuation record.
+fn message_indent(code: &str) -> String {
+    "... ".repeat(message_level(code) as usize)
 }
 
 /// The numbered `codeN`/`fmtN` pairs of one server message record, in index
@@ -487,6 +491,9 @@ pub struct Session<'a> {
     downloads: HashMap<String, Download>,
     /// The merge being received and the file it is for.
     merge: Option<(Option<PathBuf>, Merge)>,
+    /// Fields gathered from `client-FstatPartial` frames until the record's
+    /// terminating `client-FstatInfo` frame arrives.
+    fstat_pending: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     deferred: VecDeque<Message>,
     error: bool,
     received: u64,
@@ -664,6 +671,7 @@ impl<'a> Session<'a> {
             download_resume: false,
             already_merged: false,
             merge: None,
+            fstat_pending: None,
             print_sink: None,
             print_skip: 0,
             print_remaining: None,
@@ -770,15 +778,28 @@ impl<'a> Session<'a> {
                 let message = format!("fcc: write print output: {error}");
                 self.report(&message, true);
             }
-            None if self.output.is_machine() && self.output.legacy => {
+            None => self.emit_data_frame(data),
+        }
+    }
+
+    /// Write one raw output frame with the selected representation.
+    fn emit_data_frame(&mut self, data: &[u8]) {
+        if self.output.legacy {
+            if self.output.is_machine() {
                 self.write_record(Record::data(data), false);
+            } else {
+                self.ui.text(data);
             }
-            None if self.output.is_machine() => match self.output.format {
-                Format::Json => self.ui.text(&output::reference_json_data(data)),
-                Format::Marshalled => self.ui.text(&output::reference_marshal_text(data)),
-                _ => self.ui.text(data),
-            },
-            None => self.ui.text(data),
+            return;
+        }
+        if !self.output.is_machine() {
+            self.ui.text(data);
+            return;
+        }
+        match self.output.format {
+            Format::Json => self.ui.text(&output::reference_json_data(data)),
+            Format::Marshalled => self.ui.text(&output::reference_marshal_text(data)),
+            _ => self.ui.text(data),
         }
     }
 
@@ -951,10 +972,14 @@ impl<'a> Session<'a> {
             let func = msg.func().unwrap_or("").to_string();
             match func.as_str() {
                 "release" => {
+                    self.flush_fstat_pending();
                     self.send_simple("release2")?;
                     return Ok(());
                 }
-                "release2" => return Ok(()),
+                "release2" => {
+                    self.flush_fstat_pending();
+                    return Ok(());
+                }
                 // The greeting, which precedes everything else.
                 "protocol" => {
                     self.download_resume = msg.get_str("downloadResume") == Some("1");
@@ -985,7 +1010,8 @@ impl<'a> Session<'a> {
                         self.spec = Some(String::from_utf8_lossy(data).into_owned());
                     }
                 }
-                "client-FstatInfo" => self.show_fstat(&msg),
+                "client-FstatInfo" => self.finish_fstat(&msg),
+                "client-FstatPartial" => self.partial_fstat(&msg),
                 "client-Prompt" => self.answer_prompt(&msg)?,
                 "client-SetPassword" => self.take_ticket(&msg),
                 "client-Crypto" => self.answer_crypto(&msg)?,
@@ -1167,15 +1193,11 @@ impl<'a> Session<'a> {
         if self.output.is_machine() && self.output.format != Format::Tagged {
             if warning_or_error {
                 let mut lines = Vec::new();
-                for (_, code, fmt) in entries.iter().rev() {
+                for (_, _, fmt) in entries.iter().rev() {
                     if fmt.is_empty() {
                         continue;
                     }
-                    lines.push(format!(
-                        "{}{}",
-                        message_indent(code),
-                        render(fmt, msg)
-                    ));
+                    lines.push(render(fmt, msg));
                 }
                 let data = if lines.is_empty() {
                     String::new()
@@ -1210,23 +1232,23 @@ impl<'a> Session<'a> {
                 self.ui.text(&bytes);
             } else {
                 let mut lines = Vec::new();
+                let mut level = 0;
                 for (_, code, fmt) in entries.iter().rev() {
                     if fmt.is_empty() {
                         continue;
                     }
-                    lines.push(format!(
-                        "{}{}",
-                        message_indent(code),
-                        render(fmt, msg)
-                    ));
+                    if lines.is_empty() {
+                        level = message_level(code);
+                    }
+                    lines.push(render(fmt, msg));
                 }
                 if lines.is_empty() {
                     return;
                 }
                 let line = lines.join("\n");
                 let bytes = match self.output.format {
-                    Format::Json => output::reference_json_info(&line),
-                    Format::Marshalled => output::reference_marshal_info(&line),
+                    Format::Json => output::reference_json_info(&line, level),
+                    Format::Marshalled => output::reference_marshal_info(&line, level),
                     _ => Vec::new(),
                 };
                 self.ui.text(&bytes);
@@ -1243,6 +1265,47 @@ impl<'a> Session<'a> {
             } else {
                 self.ui.line(&line, is_warning_or_error(code));
             }
+        }
+    }
+
+    /// Collect one chunk of a field record that the server split into
+    /// `client-FstatPartial` frames. The terminating `client-FstatInfo` frame
+    /// ends and emits the combined record.
+    fn partial_fstat(&mut self, msg: &Message) {
+        let pending = self.fstat_pending.get_or_insert_with(Vec::new);
+        for (key, value) in &msg.fields {
+            if !key.is_empty() && key != b"func" {
+                pending.push((key.clone(), value.clone()));
+            }
+        }
+    }
+
+    fn finish_fstat(&mut self, msg: &Message) {
+        if let Some(mut pending) = self.fstat_pending.take() {
+            for (key, value) in &msg.fields {
+                if !key.is_empty() && key != b"func" {
+                    pending.push((key.clone(), value.clone()));
+                }
+            }
+            let mut combined = Message::new();
+            combined.fields = pending;
+            combined.put("func", "client-FstatInfo");
+            self.show_fstat(&combined);
+        } else if msg
+            .fields
+            .iter()
+            .any(|(key, _)| !key.is_empty() && key != b"func")
+        {
+            self.show_fstat(msg);
+        }
+    }
+
+    fn flush_fstat_pending(&mut self) {
+        if let Some(pending) = self.fstat_pending.take() {
+            let mut combined = Message::new();
+            combined.fields = pending;
+            combined.put("func", "client-FstatInfo");
+            self.show_fstat(&combined);
         }
     }
 
@@ -1291,18 +1354,22 @@ impl<'a> Session<'a> {
             .collect();
         match self.output.format {
             Format::Human | Format::Tagged => {
-                for (name, value) in &fields {
-                    if !output::field_visible(name) {
-                        continue;
+                if !self.output.message_tags {
+                    self.ui.text(&output::reference_tagged_fields(&fields));
+                } else {
+                    for (name, value) in &fields {
+                        if !output::field_visible(name) {
+                            continue;
+                        }
+                        let prefix = if name.starts_with("other") {
+                            "... ... "
+                        } else {
+                            "... "
+                        };
+                        self.ui.line(&format!("{prefix}{name} {value}"), false);
                     }
-                    let prefix = if name.starts_with("other") {
-                        "... ... "
-                    } else {
-                        "... "
-                    };
-                    self.ui.line(&format!("{prefix}{name} {value}"), false);
+                    self.ui.line("", false);
                 }
-                self.ui.line("", false);
             }
             Format::Json => self
                 .ui
@@ -2493,11 +2560,7 @@ impl<'a> Session<'a> {
             // Keep the raw bytes so binary detection is not hidden by a lossy
             // text conversion.
             let rendered = diff_bytes(&dl.data, &local, unified);
-            if self.output.is_machine() {
-                self.write_record(Record::data(rendered.as_bytes()), false);
-            } else {
-                self.ui.text(rendered.as_bytes());
-            }
+            self.emit_data_frame(rendered.as_bytes());
         }
     }
 

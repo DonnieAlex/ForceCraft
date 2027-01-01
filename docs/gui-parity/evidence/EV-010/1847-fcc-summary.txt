@@ -1,21 +1,28 @@
 Issue #750 — client option and structured-output parity summary
 Date: 2027-01-01
 
-Delivered in Client/ only:
+Delivered in Client/ and docs/client-output.md:
 
 - `fcc sync -m` accepts and forwards a file limit, including joined -mN.
 - annotate forwards the documented options including -I, -T, --tab=N and
-  joined -d flags; changes forwards -i, -E, --stream, --nostream and joined
-  value forms; existing refusal messages stay original prose.
-- -ztag/-G/-Mj request server fields in the opening handshake and render the
-  reference tagged, JSON and marshalled shapes, including forms, plain
-  messages, warnings/errors, output frames and UTF-8 replacement.
+  joined -d flags; changes forwards -i, -E, --stream, --nostream,
+  --ignore-changeview, --me and joined value forms; changes help documents the
+  two long filters; existing refusal messages stay original prose.
+- -ztag/-G/-Mj request the protocol fields they need and render the reference
+  tagged, JSON and marshalled shapes, including forms, plain messages,
+  warnings/errors, output frames and UTF-8 replacement; `-Mg` keeps marshal
+  framing and requests only specstring unless `-ztag` is also present.
+- `client-FstatPartial` chunks are joined until the record terminator, so
+  structured describe and filelog return one record; diff bodies use the same
+  data-frame path; structured information records carry numeric levels and
+  reference multi-entry order/generic rules.
 - Ticket, charset, cancellation, proxy, query and local utility behaviour is
-  preserved; the desktop query stream keeps its internal record mode.
+  preserved; the desktop query stream and local diagnostics keep their
+  internal/self-described records, documented as distinct from server replies.
 
-Checks: focused client tests 344 passed (0 failed, 0 ignored); client parity
-suite 69/69; reference-server structured matrix 34/34 byte matches; original
-prose, diff check and evidence index checks pass.
+Checks: focused client tests 350 passed (0 failed, 0 ignored); client parity
+suite 69/69; reference-server structured matrices 34/34 and 25/25 byte matches;
+original prose, diff check and evidence index checks pass.
 
 Boundaries and dependencies:
 

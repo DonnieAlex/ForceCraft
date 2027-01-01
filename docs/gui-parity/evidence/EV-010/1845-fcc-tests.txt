@@ -7,32 +7,36 @@ $ CARGO_BUILD_JOBS=4 cargo test --locked -p forcecraft-client -- --test-threads=
 
 Results, separate test binaries:
 
-- library unit tests: 226 passed, 0 failed, 0 ignored
+- library unit tests: 227 passed, 0 failed, 0 ignored
 - fcc binary unit tests: 76 passed, 0 failed, 0 ignored
 - fccload: 0 tests
-- cli_parity: 5 passed, 0 failed
+- cli_parity: 10 passed, 0 failed
 - output_golden: 11 passed, 0 failed
 - proxy_contract: 12 passed, 0 failed
 - session_contract: 14 passed, 0 failed
 - doc-tests: 0 tests
-Total: 344 passed, 0 failed, 0 ignored.
+Total: 350 passed, 0 failed, 0 ignored.
 
-Added or updated coverage:
+Added or updated coverage from this review round:
 
-- Client/tests/cli_parity.rs runs the real fcc binary against a loopback peer:
-  opening handshake tag/specstring per format, tagged and JSON field shapes,
-  marshal stat bytes, warning/error exit and stream rules, unchanged forwarding
-  of sync -m, annotate -I/-T/--tab, changes -i/--stream/--nostream/-E/joined
-  forms, refusal prose (#514), and U+FFFD replacement under -Mj.
-- Client/src/output.rs unit tests cover tagged other* nesting and marker
-  omission, sorted JSON fields, message generic/severity derivation, and the
-  short-string/integer marshal layout.
-- Client/src/main.rs unit tests cover -ztag, -z tag, -M j / -M g, -Mj -ztag,
-  -G precedence, listed accepted/refused options and updated help prose.
-- Client/tests/output_golden.rs golden files and Client/tests/session_contract.rs
-  expectations now match the reference tagged, JSON and marshal streams.
-- Existing ticket, UTF-8, charset, cancellation, proxy, query and local utility
-  tests still pass unchanged in behaviour.
+- partial field frames (`client-FstatPartial` followed by `client-FstatInfo`)
+  join into one record for -ztag, -Mj -ztag and -G -ztag on describe and
+  filelog;
+- diff and diff -du bodies use the reference data frames under -Mj, -G and
+  -ztag, including exact JSON and marshal byte comparisons;
+- nested information records carry levels 1 and 2 without `... ` prefixes in
+  -Mj and -Mg, and multi-entry messages keep the reference line order, level
+  and generic/severity selection;
+- -Mg greeting has specstring without tag, plain info marshals to code info
+  with integer level, and -G still requests both variables;
+- reference helper unit tests cover message kind selection and marshal
+  integer/string layout; output_golden marshalled case asserts the -G tag
+  request through greeting_fields.
+
+Earlier added coverage retained: real CLI option forwarding for sync -m,
+annotate -I/-T/--tab, changes -i/--stream/--nostream/-E/joined forms; refusal
+prose (#514); U+FFFD replacement; tagged/JSON/marshal field shapes; ticket,
+UTF-8, charset, cancellation, proxy, query and local utility tests.
 
 Release build used for parity:
 

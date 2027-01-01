@@ -10,15 +10,20 @@ $ P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
 parity-client: 69 passed, 0 failed, 69 total
 (exit 0; reference client 2026.2/3151160.)
 
-Structured-output comparison against the reference client on one reference
-server (scratch script outside the repository, covering 34 commands and flag
-combinations): 34 matched byte-for-byte in exit status, stdout and stderr.
+Structured-output comparisons against the reference client on one reference
+server (scratch scripts outside the repository):
 
-Against the ForceCraft server built from this branch (35 cases including the
-changes option form): 31 matched; the four remaining are the server picking a
-different message code/wording for a missing print when the program name is
-fcc rather than a foreign client (server-side #740/#741 surface, not client
-rendering).
+- 34-case command/flag matrix: 34 matched byte-for-byte in exit status, stdout
+  and stderr;
+- 25-case describe/filelog/diff/-Mg matrix: 25 matched byte-for-byte.
+
+The compared commands and flags are listed in 1844; this is not a claim for
+other commands.
+
+Against the ForceCraft server built from this branch (35 earlier matrix cases):
+31 matched; the four remaining are the server picking a different message
+code/wording for a missing print when the program name is fcc rather than a
+foreign client (server-side surface, not client rendering).
 
 Other checks:
 
@@ -29,4 +34,4 @@ $ git diff --check
 (no output; exit 0)
 
 $ scripts/check-evidence-index.sh
-evidence-index: ok: 1844 numbered files, contiguous 1..1844, all indexed
+evidence-index: ok: 1847 numbered files, contiguous 1..1847, all indexed

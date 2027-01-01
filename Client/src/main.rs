@@ -1085,7 +1085,7 @@ fn write_outcome(
         let bytes = match output.format {
             Format::Json => {
                 if emits_spec(func) {
-                    output::reference_json_info(data)
+                    output::reference_json_info(data, 0)
                 } else {
                     output::reference_json_data(data.as_bytes())
                 }
@@ -2038,7 +2038,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 }
                 "marshalled" => {
                     require_no_value("--marshalled", &inline)?;
-                    apply_marshalled_output(&mut opts);
+                    apply_marshalled_output(&mut opts, true);
                 }
                 "tagged" | "tag" => {
                     require_no_value("--tagged", &inline)?;
@@ -2122,7 +2122,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                         };
                         match value.as_str() {
                             "j" => apply_json_output(&mut opts),
-                            "g" => apply_marshalled_output(&mut opts),
+                            "g" => apply_marshalled_output(&mut opts, false),
                             _ => {
                                 return Err(format!(
                                     "unknown -M format '-M{value}' (the supported forms are \
@@ -2132,7 +2132,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                         }
                         break;
                     }
-                    'G' => apply_marshalled_output(&mut opts),
+                    'G' => apply_marshalled_output(&mut opts, true),
                     'z' => {
                         let rest: String = chars[j + 1..].iter().collect();
                         if rest == "tag" || rest.starts_with("tag=") {
@@ -2217,8 +2217,13 @@ fn apply_json_output(opts: &mut Options) {
     }
 }
 
-fn apply_marshalled_output(opts: &mut Options) {
+/// Select marshalled output. `-G` also requests tagged fields; `-M g` keeps the
+/// marshal framing and only asks for form definitions unless -ztag is present.
+fn apply_marshalled_output(opts: &mut Options, tag: bool) {
     opts.output.format = Format::Marshalled;
+    if tag {
+        opts.output.tag = true;
+    }
 }
 
 fn apply_tagged_output(opts: &mut Options) {
@@ -3805,6 +3810,8 @@ fn command_option_help(topic: &str) -> Option<&'static str> {
              \x20 -u USER         list changes recorded for USER\n\
              \x20 --stream        only changes that contain a stream specification\n\
              \x20 --nostream      only changes without a stream specification\n\
+             \x20 --ignore-changeview  ignore the workspace ChangeView path limit\n\
+             \x20 --me            list changes recorded for the current user\n\
              \x20 -f              refused: the server has no restricted changelists to show\n"
         }
         "describe" => {
@@ -4077,8 +4084,8 @@ const COMMAND_DOCS: &[CommandDoc] = &[
     CommandDoc {
         topic: "changes",
         summary: "list changelists",
-        usage: "changes [-s STATUS] [-i] [-l | -L] [-t] [-r] [-e CHANGE] [-c CLIENT] [-u USER] [-E] [-m MAX] [--stream | --nostream] [FILE[REVISIONS] ...]",
-        detail: "Lists changelists, the newest first; those that touched the files named, if there are any. `-s` selects `pending`, `shelved` or `submitted`; with files the default is `submitted`. A file can have revisions, such as `//depot/a/...@10,@20`. `-l` prints full descriptions and `-L` their start; `-t` adds the time and `-r` turns the order around; `-e`, `-c` and `-u` filter by first number, client and user, with `-E` matching case-insensitively; `-i` includes integrated changes; `--stream` or `--nostream` filter on stream specifications; `-m` caps the rows for each file named. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
+        usage: "changes [-s STATUS] [-i] [-l | -L] [-t] [-r] [-e CHANGE] [-c CLIENT] [-u USER] [-E] [--me] [-m MAX] [--stream | --nostream] [--ignore-changeview] [FILE[REVISIONS] ...]",
+        detail: "Lists changelists, the newest first; those that touched the files named, if there are any. `-s` selects `pending`, `shelved` or `submitted`; with files the default is `submitted`. A file can have revisions, such as `//depot/a/...@10,@20`. `-l` prints full descriptions and `-L` their start; `-t` adds the time and `-r` turns the order around; `-e`, `-c` and `-u` filter by first number, client and user, with `-E` matching case-insensitively; `--me` selects the current user; `-i` includes integrated changes; `--stream` or `--nostream` filter on stream specifications; `--ignore-changeview` ignores the workspace ChangeView limit; `-m` caps the rows for each file named. There is no separate `shelved` command; use `changes -s shelved` to list shelved changes.",
     },
     CommandDoc {
         topic: "describe",
@@ -5590,7 +5597,11 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "  -G, --marshalled       Python-compatible records for record commands"
+        "  -G, --marshalled       Python-compatible records with named server fields"
+    );
+    let _ = writeln!(
+        text,
+        "  -Mg                    marshalled records without requesting named fields"
     );
     let _ = writeln!(
         text,
@@ -7582,6 +7593,10 @@ mod tests {
 
         let (opts, _, _) = parse_args(&strings(&["-Mg", "files"])).unwrap();
         assert_eq!(opts.output.format, Format::Marshalled);
+        assert_eq!(opts.output.greeting_fields(), (false, true));
+
+        let (opts, _, _) = parse_args(&strings(&["-Mg", "-ztag", "files"])).unwrap();
+        assert_eq!(opts.output.format, Format::Marshalled);
         assert_eq!(opts.output.greeting_fields(), (true, true));
 
         let (opts, _, _) = parse_args(&strings(&["-sI", "files"])).unwrap();
@@ -7853,7 +7868,16 @@ mod tests {
             ("annotate", vec!["-I", "-T, --tab=N", "-i"]),
             (
                 "changes",
-                vec!["-c CLIENT", "-i", "-E", "--stream", "--nostream", "-f"],
+                vec![
+                    "-c CLIENT",
+                    "-i",
+                    "-E",
+                    "--stream",
+                    "--nostream",
+                    "--ignore-changeview",
+                    "--me",
+                    "-f",
+                ],
             ),
             ("describe", vec!["-d", "-O, -S, -a, -m"]),
             ("passwd", vec!["-O, -P"]),

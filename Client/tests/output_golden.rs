@@ -484,10 +484,11 @@ fn error_records_match_golden_and_follow_stream_rules() {
 
 #[test]
 fn marshalled_files_match_the_python_compatibility_golden() {
-    let (out, err, error) = run_case(
+    let (out, err, error) = run_case_range(
         "user-files",
         &["//depot/..."],
         Format::Marshalled,
+        true,
         vec![fstat(&[
             ("depotFile", "//depot/a.txt"),
             ("rev", "1"),
@@ -496,6 +497,7 @@ fn marshalled_files_match_the_python_compatibility_golden() {
             ("type", "text"),
             ("time", "1700000000"),
         ])],
+        None,
     );
     assert!(!error);
     assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));

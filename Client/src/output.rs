@@ -1,10 +1,12 @@
-//! Machine-readable output formats for the `fcc` command-line client.
+//! Output rendering for the client core.
 //!
-//! The formats deliberately keep one record per output unit so a reader can
-//! process stdout and stderr without a parser that understands the wire
-//! protocol. JSON records use one object per line; tagged records use
-//! `field value` lines and a blank line between records; marshalled records use
-//! the small Python `marshal` subset that scripts already consume.
+//! Two shapes live here. The `Record`/`render` path keeps the self-described
+//! wrappers used by local utilities, local diagnostics and the desktop query
+//! stream (`OutputOptions::legacy`). The `reference_*` helpers own the
+//! server-boundary shapes: tagged `... ` field lines, sorted-key JSON records,
+//! line-delimited JSON data/info/message records and the small Python `marshal`
+//! subset. `Session`, `write_outcome` and the close-diff path delegate to these
+//! helpers so field ordering and escaping are decided in one place.
 //!
 //! Field values are strings, including numeric fields, because the wire records
 //! carry their text form. This keeps a value such as `#3` or `change 12`
@@ -40,8 +42,8 @@ pub struct OutputOptions {
     /// query stream and the local utility fixtures. The command line leaves
     /// this off so server replies keep the browser/script shapes.
     pub legacy: bool,
-    /// Also ask the server for named fields when `format` is JSON. Tagged and
-    /// marshalled output ask for them on their own.
+    /// Request tagged server fields (`-ztag`). `-G` turns this on as well;
+    /// `-Mg` asks only for form definitions (`specstring`) without fields.
     pub tag: bool,
 }
 
@@ -56,7 +58,7 @@ impl OutputOptions {
         if self.legacy {
             return (false, false);
         }
-        let tag = self.tag || matches!(self.format, Format::Tagged | Format::Marshalled);
+        let tag = self.tag || matches!(self.format, Format::Tagged);
         let spec = matches!(self.format, Format::Json | Format::Marshalled);
         (tag, spec)
     }
@@ -297,17 +299,22 @@ pub fn reference_json_fields(fields: &[(String, String)]) -> Vec<u8> {
     line.into_bytes()
 }
 
-/// Compute the generic and severity parts encoded in a numeric message id.
+/// Compute the generic and severity parts encoded in numeric message ids. A
+/// multi-message record keeps the highest severity and the generic of the last
+/// entry that reaches it.
 pub fn reference_message_kinds(codes: &[&str]) -> (u32, u32, &'static str) {
     let parsed: Vec<u32> = codes.iter().filter_map(|code| code.parse().ok()).collect();
-    let generic = parsed
-        .first()
-        .map_or(17, |code| (code >> 16) & 0xff);
     let severity = parsed
         .iter()
         .map(|code| (code >> 28) & 0x0f)
         .max()
         .unwrap_or(2);
+    let generic = parsed
+        .iter()
+        .rev()
+        .find(|code| ((*code >> 28) & 0x0f) == severity)
+        .or_else(|| parsed.last())
+        .map_or(17, |code| (code >> 16) & 0xff);
     let format = match severity {
         0 | 1 => "info",
         2 => "warning",
@@ -355,10 +362,10 @@ pub fn reference_json_data(data: &[u8]) -> Vec<u8> {
 }
 
 /// A formatted informational line in JSON form: data plus a numeric level.
-pub fn reference_json_info(text: &str) -> Vec<u8> {
+pub fn reference_json_info(text: &str, level: u32) -> Vec<u8> {
     let mut object = Map::new();
     object.insert("data".to_string(), Value::String(text.to_string()));
-    object.insert("level".to_string(), Value::Number(0u32.into()));
+    object.insert("level".to_string(), Value::Number(level.into()));
     let mut line = serde_json::to_string(&Value::Object(object))
         .expect("serializing info text cannot fail");
     line.push('\n');
@@ -406,11 +413,11 @@ pub fn reference_marshal_text(data: &[u8]) -> Vec<u8> {
 }
 
 /// One marshal dictionary for an informational line: `code` is `info`.
-pub fn reference_marshal_info(text: &str) -> Vec<u8> {
+pub fn reference_marshal_info(text: &str, level: u32) -> Vec<u8> {
     let mut out = vec![b'{'];
     marshal_ref_pair(&mut out, "code", b"info");
     marshal_ref_string(&mut out, b"level");
-    marshal_ref_int(&mut out, 0);
+    marshal_ref_int(&mut out, level);
     marshal_ref_pair(&mut out, "data", text.as_bytes());
     out.push(b'0');
     out
@@ -581,8 +588,28 @@ mod tests {
         expected.push(b'1');
         expected.push(b'0');
         assert_eq!(reference_marshal_fields(&fields), expected);
-        let info = reference_marshal_info("done");
-        assert!(info.windows(6).any(|window| window == b"leveli"));
+        let info = reference_marshal_info("done", 2);
+        assert!(info.windows(7).any(|window| window == b"leveli\x02"));
         assert!(info.starts_with(b"{s\x04\0\0\0codes\x04\0\0\0info"));
+        assert_eq!(
+            String::from_utf8(reference_json_info("done", 2)).unwrap(),
+            "{\"data\":\"done\",\"level\":2}\n"
+        );
+    }
+
+    #[test]
+    fn reference_message_kinds_use_highest_severity_and_last_generic() {
+        assert_eq!(
+            reference_message_kinds(&["822150148", "807542790"]),
+            (34, 3, "error")
+        );
+        assert_eq!(
+            reference_message_kinds(&["807542790", "822150148"]),
+            (1, 3, "error")
+        );
+        assert_eq!(
+            reference_message_kinds(&["805306368", "554768759"]),
+            (0, 3, "error")
+        );
     }
 }

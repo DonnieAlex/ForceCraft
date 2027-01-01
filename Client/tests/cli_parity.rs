@@ -51,13 +51,21 @@ fn reply(stream: &mut TcpStream, fields: &[(&str, &str)]) {
     send(stream, &message);
 }
 
-fn fields_reply(stream: &mut TcpStream, fields: &[(&str, &str)]) {
+fn send_fields(
+    stream: &mut TcpStream,
+    func: &str,
+    fields: &[(&str, &str)],
+) {
     let mut message = Message::new();
     for (name, value) in fields {
         message.put(*name, *value);
     }
-    message.put("func", "client-FstatInfo");
+    message.put("func", func);
     send(stream, &message);
+}
+
+fn fields_reply(stream: &mut TcpStream, fields: &[(&str, &str)]) {
+    send_fields(stream, "client-FstatInfo", fields);
 }
 
 fn release(stream: &mut TcpStream) {
@@ -129,6 +137,23 @@ fn marshal_string(out: &mut Vec<u8>, value: &[u8]) {
     out.push(b's');
     out.extend_from_slice(&(value.len() as i32).to_le_bytes());
     out.extend_from_slice(value);
+}
+
+fn marshal_int(out: &mut Vec<u8>, value: u32) {
+    out.push(b'i');
+    out.extend_from_slice(&(value as i32).to_le_bytes());
+}
+
+fn marshal_info(level: u32, text: &str) -> Vec<u8> {
+    let mut out = vec![b'{'];
+    marshal_string(&mut out, b"code");
+    marshal_string(&mut out, b"info");
+    marshal_string(&mut out, b"level");
+    marshal_int(&mut out, level);
+    marshal_string(&mut out, b"data");
+    marshal_string(&mut out, text.as_bytes());
+    out.push(b'0');
+    out
 }
 
 #[test]
@@ -234,6 +259,253 @@ fn structured_output_requests_fields_and_matches_reference_shapes() {
     expected.push(b'0');
     assert_eq!(output.stdout, expected);
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn marshalled_framing_without_tag_does_not_request_fields() {
+    let scratch = Scratch::new("mg");
+    let peer = spawn_peer(|stream| {
+        reply(
+            stream,
+            &[
+                ("code0", "285219960"),
+                ("fmt0", "User %user% logged in."),
+                ("user", "tester"),
+            ],
+        );
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["-Mg", "files", "//depot/..."]);
+    let hello = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(hello.get(b"tag").is_none());
+    assert!(hello.get(b"specstring").is_some());
+    let mut expected = vec![b'{'];
+    marshal_string(&mut expected, b"code");
+    marshal_string(&mut expected, b"info");
+    marshal_string(&mut expected, b"level");
+    marshal_int(&mut expected, 0);
+    marshal_string(&mut expected, b"data");
+    marshal_string(&mut expected, b"User tester logged in.");
+    expected.push(b'0');
+    assert_eq!(output.stdout, expected);
+}
+
+fn send_partial_record(stream: &mut TcpStream) {
+    send_fields(
+        stream,
+        "client-FstatPartial",
+        &[
+            ("change", "1"),
+            ("user", "alessio"),
+            ("depotFile0", "//depot/a.txt"),
+        ],
+    );
+    send_fields(
+        stream,
+        "client-FstatPartial",
+        &[("action0", "add"), ("depotFile1", "//depot/b.txt")],
+    );
+    fields_reply(stream, &[]);
+    release(stream);
+}
+
+#[test]
+fn partial_field_frames_join_into_one_record() {
+    let scratch = Scratch::new("partial");
+    let mut marshal_expected = vec![b'{'];
+    marshal_string(&mut marshal_expected, b"code");
+    marshal_string(&mut marshal_expected, b"stat");
+    for (name, value) in [
+        ("change", "1"),
+        ("user", "alessio"),
+        ("depotFile0", "//depot/a.txt"),
+        ("action0", "add"),
+        ("depotFile1", "//depot/b.txt"),
+    ] {
+        marshal_string(&mut marshal_expected, name.as_bytes());
+        marshal_string(&mut marshal_expected, value.as_bytes());
+    }
+    marshal_expected.push(b'0');
+    let tagged = "... change 1\n... user alessio\n... depotFile0 //depot/a.txt\n\
+                  ... action0 add\n... depotFile1 //depot/b.txt\n\n";
+    let json = "{\"action0\":\"add\",\"change\":\"1\",\"depotFile0\":\"//depot/a.txt\",\
+                \"depotFile1\":\"//depot/b.txt\",\"user\":\"alessio\"}\n";
+    let cases: &[(&[&str], &[u8])] = &[
+        (&["-ztag", "describe", "-s", "1"], tagged.as_bytes()),
+        (&["-ztag", "filelog", "//depot/file.txt"], tagged.as_bytes()),
+        (&["-Mj", "-ztag", "describe", "-s", "1"], json.as_bytes()),
+        (&["-Mj", "-ztag", "filelog", "//depot/file.txt"], json.as_bytes()),
+        (&["-G", "-ztag", "describe", "-s", "1"], &marshal_expected),
+        (&["-G", "-ztag", "filelog", "//depot/file.txt"], &marshal_expected),
+    ];
+    for (args, expected) in cases {
+        let peer = spawn_peer(send_partial_record);
+        let output = run_cli(&scratch, peer.port, args);
+        let _ = peer.hello.recv().unwrap();
+        let _ = peer.command.recv().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, *expected, "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn diff_bodies_use_reference_data_frames() {
+    let scratch = Scratch::new("diff");
+    let local_path = scratch.0.join("file.txt");
+    std::fs::write(&local_path, "alpha\nBETA\n").unwrap();
+    let local = local_path.to_string_lossy().into_owned();
+    let responses = move |flags: &'static str| {
+        let local = local.clone();
+        move |stream: &mut TcpStream| {
+            let mut open = Message::new();
+            open.put("handle", "diff")
+                .put("path", local.as_str())
+                .put("diffFlags", flags)
+                .put("func", "client-OpenDiff");
+            send(stream, &open);
+            let mut write = Message::new();
+            write
+                .put("handle", "diff")
+                .put("data", b"alpha\nbeta\n" as &[u8])
+                .put("func", "client-WriteDiff");
+            send(stream, &write);
+            let mut close = Message::new();
+            close.put("handle", "diff").put("func", "client-CloseDiff");
+            send(stream, &close);
+            release(stream);
+        }
+    };
+    let normal = "2c2\n< beta\n---\n> BETA\n";
+    let unified = "@@ -1,2 +1,2 @@\n alpha\n-beta\n+BETA\n";
+    let json_normal = "{\"data\":\"2c2\\n< beta\\n---\\n> BETA\\n\"}\n";
+    let json_unified =
+        "{\"data\":\"@@ -1,2 +1,2 @@\\n alpha\\n-beta\\n+BETA\\n\"}\n";
+    let cases: &[(&[&str], &str)] = &[
+        (&["-Mj", "diff"], json_normal),
+        (&["-Mj", "diff", "-du"], json_unified),
+        (&["-ztag", "diff"], normal),
+        (&["-ztag", "diff", "-du"], unified),
+        (&["-Mj", "-ztag", "diff"], json_normal),
+    ];
+    for (args, expected) in cases {
+        let flags = if args.iter().any(|arg| arg.contains('u')) {
+            "u"
+        } else {
+            ""
+        };
+        let peer = spawn_peer(responses(flags));
+        let output = run_cli(&scratch, peer.port, args);
+        let _ = peer.hello.recv().unwrap();
+        let _ = peer.command.recv().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            *expected,
+            "{args:?}"
+        );
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+    let marshal_normal = {
+        let mut expected = vec![b'{'];
+        marshal_string(&mut expected, b"code");
+        marshal_string(&mut expected, b"text");
+        marshal_string(&mut expected, b"data");
+        marshal_string(&mut expected, normal.as_bytes());
+        expected.push(b'0');
+        expected
+    };
+    let peer = spawn_peer(responses(""));
+    let output = run_cli(&scratch, peer.port, &["-G", "diff"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, marshal_normal);
+    assert!(output.stderr.is_empty());
+}
+
+fn send_nested_levels(stream: &mut TcpStream) {
+    for (code, fmt) in [("318839001", "affected one"), ("318904554", "affected two")] {
+        let mut message = Message::new();
+        message
+            .put("code0", code)
+            .put("fmt0", fmt)
+            .put("func", "client-Message");
+        send(stream, &message);
+    }
+    let mut nested = Message::new();
+    nested
+        .put("code0", "318839001")
+        .put("fmt0", "level one %a%")
+        .put("a", "A")
+        .put("code1", "318904554")
+        .put("fmt1", "level two %b%")
+        .put("b", "B")
+        .put("func", "client-Message");
+    send(stream, &nested);
+    release(stream);
+}
+
+#[test]
+fn nested_information_levels_and_message_order_match_reference() {
+    let scratch = Scratch::new("levels");
+    let peer = spawn_peer(send_nested_levels);
+    let output = run_cli(&scratch, peer.port, &["-Mj", "describe", "-s", "1"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"data\":\"affected one\",\"level\":1}\n\
+         {\"data\":\"affected two\",\"level\":2}\n\
+         {\"data\":\"level two B\\nlevel one A\",\"level\":2}\n"
+    );
+
+    // -Mg renders the same levels as marshal integer fields.
+    let peer = spawn_peer(send_nested_levels);
+    let output = run_cli(&scratch, peer.port, &["-Mg", "describe", "-s", "1"]);
+    let hello = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(hello.get(b"tag").is_none());
+    let mut expected = Vec::new();
+    expected.extend(marshal_info(1, "affected one"));
+    expected.extend(marshal_info(2, "affected two"));
+    expected.extend(marshal_info(2, "level two B\nlevel one A"));
+    assert_eq!(output.stdout, expected);
+}
+
+fn send_multi_entry(stream: &mut TcpStream) {
+    let mut message = Message::new();
+    message
+        .put("code0", "554768759")
+        .put("fmt0", "warn %a%")
+        .put("a", "A")
+        .put("code1", "805306368")
+        .put("fmt1", "err %b%")
+        .put("b", "B")
+        .put("func", "client-Message");
+    send(stream, &message);
+    release(stream);
+}
+
+#[test]
+fn multi_entry_message_kinds_and_data_match_reference() {
+    let scratch = Scratch::new("multi");
+    let peer = spawn_peer(send_multi_entry);
+    let output = run_cli(&scratch, peer.port, &["-Mj", "print", "//depot/x"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"code0\":554768759,\"code1\":805306368,\"data\":\"err B\\nwarn A\\n\",\
+         \"fmt0\":\"warn %a%\",\"fmt1\":\"err %b%\",\"generic\":0,\"severity\":3,\
+         \"severityformat\":\"error\"}\n"
+    );
 }
 
 #[test]
