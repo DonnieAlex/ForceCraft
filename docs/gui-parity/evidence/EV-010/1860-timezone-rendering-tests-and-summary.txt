@@ -25,7 +25,7 @@ Changed files
 - Server/src/lib.rs: exposes the shared datetime module to server modules.
 - Server/src/broker.rs: synthetic handshake tzoffset uses the current local
   offset instead of fixed 0.
-- docs/gui-parity/evidence/EV-010/README.md and records 1852-1854.
+- docs/gui-parity/evidence/EV-010/README.md and records 1858-1860.
 
 Targeted tests (cargo test --locked -p forcecraft <filter>)
 -----------------------------------------------------------
@@ -51,11 +51,16 @@ Targeted tests (cargo test --locked -p forcecraft <filter>)
 Full server suite
 -----------------
 cargo test --locked -p forcecraft
-  default host zone (Europe/London):
+  old base (before merging #741/#744), default host zone (Europe/London):
   -> 263 library, 669 binary (1 ignored), 23 replication integration,
      5 server_cli tests: 960 passed, 0 failed, 1 ignored.
-  TZ=America/New_York:
+  old base TZ=America/New_York:
   -> same split: 960 passed, 0 failed, 1 ignored.
+  merged master (#741/#744):
+  -> 263 library, 704 binary (1 ignored), 23 replication integration,
+     5 server_cli tests: 995 passed, 0 failed, 1 ignored.
+     (One full-run server_cli invocation hit the existing free_port bind
+     collision; the server_cli target reran 5/5 passing.)
 
 Release build
 -------------
@@ -92,8 +97,8 @@ Residual boundaries
 - Optional filelog -t formatting is unchanged (not added by this issue).
 - Parity runs used wrappers solely to pin TZ through the harness's env -i
   launch; script, reference binaries and release binary were unmodified.
-- The branch does not include #744 counters normalization; the known
-  depotStats second-boundary race was not encountered in these runs.
+- The merged branch includes #744 depotStats timestamp normalization;
+  the merged parity rerun reported 340 passed / 15 known / 0 failed.
 
 Every release tag remains a testing-only build not for production or important
 data.

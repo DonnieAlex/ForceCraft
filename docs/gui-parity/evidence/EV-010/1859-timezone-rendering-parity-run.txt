@@ -45,11 +45,18 @@ Result:
   kept sandbox:
   /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-NY/forcecraft-parity-server.wQ9N5a
 
-Both runs kept the identical 24 known-difference set from the branch baseline
-(EV-010 1849), so no previously passing case regressed and no new known entry
-is needed. The known-list entries remain unchanged because no entry changed
-match state. The counters depotStats second-boundary race noted for branches
-without #744 normalization was not observed in either run.
+Both old-base runs kept the identical 24 known-difference set from the
+pre-#744 baseline (EV-010 1849), so no previously passing case regressed. After
+merging master (#741/#744, which removed fifteen known labels and added the
+depotStats timestamp normalization), the merged branch was rerun with the
+reference binaries:
+
+  P4D_BIN=.../p4d  P4BIN=.../p4  scripts/parity-server.sh --keep --timeout 20
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.dVbHJv
+
+The merged rerun had no failures and kept the 15 active labels inherited from
+master; no new known entry is needed.
 
 Direct read-command cross-check
 -------------------------------
