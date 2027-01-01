@@ -324,7 +324,7 @@ pub(super) fn answer(
                 let step = |(rev, _, change)| Step { depot: depot.clone(), rev, change };
                 chosen.push((values, revs.into_iter().rev().map(step).collect::<Vec<_>>()));
             }
-            (!found).then(|| pick.nothing(&st, client, known))
+            (!found).then(|| pick.nothing_every(&st, client, known, true))
         };
         if let Some(refusal) = refusal {
             refuse(stream, &refusal)?;

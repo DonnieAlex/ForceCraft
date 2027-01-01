@@ -5258,3 +5258,25 @@ not for production or important data.
 | [`1871-undo-verify-behavior.txt`](1871-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify option grammar/conflicts, selector-edge rules for pending/zero/range/missing-path/date/multipart selectors with bounded constant-time date parsing, healthy and BAD!/MISSING! rows with tagged/-Mj shapes, regular/shelf/archive selectors, per-file protection probes and refusals, and residual verification depth. |
 | [`1872-undo-verify-tests-and-checks.txt`](1872-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, review-fix selector/shelf/error/option tests, selector-edge pending/date/multipart tests, bounded-date, missing-path archive and epoch-timezone boundary tests, protected shelf and global shelf regressions, merged full server suite 1052 passed/1 ignored, 66-command plus 191-case differential, 24-case error-row, 78-case selector-edge, 52-case bounded-date/missing-path and 84-case timezone probes, release build, prose/diff/evidence checks and changed files. |
 | [`1873-undo-verify-parity-run.txt`](1873-undo-verify-parity-run.txt) | #745 | Server parity 355 passed, 0 failed, 0 known of 355; no active known labels remain, earlier 354/1 and 350/5 history, 78-case selector-edge, 52-case bounded-date/missing-path and 84-case timezone probes, acceptance and residual note. |
+
+## Revision specifiers, wildcards and special names (issue #748, 2027-01-01)
+
+Revision-specifier parsing is shared in `Server/src/revision.rs` and exposed
+through `Pick`: comparison selectors `@>N`, `@<N`, `@>=N`, `@<=N`, hash
+comparisons, `#0`/`#none` messages and ranges now match the reference across
+files, print, fstat, sizes, filelog, annotate, grep, changes, sync, verify,
+undo and diff2; `changes` accepts `--stream`/`--nostream`, `--ignore-changeview`
+and `-i` with recursive file integration; `*` stays in one folder under
+decision 0015; special names `@ # % *` are escaped as `%40 %23 %25 %2A` in
+the depot and decoded for workspace paths under decision 0017; `streams`
+supports `-F`/`-T` and the reference `-u`/argument refusals; `merge`/`copy`
+accept `-S` with stream view/flow checks; decision 0016 records the
+client-only workspace-root trust rule. Every release tag remains a
+testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1874-revision-query-behavior.txt`](1874-revision-query-behavior.txt) | #748 | Decision links; per-form reference matrix for @>N/#0/comparisons/ranges, fstat/sizes/filelog/diff2 selectors, changes --stream/--nostream/-i, one-folder * wildcard, special-name escaping/decoding and legacy names, streams -F/-T/-u, merge/copy -S flow mapping and sync forms; before/after behavior and residual boundaries. |
+| [`1875-revision-query-tests.txt`](1875-revision-query-tests.txt) | #748 | Eight new focused test suites plus updated wildcard/diff2/annotate cases; full server tests 1060 passed, 0 failed, 1 ignored; release build, original-prose, evidence-index and diff checks; changed files. |
+| [`1876-revision-query-parity.txt`](1876-revision-query-parity.txt) | #748 | Final server parity 355 passed, 0 failed, 0 known of 355; fresh-server streams empty-list fix history; 398-case reference/working differential and live reference-client probes. |
+| [`1877-revision-query-summary.txt`](1877-revision-query-summary.txt) | #748 | Acceptance checklist, test/build/parity counts and residual boundaries for decisions 0015/0016/0017 and stream/integration edges. |

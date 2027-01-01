@@ -1,0 +1,234 @@
+Revision specifiers, wildcards and special names (issue #748)
+Date: 2027-01-01
+Decisions: docs/decisions/0015-listing-wildcards.md,
+           docs/decisions/0016-workspace-root-trust.md,
+           docs/decisions/0017-depot-name-escaping.md
+Reference server/client 2026.2 build 3151160, observed from outside only.
+
+Decisions recorded first
+-----------------------
+0015: * stays within one folder; ... remains recursive; no one-level option.
+0016: a client may trust only the nearest P4CONFIG below home that names
+      P4CLIENT; client-only follow-up (Client/src/session.rs is off-limits for
+      #748), server behavior and refusal unchanged.
+0017: new depot names escape % @ # * as %25 %40 %23 %2A; local workspace paths
+      decode those escapes; raw legacy names stay addressable.
+
+Revision selector matrix
+------------------------
+Reference probes on a disposable root with a file carrying changes 1, 2 and 3.
+
+Form                 Reference result/refusal                      After #748
+@>1                  newest change > 1 (#3); -a lists #3,#2         same
+@>=2                 >= 2 (#3); -a lists #3,#2                     same
+@<3                  newest change < 3 (#2); -a lists #2,#1         same
+@<=2                 <= 2 (#2); -a lists #2,#1                     same
+@2,3                 changes 2..3 inclusive                       same
+@>1,3                > 1 and <= 3                                 same
+@1,>2                first >= 1, second > 2 (#3)                  same
+@>1,2,3              > 1 and <= 2 and <= 3 (#2)                   same
+@>1,=2 / @=2,>1      exact 2                                      same
+@>                   change > 0 (all revisions)                    same
+@<                   no revisions: "no revision(s) before that date." (554768785)
+@<=                  no revisions: "no file(s) as of that date." (554768779)
+@>3 / @>=4           no revisions: "no such file(s)." (554768759)
+@<1                  no revisions: "no revision(s) below those at that changelist number." (554768784)
+@<0                  no revisions: "no revision(s) before that date." (554768785)
+@<=0                 no revisions: "no file(s) as of that date." (554768779)
+@<=5                 no revisions: "no file(s) at that changelist number." (554768778)
+@=99                 no revisions: "no such file(s)." (554768759)
+@=now / @=date       no matching exact time: "no file(s) as of that date." (554768779)
+@>now / @>=2028/..   no revisions: "no revision(s) after that date." (554768774)
+@>date / @<date      date comparisons accepted; before/after messages above
+@>rel / @>=x/@=x     "Invalid changelist/client/label/date '@...'." (822351973)
+@>1, / @,>1          "Unintelligible revision specification '>1'." / '' (822155366)
+#=2                  revision 2; #=99 gives "no file(s) at that revision." (554768782)
+#>1 / #>=2            revisions above 1/2; no match gives 554768777
+#<3 / #<=2            revisions below; no match gives 554768788
+#> / #<               empty bound acts as 0 (all / none)
+#0 / #none            no revisions; without -a "no file(s) at that revision." (554768782)
+                      with -a "no revision(s) below that revision." (554768788)
+plain #N             exact revision unless -a (then up to N)
+plain @N             newest revision at or before change N
+#99                  does not select a missing revision; with -a lists all
+@0                   behaves as date zero ("as of that date." on no match)
+@1,2,3 / @=1,2       existing multipart reduction preserved
+
+Commands checked on both servers for the selector matrix: files (with and
+without -a), print (-q and -q -a), fstat, sizes (and -s), filelog, annotate,
+grep, changes, sync -n, verify -q, diff2, undo -n.  398 reference/working
+comparisons matched after the fixes; the remaining 31 differences were fixture
+state differences (the reference fixture held extra files/changes) or the
+deliberately original usage prose.
+
+fstat, sizes, filelog and diff2
+-------------------------------
+- fstat now accepts selectors and reports the selected revision in
+  headRev/headChange/headAction/headTime/headType (and selected content for
+  -T fileSize/digest); #0/@>3/@<1/@=99 use the reference messages above.
+- sizes accepts selectors and -a; -s reports the typed operand, count and
+  bytes for the selected revisions; #0 summary is 0 files 0 bytes and
+  non-summary reports no file(s) at that revision.
+- filelog accepts selectors on every section; #N means revisions up to N
+  (with -a semantics), @>N / @<N / @=N filter revisions, and #0 reports
+  "no revision(s) below that revision." (554768788).
+- diff2 parses with the shared Pick parser.  Single #N/#head/#have/#none/#0 and
+  single @N/@date/@now select a revision; missing revisions and #0 render
+  <none> (both none reports 554768782, exit 0).  Any comma or comparison
+  operator is refused with 805378146 "A revision range cannot be used here."
+  Invalid #x/@nope keep reference messages.  Before, #99 was an error and @
+  forms were ignored or misread.
+
+#0 across queries
+-----------------
+- files, print, fstat, sizes and grep: "file(s) at that revision." without -a
+  and "revision(s) below that revision." with -a/files every-revision mode.
+- annotate, filelog and verify use the below-that-revision message for
+  #0/#none and show the selected history otherwise.
+- changes and labelsync with #0 produce no rows and no error (before, sync
+  #0 on a file/folder was not understood; after, sync deletes held files as
+  the reference does, and undo #0 reports no file(s) at that revision.
+- have, where, opened, resolved and integrated refuse any revision selector
+  with 805378145 "A revision specification (# or @) cannot be used here.";
+  a known legacy raw depot path containing @ or # remains addressable.
+
+Changes options
+---------------
+- --stream lists submitted changes carrying a stream specification (stream
+  saves/deletes and shelved stream specs); --nostream lists the others.
+  Legacy stream-save/delete changes are recognised by their stored stream
+  change pointer or save/delete record wording.  Both flags together return
+  the usage error (805379285); --stream=value returns 805372934 (unexpected
+  arguments); --ignore-changeview is accepted as a no-op.
+- -i with files now traverses integration credits recursively: a branch/copy
+  from a file adds the source revisions' changes, and nested integrations
+  keep following them.  ranges such as @=6 select only matching target
+  revisions and their integrated source changes.  Before, -i with files was
+  refused; after, copy -> copya -> copyb includes the integration changes and
+  all source changes, while pending/shelved file queries still follow the
+  open-file path.
+
+Wildcards (decision 0015)
+-------------------------
+Reference probes: files //depot/* lists root files only; //depot/*.txt lists
+root .txt only; //depot/dir/* lists direct files; //depot/*/*.txt lists one
+subfolder; //depot/.../*.txt lists recursive subfolder matches and not the
+root file; fstat/sizes/print/filelog/annotate/grep/changes agree.  Before,
+the shared depot matcher let * run across / in listings and queries.  Now
+depot_matches and the store cursor use the segment-aware matcher already
+used by protections and dirs; * never crosses /, ... stays recursive, bare
+basename patterns such as *.txt keep matching basenames, and the historical
+listing test is updated to prove the one-folder result and -m cursor stop.
+Existing parity wildcard cases (dirs //depot/*, ... recursive cases) pass.
+
+Special names (decision 0017)
+-----------------------------
+Reference probes: adding local a@b.txt, a#b.txt, a%b.txt and a*b.txt with -f
+stores a%40b.txt, a%23b.txt, a%25b.txt and a%2Ab.txt; the workspace stays
+a@b.txt etc.  Depot listings/print/annotate/grep/filelog/changes show %XX;
+clientFile, have, where local path and sync decode to the raw local name.
+Without -f the reference refuses with:
+  The file named '...' contains wildcards [@#%*].
+  Can't add filenames with wildcards [@#%*] in them.
+  Use -f option to force add.
+and exits 1.  A local path with @/# is read as a revision mark; the encoded
+depot spelling (for example //depot/special/a%40b.txt) is the query path.
+
+After #748:
+- add and reconcile-add encode % @ # * (percent first) before the view
+  mapping; the encoded depot name is stored and returned; local paths remain
+  unescaped; work records and sync paths decode the four escapes in one
+  pass so %2540 becomes %40, not @.
+- the reference refusal wording is emitted for a foreign client without -f;
+  ForceCraft's own client keeps its no-f add path and stores the same
+  escaped depot name.
+- fstat clientFile, have, where local path and sync output/write the
+  unescaped local name; depotFile/clientFile-in-depot stay encoded.
+- files/print/fstat/filelog/annotate/grep/sizes match encoded names; * is
+  still a one-folder wildcard; %2A names the literal * file.
+- a raw legacy depot path already in state (for example //depot/legacy@raw)
+  stays reachable through the existing known-path split and is not rewritten;
+  new encoded names never collide with raw legacy names.
+Live checks with the reference client against the working server reproduced
+all encoded names, raw workspace names, refusal wording and print/edit/revert
+behavior.
+
+Streams -F/-T/-u
+----------------
+Reference usage accepts -F filter, -T fields, -m max, -a, -U and
+--viewmatch; -u is refused with 822150148 "Invalid option: -u." plus usage
+805379459.  -F takes one expression (space and & mean AND, | means OR, !
+negates, parentheses group, field=pattern matches case-sensitively with *
+wildcards) and parse errors use 822153257 "Expression parse error at
+'%line%'."; a missing argument uses 822150149 "Option: -F needs argument.".
+-T prints client-FstatInfo records in canonical field order (Stream, Update,
+Access, Owner, Name, Parent, Type, desc, Options, firmerThanParent,
+changeFlowsToParent, changeFlowsFromParent, baseParent, ParentView), ignoring
+unknown fields and still sending empty records per stream.
+
+After #748 the streams handler parses these options: -F evaluates the same
+basic expression grammar, -T sends the filtered canonical fields (including
+computed baseParent/flows/firmerThanParent and a newline-terminated desc),
+-u and unknown options return the reference option message and usage code,
+-F/-T/-m missing arguments return 822150149, -U retains the archived list,
+--meta remains the ForceCraft desktop extension, and a fresh server with no
+streams still reports "No such stream." for a plain list.  Probes with
+matching fixtures showed identical rows/fields; usage prose is ForceCraft's
+own.
+
+merge/copy -S
+-------------
+Reference tests on a stream depot with mainline //streams/main and
+development //streams/dev (toparent fromparent):
+  copy -S mainline -> "Stream '//streams/main' has no parent, therefore
+    (command not allowed)."
+  copy -S //streams/missing -> "Stream '//streams/missing' unknown - use
+    'stream' command to create it."
+  copy -S dev (child -> parent, expected copy) with unmerged parent files ->
+    "Stream //streams/dev cannot 'copy' over outstanding 'merge' changes."
+  merge -S dev -> "Stream //streams/dev needs 'copy' not 'merge' in this
+    direction."
+  copy -S dev -r -> "Stream //streams/dev needs 'merge' not 'copy' in this
+    direction."
+  merge -S dev -r -> allowed mapping //streams/main/... -> //streams/dev/...
+  stream with notoparent nofromparent -> "Stream ... not configured to
+    'copy' or 'merge' changes in this direction."
+  -r reverses the generated branch view; -P overrides the parent (unknown
+    parent gives the unknown-stream refusal); -F bypasses flow checks;
+    missing -S/-P argument gives 822150149 and usage 805379522; a target not
+    in the client view reports "No target file(s) in both client and branch
+    view."
+Before #748, merge/copy -S was refused with a custom message.  After #748,
+request_stream builds mappings from the stream Paths (share/isolate, simple
+root-relative paths), applies the flow/direction checks, parent/unknown
+errors, outstanding-merge blocker and target filters, and feeds the existing
+integration engine; missing stream arguments return the reference option
+message.  Live checks on mainline unknown/no-parent/direction/blocker and
+missing -S/-P reproduced the reference text and exit status.
+
+sync revision forms
+-------------------
+Reference sync selects #REV/#head/#have/#none/#0, @CHANGE, @LABEL, @CLIENT,
+@DATE, @=CHANGE, ranges and the comparison forms above; missing revisions
+and #0 remove held files as deleted, comparator/range misses report the
+selector message, and folders follow the same selection.  Before, sync
+already used Pick for older forms but @>N/#=N/#>N/#<N and the comparison
+messages were missing or wrong.  After, the shared parser handles all forms;
+the 24-case selector matrix on sync -n matched the reference, including
+folder and cwd-relative operands and #0 deletion.
+
+Residual boundaries
+-------------------
+- Decision 0016 is recorded only; Client/src/session.rs is off-limits to
+  #748, so subfolder revert/sync keeps the current-folder refusal until a
+  client follow-up implements the P4CONFIG root trust rule.
+- merge/copy -S implements share/isolate root-relative mappings and common
+  flow checks; stream-spec copy (-As/-Af) and full import/exclude/remapped
+  stream view generation, and integrate -S, remain outside this change.
+- Stream filter -F covers field truthiness, = patterns with *, !, (), &,
+  whitespace AND and |; --viewmatch consumes its argument but does not
+  filter.  -U keeps ForceCraft's archived row shape.
+- Usage prose is ForceCraft's own clean-room wording; option/field tokens,
+  primary error sentences and exit statuses match the reference.
+- Escaping covers the server's add/reconcile/workspace mapping and stored
+  legacy raw paths; Client/** changes are out of scope.

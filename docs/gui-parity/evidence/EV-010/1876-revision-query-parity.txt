@@ -1,0 +1,35 @@
+Revision specifier and query parity run (issue #748)
+Date: 2027-01-01
+
+Command:
+  P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  scripts/parity-server.sh --keep --timeout 20
+
+Final result:
+  parity-server: 355 passed, 0 failed, 0 known differences, 355 total
+  exit status 0
+
+History:
+- First run after the implementation: 354 passed, 1 failed, 0 known of 355;
+  the failing case was `streams` on a fresh server with no streams.  The new
+  streams option parser returned no rows silently when no filter/pattern was
+  present, while the reference prints "No such stream." for a plain list.
+- Fixed the empty-streams plain-list message; final run above restored
+  355/0/0.
+- scripts/parity-server.known is unchanged and has no active labels.
+- All existing passing wildcard, shelf, undo, verify, status, timezone and
+  protections cases remain green.
+
+Additional differential probes (not part of the parity matrix):
+- 398 reference/working command comparisons across files (with/without -a),
+  print, fstat, sizes, filelog, annotate, grep, changes, sync -n, verify -q,
+  diff2, undo -n, cwd-relative operands and refusal commands matched after
+  fixes.  The remaining 31 differences were fixture-state differences
+  (reference fixture held extra copyb/stream changes) or intentionally
+  original usage prose; no behavioral divergence remained.
+- Live reference-client checks on the working server reproduced encoded depot
+  names (%40 %23 %25 %2A), decoded workspace paths, refusal without -f,
+  edit/revert/print/sync of encoded names, changes --stream/--nostream,
+  streams -F/-T/-u and merge/copy -S direction/blocker/missing-argument
+  messages.

@@ -2,15 +2,24 @@
 //! `a#none`, `a@12`, `a@label`, `a@workspace`, `a@2026/12/31` and ranges such
 //! as `a@5,@7` or `a@=7`.
 
+use super::revision::{self, Compare};
 use super::*;
+
+#[allow(unused_imports)]
+pub(super) use super::revision::{
+    date_seconds, date_seconds_in, date_seconds_in_at, selector_date_seconds,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Mark {
     Head,
     None,
     Rev(u32),
+    RevOp(Compare, u32),
     Change(u32),
+    ChangeOp(Compare, u32),
     Time(i64),
+    TimeOp(Compare, i64),
     Label(HashMap<String, u32>),
     /// What a workspace has.
     Held(HashMap<String, u32>),
@@ -23,6 +32,10 @@ pub(super) struct Pick {
     pub pattern: String,
     low: Option<Mark>,
     high: Mark,
+    /// Extra ANDed bounds from a mixed comma range.
+    filters: Vec<(bool, Mark)>,
+    /// The selector carries an explicit comparison or exact bound.
+    bounded: bool,
     /// Whether the argument said more than a path.
     pub marked: bool,
     /// Also matches a file of this name in any folder.
@@ -61,147 +74,28 @@ fn held_rows(st: &State, client: &str) -> HashMap<String, u32> {
     held.map(|(key, depot)| (depot.to_string(), st.have_rev.get(key).copied().unwrap_or(1))).collect()
 }
 
-/// Seconds since 1970 of `2026/12/31`, with `:12:30:00` or ` 12:30:00` after it.
-pub(super) fn date_seconds(text: &str) -> Option<i64> {
-    date_seconds_in(text, None)
-}
-
-pub(super) fn date_seconds_in(text: &str, tz: Option<&str>) -> Option<i64> {
-    date_seconds_in_at(text, tz, crate::datetime::current_epoch())
-}
-
-pub(super) fn date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Option<i64> {
-    let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
-    let numbers = |text: &str, mark| -> Option<Vec<i64>> {
-        text.split(mark).map(|part| part.parse::<u32>().ok().map(i64::from)).collect()
-    };
-    let (day, clock) = (numbers(day, '/')?, numbers(clock, ':')?);
-    let ([year, month @ 1..=12, day @ 1..=31], [hour @ 0..=23, minute @ 0..=59, second @ 0..=60]) =
-        (day.as_slice(), clock.as_slice())
-    else {
-        return None;
-    };
-    Some(crate::datetime::local_epoch_at_in(
-        tz,
-        now,
-        *year,
-        *month as u32,
-        *day as u32,
-        *hour,
-        *minute,
-        *second,
-    ))
-}
-
-fn date_parts(text: &str, mark: char) -> Option<Vec<i64>> {
-    text.split(mark)
-        .map(|part| {
-            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            let raw: u64 = part.parse().ok()?;
-            Some(i64::from((raw as u32) as i32))
-        })
-        .collect()
-}
-
-fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
-    let year = year.checked_sub(i64::from(month <= 2))?;
-    let era = year.div_euclid(400);
-    let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
-    let month_prime = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
-    let day_of_era = year_of_era
-        .checked_mul(365)?
-        .checked_add(year_of_era / 4)?
-        .checked_sub(year_of_era / 100)?
-        .checked_add(day_of_year)?;
-    era.checked_mul(146_097)?
-        .checked_add(day_of_era)?
-        .checked_sub(719_468)
-}
-
-fn civil_from_days(days: i64) -> Option<(i64, u32, u32)> {
-    let z = days.checked_add(719_468)?;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
-        - day_of_era / 146_096)
-        / 365;
-    let year = year_of_era.checked_add(era.checked_mul(400)?)?;
-    let day_of_year =
-        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
-    let month = if month_prime < 10 {
-        (month_prime + 3) as u32
-    } else {
-        (month_prime - 9) as u32
-    };
-    Some((if month <= 2 { year + 1 } else { year }, month, day))
-}
-
-/// Reference date selectors parse fields into signed 32-bit values and
-/// normalise the date in constant time; dates at or before the epoch and
-/// conversions that overflow are invalid, and a day past 31 has no upper date.
-fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Option<i64> {
-    let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
-    let day = date_parts(day, '/')?;
-    let clock = date_parts(clock, ':')?;
-    let ([year, month, day_of_month], [hour, minute, second]) =
-        (day.as_slice(), clock.as_slice())
-    else {
-        return None;
-    };
-    if *day_of_month > 31 {
-        return Some(i64::MAX);
-    }
-    let month_minus_one = (*month as i32).wrapping_sub(1);
-    let mut year = year.checked_add(i64::from(month_minus_one / 12))?;
-    let mut month = i64::from(month_minus_one % 12 + 1);
-    if month < 1 {
-        month += 12;
-        year = year.checked_sub(1)?;
-    }
-    if year <= 0 {
-        return None;
-    }
-    let total = hour
-        .checked_mul(3_600)?
-        .checked_add(minute.checked_mul(60)?)?
-        .checked_add(*second)?;
-    let extra_days = total.div_euclid(86_400);
-    let time = total.rem_euclid(86_400);
-    let days = civil_days(year, month, *day_of_month)?.checked_add(extra_days)?;
-    let (year, month, day) = civil_from_days(days)?;
-    if year <= 0 {
-        return None;
-    }
-    let epoch = crate::datetime::local_epoch_at_in(
-        tz,
-        now,
-        year,
-        month,
-        day,
-        time / 3_600,
-        (time % 3_600) / 60,
-        time % 60,
-    );
-    (epoch >= 0).then_some(epoch)
-}
-
-/// Seconds for a date selector, including reference-normalised out-of-range
-/// date fields such as `2026/13/01`.
-pub(super) fn selector_date_seconds(text: &str) -> Option<i64> {
-    normalized_date_seconds_in_at(text, None, crate::datetime::current_epoch())
-}
-
 fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusal> {
     if text.is_empty() || (kind == '@' && text.contains(['@', '#'])) {
         let words = "Unintelligible revision specification '%arg%'.";
         return Err(("822155366", words, vec![("arg", text.to_string())]));
     }
+    let (comparison, rest) = revision::split_compare(text);
     if kind == '#' {
+        if let Some(comparison) = comparison {
+            let number = if rest.is_empty() {
+                Some(0)
+            } else {
+                rest.parse::<u32>().ok()
+            };
+            return match number {
+                Some(number) => Ok(Mark::RevOp(comparison, number)),
+                None => Err((
+                    "822155281",
+                    "Invalid revision number '%rev%'.",
+                    vec![("rev", text.to_string())],
+                )),
+            };
+        }
         return match text {
             "head" => Ok(Mark::Head),
             "none" | "0" => Ok(Mark::None),
@@ -210,6 +104,24 @@ fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusa
                 ("822155281", "Invalid revision number '%rev%'.", vec![("rev", text.to_string())])
             }),
         };
+    }
+    if let Some(comparison) = comparison {
+        if rest.is_empty() || rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            let number = if rest.is_empty() {
+                0
+            } else {
+                rest.parse::<u32>().unwrap_or(u32::MAX)
+            };
+            return Ok(Mark::ChangeOp(comparison, number));
+        }
+        if rest == "now" {
+            return Ok(Mark::TimeOp(comparison, i64::MAX));
+        }
+        if let Some(seconds) = selector_date_seconds(rest) {
+            return Ok(Mark::TimeOp(comparison, seconds));
+        }
+        let words = "Invalid changelist/client/label/date '@%arg%'.";
+        return Err(("822351973", words, vec![("arg", text.to_string())]));
     }
     if text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Ok(Mark::Change(text.parse().unwrap_or(u32::MAX)));
@@ -241,10 +153,29 @@ fn split<'t>(st: &State, cwd: &str, typed: &'t str) -> (&'t str, &'t str) {
     typed.split_at(*end.unwrap_or(&ends[0]))
 }
 
+/// A revision specification cannot be used by a command that only names whole
+/// files. A raw legacy file name that contains one of those characters stays
+/// addressable when the whole spelling is a known depot path.
+pub(super) fn refuses_revision_spec(st: &State, cwd: &str, typed: &str) -> Option<Refusal> {
+    if revision::find_mark(typed).is_none() {
+        return None;
+    }
+    if stored_key(&st.files, &depot_for(cwd, typed)).is_some() {
+        return None;
+    }
+    Some((
+        revision::REVISION_SPEC_CODE,
+        revision::REVISION_SPEC_TEXT,
+        Vec::new(),
+    ))
+}
+
 impl Pick {
     pub fn parse(st: &State, client: &str, cwd: &str, typed: &str) -> Result<Pick, Refusal> {
         let (path, marks) = split(st, cwd, typed);
         let (mut low, mut high) = (None, Mark::Head);
+        let mut filters: Vec<(bool, Mark)> = Vec::new();
+        let mut bounded = false;
         if let Some(kind) = marks.chars().next() {
             let text = &marks[1..];
             let mut changes = None;
@@ -265,6 +196,12 @@ impl Pick {
                     changes = Some(parts);
                 }
             }
+            let has_comparison = |parts: &[&str]| {
+                parts.iter().any(|part| {
+                    let part = part.strip_prefix(['@', '#']).unwrap_or(part);
+                    revision::split_compare(part).0.is_some()
+                })
+            };
             if let Some(parts) = changes {
                 let (first_exact, first) = parts[0];
                 let mut lower = first;
@@ -277,8 +214,39 @@ impl Pick {
                 }
                 low = Some(Mark::Change(lower));
                 high = Mark::Change(upper.expect("at least one later change part"));
+            } else if (kind == '@' || kind == '#') && text.contains(',') {
+                let parts: Vec<&str> = text.split(',').collect();
+                if parts.len() == 2 && !has_comparison(&parts) {
+                    low = Some(mark(st, client, kind, parts[0])?);
+                    let to = parts[1];
+                    let (to_kind, to) = match to.strip_prefix(['#', '@']) {
+                        Some(rest) => (to.chars().next().unwrap_or(kind), rest),
+                        None => (kind, to),
+                    };
+                    high = mark(st, client, to_kind, to)?;
+                } else {
+                    for (index, raw) in parts.iter().enumerate() {
+                        if raw.is_empty() {
+                            let words = "Unintelligible revision specification '%arg%'.";
+                            let arg = if index == 0 { "" } else { parts[0] };
+                            return Err(("822155366", words, vec![("arg", arg.to_string())]));
+                        }
+                        let (part_kind, part_text) = if index == 0 {
+                            (kind, *raw)
+                        } else {
+                            match raw.strip_prefix(['#', '@']) {
+                                Some(rest) => (raw.chars().next().unwrap_or(kind), rest),
+                                None => (kind, *raw),
+                            }
+                        };
+                        let value = mark(st, client, part_kind, part_text)?;
+                        filters.push((index > 0, value));
+                    }
+                    bounded = true;
+                }
             } else if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
-                match mark(st, client, kind, one) {
+                let mark_text = if one.is_empty() { "0" } else { one };
+                match mark(st, client, kind, mark_text) {
                     Ok(value) => {
                         high = value;
                         low = Some(high.clone());
@@ -294,15 +262,26 @@ impl Pick {
                         return Err((code, words, values));
                     }
                 }
-            } else if let Some((from, to)) = text.split_once(',') {
-                low = Some(mark(st, client, kind, from)?);
-                let (to_kind, to) = match to.strip_prefix(['#', '@']) {
-                    Some(rest) => (to.chars().next().unwrap_or(kind), rest),
-                    None => (kind, to),
-                };
-                high = mark(st, client, to_kind, to)?;
             } else {
-                high = mark(st, client, kind, text)?;
+                let has_compare = revision::split_compare(text).0.is_some();
+                if (kind == '@' || kind == '#') && has_compare {
+                    let value = mark(st, client, kind, text)?;
+                    bounded = true;
+                    let lower_or_upper = matches!(
+                        value,
+                        Mark::RevOp(Compare::Gt | Compare::Ge, _)
+                            | Mark::ChangeOp(Compare::Gt | Compare::Ge, _)
+                            | Mark::TimeOp(Compare::Gt | Compare::Ge, _)
+                    );
+                    if lower_or_upper {
+                        low = Some(value);
+                        high = Mark::Head;
+                    } else {
+                        high = value;
+                    }
+                } else {
+                    high = mark(st, client, kind, text)?;
+                }
             }
         }
         let pattern = if path.is_empty() { "//...".to_string() } else { depot_for(cwd, path) };
@@ -311,6 +290,8 @@ impl Pick {
             pattern,
             low,
             high,
+            filters,
+            bounded,
             marked: !marks.is_empty(),
             anywhere: false,
         })
@@ -333,7 +314,7 @@ impl Pick {
     }
 
     pub fn ranged(&self) -> bool {
-        self.low.is_some()
+        self.low.is_some() || self.bounded
     }
 
     /// Whether no revision at all is asked for.
@@ -349,26 +330,71 @@ impl Pick {
         }
     }
 
+    fn change_bound(mark: &Mark) -> bool {
+        matches!(
+            mark,
+            Mark::Head
+                | Mark::None
+                | Mark::Change(_)
+                | Mark::ChangeOp(_, _)
+                | Mark::Time(_)
+                | Mark::TimeOp(_, _)
+        )
+    }
+
     /// Whether changelists alone decide what is meant, see [`Pick::takes`].
     pub fn by_change(&self) -> bool {
-        matches!(self.high, Mark::Head | Mark::None | Mark::Change(_) | Mark::Time(_))
-            && matches!(self.low, None | Some(Mark::None | Mark::Change(_) | Mark::Time(_)))
+        Self::change_bound(&self.high)
+            && self.low.as_ref().is_none_or(Self::change_bound)
+            && self
+                .filters
+                .iter()
+                .all(|(_, mark)| matches!(mark, Mark::Head | Mark::None | Mark::Change(_) | Mark::ChangeOp(_, _) | Mark::Time(_) | Mark::TimeOp(_, _)))
     }
 
     /// Whether what `change` did to a file is meant.
     pub fn takes(&self, change: &ChangeRecord) -> bool {
-        let below = match self.high {
+        let number = i64::from(change.number);
+        let below = match &self.high {
             Mark::None => false,
-            Mark::Change(max) => change.number <= max,
-            Mark::Time(max) => change.time <= max,
+            Mark::Change(max) => change.number <= *max,
+            Mark::ChangeOp(op, bound) => op.matches(number, i64::from(*bound)),
+            Mark::Time(max) => change.time <= *max,
+            Mark::TimeOp(op, bound) => op.matches(change.time, *bound),
             _ => true,
         };
         below
-            && match self.low {
-                Some(Mark::Change(min)) => change.number >= min,
-                Some(Mark::Time(min)) => change.time >= min,
+            && match &self.low {
+                Some(Mark::Change(min)) => change.number >= *min,
+                Some(Mark::ChangeOp(op, bound)) => op.matches(number, i64::from(*bound)),
+                Some(Mark::Time(min)) => change.time >= *min,
+                Some(Mark::TimeOp(op, bound)) => op.matches(change.time, *bound),
                 _ => true,
             }
+            && self.filters.iter().all(|(upper, mark)| {
+                let matches = match mark {
+                    Mark::Head => true,
+                    Mark::None => !upper,
+                    Mark::Change(bound) => {
+                        if *upper {
+                            change.number <= *bound
+                        } else {
+                            change.number >= *bound
+                        }
+                    }
+                    Mark::ChangeOp(op, bound) => op.matches(number, i64::from(*bound)),
+                    Mark::Time(bound) => {
+                        if *upper {
+                            change.time <= *bound
+                        } else {
+                            change.time >= *bound
+                        }
+                    }
+                    Mark::TimeOp(op, bound) => op.matches(change.time, *bound),
+                    _ => false,
+                };
+                matches
+            })
     }
 
     pub fn matches(&self, depot: &str) -> bool {
@@ -396,7 +422,7 @@ impl Pick {
 
     /// Reads the histories this argument needs.
     pub fn load(&self, state: &Arc<RwLock<State>>, root: &str, every: bool) {
-        if self.high == Mark::Head && self.low.is_none() && !every {
+        if self.high == Mark::Head && self.low.is_none() && self.filters.is_empty() && !every {
             return;
         }
         let lazy: Vec<String> = {
@@ -405,6 +431,50 @@ impl Pick {
             files.map(|(depot, _)| depot.clone()).collect()
         };
         hydrate_histories(state, root, &lazy);
+    }
+
+    fn filter_matches(
+        mark: &Mark,
+        upper: bool,
+        rev: &(u32, &str, u32),
+        time: i64,
+        depot: &str,
+    ) -> bool {
+        match mark {
+            Mark::Head => true,
+            Mark::None => !upper,
+            Mark::Rev(bound) => {
+                if upper {
+                    rev.0 <= *bound
+                } else {
+                    rev.0 >= *bound
+                }
+            }
+            Mark::RevOp(op, bound) => op.matches(i64::from(rev.0), i64::from(*bound)),
+            Mark::Change(bound) => {
+                if upper {
+                    rev.2 <= *bound
+                } else {
+                    rev.2 >= *bound
+                }
+            }
+            Mark::ChangeOp(op, bound) => op.matches(i64::from(rev.2), i64::from(*bound)),
+            Mark::Time(bound) => {
+                if upper {
+                    time <= *bound
+                } else {
+                    time >= *bound
+                }
+            }
+            Mark::TimeOp(op, bound) => op.matches(time, *bound),
+            Mark::Label(rows) | Mark::Held(rows) => rows.get(depot).is_some_and(|bound| {
+                if upper {
+                    rev.0 <= *bound
+                } else {
+                    rev.0 >= *bound
+                }
+            }),
+        }
     }
 
     /// The revisions of one file that are meant, newest first: number, action
@@ -416,42 +486,61 @@ impl Pick {
         file: &'f FileRecord,
         every: bool,
     ) -> Vec<(u32, &'f str, u32)> {
-        if self.high == Mark::Head && self.low.is_none() && !every {
+        if self.high == Mark::Head && self.low.is_none() && self.filters.is_empty() && !every {
             return vec![(file.head_rev, file.head_action.as_str(), file.head_change)];
         }
         let time = |rev: &(u32, &str, u32)| {
             let stored = file.revisions.iter().find(|known| known.rev == rev.0).map_or(0, |known| known.time);
             if stored > 0 { stored } else { st.changes.get(&rev.2).map_or(0, |change| change.time) }
         };
-        let exact = self.low.is_none() && !every;
+        let exact = self.low.is_none() && !every && self.filters.is_empty();
         let below = |rev: &(u32, &str, u32)| match &self.high {
             Mark::Head => true,
             Mark::None => false,
             Mark::Rev(max) => rev.0 <= *max && (!exact || rev.0 == *max),
+            Mark::RevOp(op, bound) => op.matches(i64::from(rev.0), i64::from(*bound)),
             Mark::Change(max) => rev.2 <= *max,
+            Mark::ChangeOp(op, bound) => op.matches(i64::from(rev.2), i64::from(*bound)),
             Mark::Time(max) => time(rev) <= *max,
+            Mark::TimeOp(op, bound) => op.matches(time(rev), *bound),
             Mark::Label(rows) | Mark::Held(rows) => rows.get(depot).is_some_and(|max| rev.0 <= *max),
         };
         let above = |rev: &(u32, &str, u32)| match &self.low {
             None | Some(Mark::None) => true,
             Some(Mark::Head) => rev.0 >= file.head_rev,
             Some(Mark::Rev(min)) => rev.0 >= *min,
+            Some(Mark::RevOp(op, bound)) => op.matches(i64::from(rev.0), i64::from(*bound)),
             Some(Mark::Change(min)) => rev.2 >= *min,
+            Some(Mark::ChangeOp(op, bound)) => op.matches(i64::from(rev.2), i64::from(*bound)),
             Some(Mark::Time(min)) => time(rev) >= *min,
+            Some(Mark::TimeOp(op, bound)) => op.matches(time(rev), *bound),
             Some(Mark::Label(rows) | Mark::Held(rows)) => rows.get(depot).is_some_and(|min| rev.0 >= *min),
         };
-        let found = integrate::revisions(file).into_iter().rev().filter(|rev| below(rev) && above(rev));
+        let found = integrate::revisions(file).into_iter().rev().filter(|rev| {
+            below(rev)
+                && above(rev)
+                && self
+                    .filters
+                    .iter()
+                    .all(|(upper, mark)| Self::filter_matches(mark, *upper, rev, time(rev), depot))
+        });
         found.take(if every { usize::MAX } else { 1 }).collect()
     }
 
     /// What to say when no revision was found. `known` is whether the path
     /// itself names a file.
     pub fn nothing(&self, st: &State, client: &str, known: bool) -> Refusal {
+        self.nothing_every(st, client, known, false)
+    }
+
+    /// As [`Pick::nothing`], with whether every revision was asked for as well
+    /// as the newest one.
+    pub fn nothing_every(&self, st: &State, client: &str, known: bool, every: bool) -> Refusal {
         let depot = self.pattern.trim_start_matches('/').split('/').next().unwrap_or_default();
         let real = depot == "depot" || depot.contains(['.', '*']) || stored_key(&st.depots, depot).is_some();
         if !known && !real {
             let words = "%path% - must refer to client '%client%' or a depot.";
-            let end = self.typed.find(['#', '@']).unwrap_or(self.typed.len());
+            let end = revision::find_mark(&self.typed).map_or(self.typed.len(), |(at, _)| at);
             let path = if self.typed.starts_with("//") { &self.typed[..end] } else { self.pattern.as_str() };
             return ("838998116", words, vec![("path", path.to_string()), ("client", client.to_string())]);
         }
@@ -460,18 +549,87 @@ impl Pick {
             (&self.low, &self.high),
             (Some(Mark::Rev(low)), Mark::Rev(high)) if low > high
         ) || (self.ranged() && self.none());
-        let (code, text) = match &self.high {
-            _ if !known => ("554768759", "[%argc% - no|No] such file(s)."),
-            _ if zero_change => ("554768779", "[%argc% - no|No] file(s) as of that date."),
-            _ if backwards => ("554768788", "[%argc% - no|No] revision(s) below that revision."),
-            _ if self.ranged() => ("554768759", "[%argc% - no|No] such file(s)."),
-            Mark::Head | Mark::None | Mark::Rev(_) => ("554768782", "[%argc% - no|No] file(s) at that revision."),
+        let single = self.low.is_none() && self.filters.is_empty();
+        let (code, text) = if !known {
+            ("554768759", "[%argc% - no|No] such file(s).")
+        } else if zero_change {
+            ("554768779", "[%argc% - no|No] file(s) as of that date.")
+        } else if backwards {
+            ("554768788", "[%argc% - no|No] revision(s) below that revision.")
+        } else if matches!(self.high, Mark::None) {
+            if every {
+                ("554768788", "[%argc% - no|No] revision(s) below that revision.")
+            } else {
+                ("554768782", "[%argc% - no|No] file(s) at that revision.")
+            }
+        } else if matches!(self.high, Mark::RevOp(Compare::Lt | Compare::Le, _)) {
+            ("554768788", "[%argc% - no|No] revision(s) below that revision.")
+        } else if matches!(self.high, Mark::RevOp(Compare::Gt | Compare::Ge, _)) {
+            ("554768777", "[%argc% - no|No] revision(s) above that revision.")
+        } else if matches!(self.high, Mark::RevOp(Compare::Eq, _)) {
+            ("554768782", "[%argc% - no|No] file(s) at that revision.")
+        } else if single {
+            match &self.high {
+                Mark::ChangeOp(Compare::Lt, 0) => {
+                    ("554768785", "[%argc% - no|No] revision(s) before that date.")
+                }
+                Mark::ChangeOp(Compare::Lt, _) => {
+                    ("554768784", "[%argc% - no|No] revision(s) below those at that changelist number.")
+                }
+                Mark::ChangeOp(Compare::Le, 0) => {
+                    ("554768779", "[%argc% - no|No] file(s) as of that date.")
+                }
+                Mark::ChangeOp(Compare::Le, _) => {
+                    ("554768778", "[%argc% - no|No] file(s) at that changelist number.")
+                }
+                Mark::TimeOp(Compare::Lt, _) => {
+                    ("554768785", "[%argc% - no|No] revision(s) before that date.")
+                }
+                Mark::TimeOp(Compare::Le | Compare::Eq, _) => {
+                    ("554768779", "[%argc% - no|No] file(s) as of that date.")
+                }
+                Mark::TimeOp(Compare::Gt | Compare::Ge, _) => {
+                    ("554768774", "[%argc% - no|No] revision(s) after that date.")
+                }
+                _ => self.nothing_rest(st, depot, every),
+            }
+        } else if matches!(self.high, Mark::Time(_)) {
+            ("554768779", "[%argc% - no|No] file(s) as of that date.")
+        } else if matches!(self.high, Mark::TimeOp(Compare::Lt, _)) {
+            ("554768785", "[%argc% - no|No] revision(s) before that date.")
+        } else if matches!(self.high, Mark::TimeOp(Compare::Le | Compare::Eq, _)) {
+            ("554768779", "[%argc% - no|No] file(s) as of that date.")
+        } else if matches!(self.high, Mark::TimeOp(Compare::Gt | Compare::Ge, _)) {
+            ("554768774", "[%argc% - no|No] revision(s) after that date.")
+        } else {
+            let (code, text) = self.nothing_rest(st, depot, every);
+            (code, text)
+        };
+        (nothing_code(code), text, vec![("argc", self.typed.clone())])
+    }
+
+    fn nothing_rest(&self, _st: &State, _depot: &str, every: bool) -> (&'static str, &'static str) {
+        if matches!(self.high, Mark::Head) {
+            if matches!(self.low, Some(Mark::RevOp(Compare::Gt | Compare::Ge, _))) {
+                return ("554768777", "[%argc% - no|No] revision(s) above that revision.");
+            }
+            if matches!(self.low, Some(Mark::TimeOp(Compare::Gt | Compare::Ge, _))) {
+                return ("554768774", "[%argc% - no|No] revision(s) after that date.");
+            }
+        }
+        if self.ranged() {
+            return ("554768759", "[%argc% - no|No] such file(s).");
+        }
+        match &self.high {
+            Mark::Head | Mark::Rev(_) => ("554768782", "[%argc% - no|No] file(s) at that revision."),
             Mark::Change(_) => ("554768778", "[%argc% - no|No] file(s) at that changelist number."),
             Mark::Time(_) => ("554768779", "[%argc% - no|No] file(s) as of that date."),
             Mark::Label(_) => ("554768759", "[%argc% - no|No] such file(s)."),
             Mark::Held(_) => ("554768760", "[%argc% - file(s)|File(s)] not on client."),
-        };
-        (nothing_code(code), text, vec![("argc", self.typed.clone())])
+            Mark::None if every => ("554768788", "[%argc% - no|No] revision(s) below that revision."),
+            Mark::None => ("554768782", "[%argc% - no|No] file(s) at that revision."),
+            _ => ("554768759", "[%argc% - no|No] such file(s)."),
+        }
     }
 }
 
@@ -570,7 +728,7 @@ pub(super) fn files(
             } else if hidden_matched && !visible_matched {
                 Some(hidden_refusal(&typed))
             } else {
-                Some(pick.nothing(&st, client, !named.is_empty() && !skipped_deleted))
+                Some(pick.nothing_every(&st, client, !named.is_empty() && !skipped_deleted, every))
             }
         };
         if let Some(refusal) = refusal {
@@ -668,7 +826,7 @@ pub(super) fn print(
                 hidden.push(typed.clone());
                 None
             } else {
-                Some(pick.nothing(&st, client, !files.is_empty()))
+                Some(pick.nothing_every(&st, client, !files.is_empty(), has("-a")))
             }
         };
         for depot in hidden {
@@ -1162,6 +1320,92 @@ mod tests {
         ] {
             assert_eq!(picked(arg, false), Err(want), "{arg}");
         }
+    }
+
+    #[test]
+    fn comparison_operators_and_exact_hash_selectors_match_reference() {
+        crate::datetime::with_timezone("UTC", || {
+            let mut st = default_state();
+            let revisions: Vec<Revision> = [(1, 1, "add"), (2, 2, "edit"), (3, 3, "edit")]
+                .into_iter()
+                .map(|(rev, change, action)| Revision {
+                    rev,
+                    change,
+                    action: action.into(),
+                    time: change as i64 * 86_400,
+                    ..Default::default()
+                })
+                .collect();
+            st.files.insert(
+                "//depot/a".into(),
+                FileRecord {
+                    head_rev: 3,
+                    head_action: "edit".into(),
+                    head_change: 3,
+                    revisions,
+                    ..Default::default()
+                },
+            );
+            let picked = |arg: &str, every: bool| -> Result<String, String> {
+                let pick = Pick::parse(&st, "ws", "/ws", arg).map_err(|refusal| refusal.1.to_string())?;
+                let files = pick.files(&st);
+                let mut out = Vec::new();
+                for (depot, file) in &files {
+                    for (rev, ..) in pick.revisions(&st, depot, file, every) {
+                        out.push(format!("#{rev}"));
+                    }
+                }
+                if out.is_empty() {
+                    Err(pick.nothing_every(&st, "ws", !files.is_empty(), every).1.to_string())
+                } else {
+                    Ok(out.join(" "))
+                }
+            };
+            for (arg, every, want) in [
+                ("//depot/a@>1", false, "#3"),
+                ("//depot/a@>1", true, "#3 #2"),
+                ("//depot/a@>=2", true, "#3 #2"),
+                ("//depot/a@<3", false, "#2"),
+                ("//depot/a@<3", true, "#2 #1"),
+                ("//depot/a@<=2", true, "#2 #1"),
+                ("//depot/a@2,3", false, "#3"),
+                ("//depot/a@>1,3", false, "#3"),
+                ("//depot/a@1,>2", false, "#3"),
+                ("//depot/a@>1,2,3", false, "#2"),
+                ("//depot/a@<3,2", true, "#2 #1"),
+                ("//depot/a@>1,=2", false, "#2"),
+                ("//depot/a@=2,>1", false, "#2"),
+                ("//depot/a#=2", false, "#2"),
+                ("//depot/a#>1", false, "#3"),
+                ("//depot/a#>1", true, "#3 #2"),
+                ("//depot/a#<3", true, "#2 #1"),
+                ("//depot/a#>=2", true, "#3 #2"),
+                ("//depot/a#<=2", true, "#2 #1"),
+                ("//depot/a#>", false, "#3"),
+                ("//depot/a@>", false, "#3"),
+                ("//depot/a@>1", false, "#3"),
+            ] {
+                assert_eq!(picked(arg, every).as_deref(), Ok(want), "{arg} every={every}");
+            }
+            for (arg, every, want) in [
+                ("//depot/a@>3", false, "[%argc% - no|No] such file(s)."),
+                ("//depot/a@=99", false, "[%argc% - no|No] such file(s)."),
+                ("//depot/a@<1", false, "[%argc% - no|No] revision(s) below those at that changelist number."),
+                ("//depot/a@<0", false, "[%argc% - no|No] revision(s) before that date."),
+                ("//depot/a@<=0", false, "[%argc% - no|No] file(s) as of that date."),
+                ("//depot/a@>now", false, "[%argc% - no|No] revision(s) after that date."),
+                ("//depot/a#>3", false, "[%argc% - no|No] revision(s) above that revision."),
+                ("//depot/a#<1", false, "[%argc% - no|No] revision(s) below that revision."),
+                ("//depot/a#=99", false, "[%argc% - no|No] file(s) at that revision."),
+                ("//depot/a#0", false, "[%argc% - no|No] file(s) at that revision."),
+                ("//depot/a#0", true, "[%argc% - no|No] revision(s) below that revision."),
+                ("//depot/a#none", true, "[%argc% - no|No] revision(s) below that revision."),
+                ("//depot/a@=now", false, "[%argc% - no|No] file(s) as of that date."),
+                ("//depot/a@=2026/01/01", false, "[%argc% - no|No] file(s) as of that date."),
+            ] {
+                assert_eq!(picked(arg, every), Err(want.to_string()), "{arg} every={every}");
+            }
+        });
     }
 
     #[test]

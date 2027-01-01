@@ -1,0 +1,84 @@
+Revision specifier, wildcard and special-name tests and checks (issue #748)
+Date: 2027-01-01
+
+New focused tests
+-----------------
+- revision::tests::comparison_operators_split_longest_first
+  Longest-first >= <= > < = splitting and comparator matching.
+- depot_names::tests::special_characters_round_trip_and_do_not_collide
+  Encoding/decoding of % @ # * and double-escape non-collision (%2540).
+- pick::tests::comparison_operators_and_exact_hash_selectors_match_reference
+  @>N/@>=N/@<N/@<=N, mixed comma ranges, @>1,2,3, @=2,>1, #=N/#>N/#<N, empty
+  comparators, date comparators, every-revision #0 and all reference failure
+  message texts/codes.
+- changes::tests::stream_and_inherited_filters_match_reference
+  --stream, --nostream, flag conflicts, =value error, --ignore-changeview,
+  recursive -i file integration (copy/copyb), range @=5 plus filters.
+- integrate::tests::stream_copy_and_merge_directions_and_mappings_match_reference
+  merge/copy -S mappings, mainline/no-parent, unknown stream/parent,
+  notoparent/nofromparent, needs-copy/needs-merge, outstanding-merge blocker
+  and release/development flow directions.
+- stream_creation_tests::streams_filter_fields_and_u_option_match_reference
+  -F field/wildcard/AND/OR/multiple filters, parse error, -u refusal,
+  missing -F argument, -T canonical field order/values/computed fields/empty
+  records and -T desc newline.
+- stream_creation_tests::special_depot_names_escape_decode_and_keep_legacy_paths
+  Own-client encoded add, foreign refusal wording, forced foreign encoded
+  add, depot-to-local decode and legacy raw-name files query.
+- stream_creation_tests::revision_query_forms_select_expected_revisions_across_read_commands
+  fstat/sizes/filelog/annotate/grep/files/sync selected revisions and
+  reference messages for @>1, @<2, #=2, #>1, #<2, #0 and invalid forms.
+
+Updated existing tests
+----------------------
+- metadata_read_tests::wildcard_and_bare_basename_listings_stream_without_materializing
+  now includes two root files so //depot/* keeps one-folder matching and the
+  wildcard cursor still stops at -m; nested a.txt is excluded.
+- metadata_read_tests::wildcards_match_whole_paths adds one-folder *,
+  recursive .../ patterns and encoded literal name cases.
+- stream_creation_tests::diff2_compares_two_revisions_and_refuses_what_it_does_not_know
+  expects <none> sides for missing revisions/#0, both-none warning text,
+  range refusal, invalid #x and the new error paths.
+- metadata_read_tests::describe_annotate_and_diff_operands_match_between_store_and_snapshot
+  expects empty diff sides for #99/#0/#have/#none and errors only for missing
+  files/empty operands.
+
+Commands and results
+--------------------
+cargo test --locked -p forcecraft:
+  lib unittests: 265 passed, 0 failed, 0 ignored
+  server bin tests: 767 passed, 0 failed, 1 ignored
+  replication_forward: 23 passed, 0 failed
+  server_cli: 5 passed, 0 failed
+  total: 1060 passed, 0 failed, 1 ignored (existing ignored test)
+  (the previous passing server suites remain green; targeted filters for
+  pick/changes/integrate/streams/diff2/query forms passed individually)
+
+cargo build --release --locked -p forcecraft: success.
+
+Checks:
+  ./scripts/check-original-prose.sh: ok
+  scripts/check-evidence-index.sh: ok (after adding 1874-1877)
+  git diff --check: clean
+
+Changed files:
+  Server/src/revision.rs (new shared parser)
+  Server/src/depot_names.rs (new escaping/decoding helpers)
+  Server/src/pick.rs
+  Server/src/changes.rs
+  Server/src/integrate.rs
+  Server/src/annotate.rs
+  Server/src/grep.rs
+  Server/src/main.rs
+  docs/decisions/README.md
+  docs/decisions/0015-listing-wildcards.md
+  docs/decisions/0016-workspace-root-trust.md
+  docs/decisions/0017-depot-name-escaping.md
+  docs/gui-parity/evidence/EV-010/README.md
+  docs/gui-parity/evidence/EV-010/1874-revision-query-behavior.txt
+  docs/gui-parity/evidence/EV-010/1875-revision-query-tests.txt
+  docs/gui-parity/evidence/EV-010/1876-revision-query-parity.txt
+  docs/gui-parity/evidence/EV-010/1877-revision-query-summary.txt
+
+No Client/Gui/GuiGpui, release, root README, PARITY or protections-command
+files were changed.

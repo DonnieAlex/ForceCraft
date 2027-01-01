@@ -1,0 +1,62 @@
+Revision query semantics summary (issue #748)
+Date: 2027-01-01
+
+Acceptance checklist
+--------------------
+[x] Decisions for #46, #55 and #146 recorded before behavior changes:
+    docs/decisions/0015-listing-wildcards.md,
+    docs/decisions/0016-workspace-root-trust.md,
+    docs/decisions/0017-depot-name-escaping.md; indexed in
+    docs/decisions/README.md.
+[x] Shared revision-specifier parser: Server/src/revision.rs supplies date
+    parsing, comparison split/matching, selector splitting and refusal
+    constants; Server/src/pick.rs uses it for Pick and all existing
+    callers; diff2/filelog/fstat/sizes/have/where/opened/resolved/integrated
+    and verify selector splitting use the shared helpers.
+[x] @>N, @<N, @>=N, @<=N (numeric/date/now) and #=/>/</>=/<= forms parse and
+    report reference messages across files, print, fstat, sizes, filelog,
+    annotate, grep, changes, sync, verify, undo and diff2.
+[x] #0/#none messages and deletion/empty behaviors match across commands.
+[x] --stream/--nostream, flag conflict, =value and --ignore-changeview for
+    changes; -i with files recursively includes integrated source changes.
+[x] * stays in one folder across query and listing paths (decision 0015);
+    ... remains recursive; no accidental widening of wildcard or bare-name
+    cases; existing parity wildcard cases preserved.
+[x] Special names containing @ # % * are escaped in depot paths as %40 %23
+    %25 %2A and decoded for workspace paths (decision 0017); foreign add
+    without -f uses the reference refusal; legacy raw names stay reachable;
+    live checks match.
+[x] streams -F/-T/-u handling, expression parsing/errors and canonical
+    fields; --meta retained; empty server streams message preserved.
+[x] merge/copy -S mapping/flow/direction/parent/outstanding-merge errors and
+    missing-argument refusal; sync revision forms verified.
+[x] Full server tests 1060 passed, 0 failed, 1 ignored; release build passed;
+    parity-server 355 passed, 0 failed, 0 known of 355; original-prose,
+    evidence-index and git diff --check clean.
+[x] No Client/Gui/GuiGpui, release files, root README, PARITY/Server/PARITY
+    or protections command behavior changed; no known labels added; no new
+    issue opened; no PR/merge.
+
+Residual differences and boundaries
+-----------------------------------
+- Decision 0016 is a recorded client policy decision; Client/src/session.rs
+  is off-limits so subfolder revert/sync keeps its current-folder refusal
+  until a client follow-up implements the P4CONFIG root-trust rule.
+- merge/copy -S models share/isolate stream paths and common flow checks;
+  full stream-spec copy (-As/-Af), complete import/exclude/remapped view
+  generation and integrate -S are not implemented here.
+- streams -F supports field truthiness, = patterns with *, !, (), & and
+  whitespace AND, and |; --viewmatch consumes its argument without filtering;
+  -U preserves ForceCraft's archived row shape; usage prose is original.
+- changes --stream recognises new stream changes by stored stream pointers and
+  legacy stream-save/delete records by wording; a user-created ordinary
+  changelist with the exact stream-save wording and no files could also be
+  classified as a stream change until the storage has an explicit marker.
+- diff2 reports no type labels on a <none> header as the reference does and
+  accepts only single non-range selectors; range/comparison forms are refused
+  with 805378146.
+- Special-name escaping is server-side add/reconcile and workspace mapping;
+  legacy raw names are not rewritten.  Query inputs use encoded depot spellings
+  for escaped files.
+- Usage strings remain ForceCraft's original clean-room wording; field/option
+  tokens, primary messages and exit statuses follow the reference.
