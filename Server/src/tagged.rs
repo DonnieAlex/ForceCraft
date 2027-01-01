@@ -432,25 +432,25 @@ pub(super) fn describe(
     whole(stream, out)
 }
 
-/// `filelog`: one record for each file.
+/// `filelog`: one record for each file section.
 pub(super) fn history(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
     user: &str,
     depot: &str,
-    file: &FileRecord,
-    limit: usize,
+    head_type: &str,
+    revisions: &[Revision],
     text: impl Fn(&str) -> String,
 ) -> std::io::Result<()> {
     let mut out = vec![("depotFile".to_string(), depot.to_string())];
     {
         let st = state.read_ok();
-        for (at, rev) in file.revisions.iter().rev().take(limit).enumerate() {
+        for (at, rev) in revisions.iter().enumerate() {
             let mut put = |name: &str, value: String| out.push((format!("{name}{at}"), value));
             put("rev", rev.rev.to_string());
             put("change", rev.change.to_string());
             put("action", rev.action.clone());
-            put("type", file.head_type.clone());
+            put("type", head_type.to_string());
             put("time", rev.time.to_string());
             let change = st.changes.get(&rev.change);
             put("user", change.map(|change| change.user.clone()).unwrap_or_default());
@@ -461,10 +461,7 @@ pub(super) fn history(
                 put("digest", digest);
             }
             put("desc", change.map(|change| text(&change.description)).unwrap_or_default());
-            let credits = st.credits.get(depot).into_iter().flatten();
-            let mut credits: Vec<_> =
-                credits.filter(|credit| credit.end == rev.rev && has_list_access(&st, user, &credit.file)).collect();
-            credits.sort_by_key(|credit| (&credit.file, credit.file_end));
+            let credits = integrate::history_credits(&st, user, depot, rev.rev);
             for (nth, credit) in credits.into_iter().enumerate() {
                 let (before, last) = ends(&integrate::span(credit.file_start, credit.file_end));
                 out.push((format!("how{at},{nth}"), credit.text()));

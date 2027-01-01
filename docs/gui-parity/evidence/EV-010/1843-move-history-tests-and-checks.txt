@@ -1,0 +1,36 @@
+EV-010 1843 — Move history tests and checks (issue #742, 2027-01-01)
+
+Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-742
+Branch:   issue/742-move-history
+
+Targeted tests (cargo test --locked -p forcecraft <filter>)
+-----------------------------------------------------------
+- move_fstat_reports: 1 passed, 0 failed (fstat fields/order across text,
+  binary, executable, empty and renamed-path moves, plus revert order).
+- filelog_follows_old_names: 1 passed, 0 failed (old/new sections, moved
+  lines, -m limits, chains and legacy records).
+- revert_orders_move_delete: 1 passed, 0 failed (source/target/pattern order,
+  lone source wording, reverted pair).
+- integrate_enforces_move_halves: 1 passed, 0 failed (both-halves error,
+  sync/delete, force branch, copy, merge resolve and reverted undo).
+- branches_and_move_chains: 1 passed, 0 failed (annotate branch/move chain and
+  legacy move actions).
+- moved_away_source_needs: 1 passed, 0 failed (integrate plan unit test).
+- legacy_moves_are_found: 1 passed, 0 failed (legacy pairing helper unit test).
+
+Full server binary test suite
+-----------------------------
+cargo test --locked -p forcecraft --bin forcecraft
+-> 647 passed, 0 failed, 1 ignored (648 total on the binary test target).
+
+Checks
+------
+- ./scripts/check-original-prose.sh
+  -> original-prose: ok
+- git diff --check
+  -> clean (no output)
+- ./scripts/check-evidence-index.sh
+  -> evidence-index: ok: 1844 numbered files, contiguous 1..1844, all indexed
+
+Every release tag remains a testing-only build not for production or important
+data.

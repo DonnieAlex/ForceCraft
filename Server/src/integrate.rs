@@ -73,6 +73,203 @@ pub(super) fn record_move(st: &mut State, from: &str, to: &str, rev: u32, change
     record(st, to, rev, took);
 }
 
+/// The revisions of `file` that were moved as one run before `change`.
+fn moved_span(file: &FileRecord, change: u32) -> Option<(u32, u32)> {
+    let revs = revisions(file);
+    let before: Vec<(u32, &str, u32)> = revs
+        .into_iter()
+        .rev()
+        .skip_while(|(_, action, at)| *at >= change || deletes_file(action))
+        .collect();
+    let (end, ..) = *before.first()?;
+    let start = before
+        .iter()
+        .skip(1)
+        .take_while(|(_, action, _)| !deletes_file(action))
+        .last()
+        .map_or(end, |rev| rev.0);
+    Some((start, end))
+}
+
+fn revision_content_matches(left: &FileRecord, left_rev: u32, right: &FileRecord, right_rev: u32) -> Option<bool> {
+    let left_body = content_ref_at_revision(left, left_rev)?;
+    let right_body = content_ref_at_revision(right, right_rev)?;
+    Some(content_refs_equal(
+        &left_body,
+        content_digest_at_revision(left, left_rev),
+        &right_body,
+        content_digest_at_revision(right, right_rev),
+    ))
+}
+
+/// A move recorded before credits were kept still has its two revision
+/// actions. Pair them by changelist, preferring the matching text when the
+/// same change moved more than one file.
+fn legacy_move_from(st: &State, depot: &str, rev: u32) -> Option<Credit> {
+    let file = stored_get(&st.files, depot)?;
+    let added = file
+        .revisions
+        .iter()
+        .find(|known| known.rev == rev && known.action == "move/add")?;
+    let change = added.change;
+    let mut candidates: Vec<(String, u32, u32)> = st
+        .files
+        .iter()
+        .filter(|(other, _)| other.as_str() != depot)
+        .filter_map(|(other, record)| {
+            record
+                .revisions
+                .iter()
+                .any(|known| known.action == "move/delete" && known.change == change)
+                .then(|| moved_span(record, change).map(|(start, end)| (other.clone(), start, end)))
+                .flatten()
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let chosen = candidates
+        .iter()
+        .find(|(other, _, end)| {
+            st.files
+                .get(other)
+                .is_some_and(|record| revision_content_matches(record, *end, file, rev) == Some(true))
+        })
+        .or_else(|| candidates.first())?;
+    Some(Credit {
+        how: "moved".into(),
+        into: false,
+        start: rev,
+        end: rev,
+        file: chosen.0.clone(),
+        file_start: chosen.1,
+        file_end: chosen.2,
+    })
+}
+
+fn legacy_move_into(st: &State, depot: &str, rev: u32) -> Vec<Credit> {
+    let Some(file) = stored_get(&st.files, depot) else { return Vec::new() };
+    let mut out = Vec::new();
+    for gone in file.revisions.iter().filter(|known| known.action == "move/delete") {
+        let Some((start, end)) = moved_span(file, gone.change) else { continue };
+        if end != rev {
+            continue;
+        }
+        let mut candidates: Vec<(String, u32)> = st
+            .files
+            .iter()
+            .filter(|(other, _)| other.as_str() != depot)
+            .filter_map(|(other, record)| {
+                record
+                    .revisions
+                    .iter()
+                    .find(|known| known.action == "move/add" && known.change == gone.change)
+                    .map(|known| (other.clone(), known.rev))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        let chosen = candidates
+            .iter()
+            .find(|(other, new_rev)| {
+                st.files
+                    .get(other)
+                    .is_some_and(|record| revision_content_matches(file, end, record, *new_rev) == Some(true))
+            })
+            .or_else(|| candidates.first());
+        if let Some((other, new_rev)) = chosen {
+            out.push(Credit {
+                how: "moved".into(),
+                into: true,
+                start,
+                end,
+                file: other.clone(),
+                file_start: *new_rev,
+                file_end: *new_rev,
+            });
+        }
+    }
+    out
+}
+
+/// Where `depot`#`rev` came from when it was moved there.
+pub(super) fn move_from_credit(st: &State, depot: &str, rev: u32) -> Option<Credit> {
+    if let Some(found) = st
+        .credits
+        .get(depot)
+        .into_iter()
+        .flatten()
+        .find(|credit| !credit.into && credit.how == "moved" && credit.end == rev)
+    {
+        return Some(found.clone());
+    }
+    legacy_move_from(st, depot, rev)
+}
+
+/// Credits shown after revision `rev` of `depot`, including move links from
+/// records written before credits were kept.
+pub(super) fn history_credits(st: &State, user: &str, depot: &str, rev: u32) -> Vec<Credit> {
+    let mut credits: Vec<Credit> = st
+        .credits
+        .get(depot)
+        .into_iter()
+        .flatten()
+        .filter(|credit| credit.end == rev && has_list_access(st, user, &credit.file))
+        .cloned()
+        .collect();
+    let mut add = |credit: Credit| {
+        if !has_list_access(st, user, &credit.file) {
+            return;
+        }
+        let known = credits.iter().any(|have| {
+            have.into == credit.into
+                && have.how == credit.how
+                && have.file == credit.file
+                && have.file_start == credit.file_start
+                && have.file_end == credit.file_end
+        });
+        if !known {
+            credits.push(credit);
+        }
+    };
+    if let Some(credit) = legacy_move_from(st, depot, rev) {
+        add(credit);
+    }
+    for credit in legacy_move_into(st, depot, rev) {
+        add(credit);
+    }
+    credits.sort_by_key(|credit| {
+        (
+            credit.file.clone(),
+            std::cmp::Reverse(credit.file_end),
+            credit.into,
+            credit.start,
+        )
+    });
+    credits
+}
+
+/// Whether moving `from` created `to` (or the reverse history pair exists).
+pub(super) fn linked_move_pair(st: &State, from: &str, to: &str) -> bool {
+    if st
+        .credits
+        .get(from)
+        .is_some_and(|credits| credits.iter().any(|credit| !credit.into && credit.how == "moved" && credit.file == to))
+    {
+        return true;
+    }
+    let (Some(from_file), Some(to_file)) = (stored_get(&st.files, from), stored_get(&st.files, to)) else {
+        return false;
+    };
+    to_file
+        .revisions
+        .iter()
+        .filter(|known| known.action == "move/delete")
+        .any(|gone| {
+            from_file
+                .revisions
+                .iter()
+                .any(|known| known.action == "move/add" && known.change == gone.change)
+        })
+}
+
 /// Forgets the integrations of `depot`, or of its revision `rev` alone.
 pub(super) fn forget(st: &mut State, depot: &str, rev: Option<u32>) {
     let gone = |credit: &Credit| rev.is_none_or(|rev| credit.end == rev);
@@ -265,6 +462,12 @@ pub(super) struct Request {
     /// Only these sources and targets, when there are any.
     sources: Vec<String>,
     targets: Vec<String>,
+    /// Whether the command named an exact source rather than expanding a
+    /// wildcard or a branch view.
+    explicit_source: bool,
+    /// Whether the paths came from a branch mapping (`-b`) rather than being
+    /// named directly.
+    from_branch: bool,
 }
 
 /// Reads the paths of an integration command. The error is its answer.
@@ -297,7 +500,16 @@ pub(super) fn request(
             return Err(("838994433", text));
         }
         let (sources, targets) = (Vec::new(), Vec::new());
-        return Ok(Request { name: path.to_string(), limits, map: vec![map], sources, targets });
+        let explicit_source = !is_pattern(path);
+        return Ok(Request {
+            name: path.to_string(),
+            limits,
+            map: vec![map],
+            sources,
+            targets,
+            explicit_source,
+            from_branch: false,
+        });
     };
     let Some(spec) = stored_get(&st.branches, &branch) else {
         let text = format!("Branch '{branch}' unknown - use 'branch' command to create it.");
@@ -318,7 +530,20 @@ pub(super) fn request(
     let targets = paths(named.clone())?;
     let map = branch_mapping(&spec.view, reverse);
     let name = named.first().map(|name| split_limits(name).0.to_string()).unwrap_or_default();
-    Ok(Request { name, limits, map, sources, targets })
+    let explicit_source = if sources.is_empty() {
+        map.iter().any(|line| !line.exclude && !is_pattern(&line.from))
+    } else {
+        sources.iter().any(|source| !is_pattern(source))
+    };
+    Ok(Request {
+        name,
+        limits,
+        map,
+        sources,
+        targets,
+        explicit_source,
+        from_branch: true,
+    })
 }
 
 /// Whether the workspace can hold a file below the fixed start of `pattern`.
@@ -454,6 +679,9 @@ pub(super) struct Plan {
 pub(super) enum Step {
     Nothing { pending: bool },
     Do(Plan),
+    /// A named source is being moved away and its other half is not part of
+    /// the command; the reference refuses this as an incomplete move.
+    MovedAway,
 }
 
 /// The revisions of `from` that `to` has not taken, with the first and last of
@@ -530,8 +758,18 @@ pub(super) fn plan(
     let Some((left, start, end)) = missing(st, &links, from, limits, force) else {
         return nothing;
     };
+    let Some(source_file) = st.files.get(from) else { return nothing };
+    let source_revs = revisions(source_file);
+    let moved_away = left.iter().any(|rev| {
+        source_revs
+            .iter()
+            .any(|(number, action, _)| number == rev && *action == "move/delete")
+    });
+    if moved_away && verb != Verb::Copy && from != to {
+        return Step::MovedAway;
+    }
     let target = st.files.get(to);
-    let gone = revisions(&st.files[from]).iter().any(|rev| rev.0 == end && deletes_file(rev.1));
+    let gone = source_revs.iter().any(|rev| rev.0 == end && deletes_file(rev.1));
     let dead = target.is_some_and(|file| deletes_file(&file.head_action));
     let mut plan = Plan {
         from: from.to_string(),
@@ -543,7 +781,13 @@ pub(super) fn plan(
         how: "",
         kind: "",
     };
-    if !open && (target.is_none() || (dead && (verb == Verb::Copy || links.is_empty()))) {
+    let old_name_of_source = linked_move_pair(st, from, to);
+    if !open
+        && (target.is_none()
+            || (dead
+                && (verb == Verb::Copy
+                    || (links.is_empty() && (!old_name_of_source || force)))))
+    {
         if gone || from == to {
             return nothing;
         }
@@ -744,7 +988,8 @@ pub(super) fn start(
     }
     load_histories(state, root, &pairs);
     let mut job = Job { client: client.to_string(), merge: verb == Verb::Merge, change: change.unwrap_or(0), ..Default::default() };
-    let (mut plans, mut refused, mut waiting, mut pending) = (Vec::new(), Vec::new(), Vec::new(), false);
+    let (mut plans, mut moved_away, mut refused, mut waiting, mut pending) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     {
         let st = state.read_ok();
         let opens: HashMap<&str, &OpenedFile> = st
@@ -758,6 +1003,8 @@ pub(super) fn start(
             let open = opens.get(to.as_str());
             match plan(&st, client, (from, to), request.limits, verb, has("-f"), open.is_some()) {
                 Step::Nothing { pending: waits } => pending |= waits,
+                Step::MovedAway if !request.explicit_source => {}
+                Step::MovedAway => moved_away.push(request.source_display(from)),
                 Step::Do(_) if verb == Verb::Copy && open.is_some() => {
                     drop(st);
                     let text = "Can't copy to target path with files already open.";
@@ -777,6 +1024,23 @@ pub(super) fn start(
                     }
                 }
             }
+        }
+    }
+    for from in &moved_away {
+        if request.from_branch {
+            send_message_line(
+                stream,
+                "554768756",
+                "Move/delete(s) must be integrated along with matching move/add(s).",
+                &[],
+            )?;
+        } else {
+            send_message_line(
+                stream,
+                "554768756",
+                "%depotFile% - move/delete(s) must be integrated along with matching move/add(s).",
+                &[("depotFile", from)],
+            )?;
         }
     }
     for (to, action, other) in &refused {
@@ -799,7 +1063,7 @@ pub(super) fn start(
         let text = "%depotFile% - resolve what comes from %fromFile% first";
         send_message_line(stream, "805379477", text, &[("depotFile", to), ("fromFile", first)])?;
     }
-    if plans.is_empty() && refused.is_empty() && waiting.is_empty() {
+    if plans.is_empty() && moved_away.is_empty() && refused.is_empty() && waiting.is_empty() {
         say_nothing_left(stream, verb, pending, &request.name)?;
     }
     plans.sort_by_key(|plan| plan.how != "delete" || job.needs_target(&state.read_ok(), plan));
@@ -1158,7 +1422,10 @@ pub(super) fn interchanges(
     let st = state.read_ok();
     let mut numbers = BTreeSet::new();
     for (from, to) in &pairs {
-        if !matches!(plan(&st, "", (from, to), request.limits, Verb::Integrate, false, false), Step::Do(_)) {
+        if !matches!(
+            plan(&st, "", (from, to), request.limits, Verb::Integrate, false, false),
+            Step::Do(_)
+        ) {
             continue;
         }
         let (left, ..) = missing(&st, &links(&st, "", from, to), from, request.limits, false).unwrap_or_default();
@@ -1193,7 +1460,30 @@ impl Request {
     /// Everything below one folder, for a stream.
     pub fn tree(from: &str, to: &str) -> Self {
         let map = Mapping { exclude: false, from: format!("{from}/..."), to: format!("{to}/...") };
-        Self { name: map.from.clone(), limits: Limits::default(), map: vec![map], sources: vec![], targets: vec![] }
+        Self {
+            name: map.from.clone(),
+            limits: Limits::default(),
+            map: vec![map],
+            sources: vec![],
+            targets: vec![],
+            explicit_source: false,
+            from_branch: true,
+        }
+    }
+
+    /// The source path as the error names it, with the asked revision range.
+    fn source_display(&self, from: &str) -> String {
+        let mark = |limit: Option<Limit>| match limit {
+            Some(Limit::Rev(rev)) => Some(format!("#{rev}")),
+            Some(Limit::Change(change)) => Some(format!("@{change}")),
+            None => None,
+        };
+        match (mark(self.limits.low), mark(self.limits.high)) {
+            (None, None) => from.to_string(),
+            (Some(low), Some(high)) => format!("{from}{low},{high}"),
+            (None, Some(high)) => format!("{from}{high}"),
+            (Some(low), None) => format!("{from}{low}"),
+        }
     }
 }
 
@@ -1284,6 +1574,7 @@ mod tests {
             let limits = split_limits(&format!("x{limits}")).1;
             match plan(st, "c", (from, to), limits, verb, false, false) {
                 Step::Nothing { .. } => String::new(),
+                Step::MovedAway => "moved-away".to_string(),
                 Step::Do(plan) => {
                     let base = plan.base.map_or(String::new(), |(file, rev)| format!(" {file}#{rev}"));
                     format!("{}{} {}{}{base}", plan.action, span(plan.start, plan.end), plan.how, plan.kind)
@@ -1334,6 +1625,7 @@ mod tests {
             record(&mut st, "r", 1, took("branch", 1, 1, "m"));
             match plan(&st, "c", ("m", "r"), Limits::default(), verb, false, false) {
                 Step::Nothing { .. } => ("", "", ""),
+                Step::MovedAway => ("moved-away", "", ""),
                 Step::Do(plan) => (plan.action, plan.how, plan.kind),
             }
         };
@@ -1352,5 +1644,118 @@ mod tests {
             panic!("nothing to do");
         };
         assert_eq!((plan.action, plan.how, plan.kind), ("delete", "", "branch"));
+    }
+
+    #[test]
+    fn moved_away_source_needs_both_halves_and_the_old_name_is_a_delete() {
+        let mut st = default_state();
+        st.files.insert("//d/old".into(), file(&["add one", "edit two", "move/delete three"]));
+        let mut new = file(&["move/add three", "edit four"]);
+        new.revisions[0].change = 30;
+        st.files.insert("//d/new".into(), new);
+        st.files.insert("//d/other".into(), file(&["add other"]));
+        record_move(&mut st, "//d/old", "//d/new", 1, 30);
+
+        for verb in [Verb::Integrate, Verb::Merge] {
+            assert!(matches!(
+                plan(&st, "c", ("//d/old", "//d/other"), Limits::default(), verb, false, false),
+                Step::MovedAway
+            ));
+            assert!(matches!(
+                plan(&st, "c", ("//d/old", "//d/new"), Limits::default(), verb, false, false),
+                Step::MovedAway
+            ));
+        }
+        // Copy still copies a deletion over a live target, and has nothing to
+        // do when there is no target file yet.
+        assert!(matches!(
+            plan(&st, "c", ("//d/old", "//d/other"), Limits::default(), Verb::Copy, false, false),
+            Step::Do(Plan { action: "delete", how: "delete", .. })
+        ));
+        assert!(matches!(
+            plan(&st, "c", ("//d/old", "//d/missing"), Limits::default(), Verb::Copy, false, false),
+            Step::Nothing { .. }
+        ));
+        // An explicit range before the move/delete is not the moved-away file.
+        let before = Limits {
+            low: None,
+            high: Some(Limit::Rev(1)),
+        };
+        assert!(matches!(
+            plan(&st, "c", ("//d/old", "//d/missing"), before, Verb::Integrate, false, false),
+            Step::Do(Plan { action: "branch", .. })
+        ));
+        let rev2 = Limits {
+            low: None,
+            high: Some(Limit::Rev(2)),
+        };
+        assert!(matches!(
+            plan(&st, "c", ("//d/old", "//d/missing"), rev2, Verb::Integrate, false, false),
+            Step::Do(Plan { action: "branch", .. })
+        ));
+        let gone = Limits {
+            low: None,
+            high: Some(Limit::Rev(3)),
+        };
+        assert!(matches!(
+            plan(&st, "c", ("//d/old", "//d/missing"), gone, Verb::Integrate, false, false),
+            Step::MovedAway
+        ));
+
+        // Integrating the new name back to the old one takes the deletion as
+        // one action, not a branch; forcing asks for the branch decision.
+        let Step::Do(delete_plan) =
+            plan(&st, "c", ("//d/new", "//d/old"), Limits::default(), Verb::Integrate, false, false)
+        else {
+            panic!("integration back to the old name planned nothing");
+        };
+        assert_eq!(
+            (delete_plan.action, delete_plan.how, delete_plan.kind),
+            ("delete", "", "branch")
+        );
+        let Step::Do(forced) =
+            plan(&st, "c", ("//d/new", "//d/old"), Limits::default(), Verb::Integrate, true, false)
+        else {
+            panic!("forced integration planned nothing");
+        };
+        assert_eq!((forced.action, forced.how, forced.kind), ("branch", "branch", ""));
+        let Step::Do(copy) =
+            plan(&st, "c", ("//d/new", "//d/old"), Limits::default(), Verb::Copy, false, false)
+        else {
+            panic!("copy planned nothing");
+        };
+        assert_eq!((copy.action, copy.how, copy.kind), ("branch", "branch", ""));
+        // An unrelated source into the deleted old name still branches.
+        let Step::Do(other) =
+            plan(&st, "c", ("//d/other", "//d/old"), Limits::default(), Verb::Integrate, false, false)
+        else {
+            panic!("unrelated integration planned nothing");
+        };
+        assert_eq!((other.action, other.how, other.kind), ("branch", "branch", ""));
+    }
+
+    #[test]
+    fn legacy_moves_are_found_by_revision_action_and_change() {
+        let mut st = default_state();
+        st.files.insert("//d/old".into(), file(&["add one", "edit two", "move/delete three"]));
+        let mut new = file(&["move/add three", "edit four"]);
+        new.revisions[0].change = 30;
+        new.head_change = 40;
+        st.files.insert("//d/new".into(), new);
+
+        assert!(linked_move_pair(&st, "//d/new", "//d/old"));
+        let from = move_from_credit(&st, "//d/new", 1).expect("legacy move origin");
+        assert_eq!((from.file.as_str(), from.file_start, from.file_end), ("//d/old", 1, 2));
+        assert_eq!(from.how, "moved");
+        assert!(!from.into);
+        let old_credits = history_credits(&st, "alice", "//d/old", 2);
+        assert_eq!(old_credits.len(), 1, "{old_credits:?}");
+        assert!(old_credits[0].into);
+        assert_eq!(old_credits[0].file, "//d/new");
+        assert_eq!((old_credits[0].file_start, old_credits[0].file_end), (1, 1));
+        let new_credits = history_credits(&st, "alice", "//d/new", 1);
+        assert_eq!(new_credits.len(), 1, "{new_credits:?}");
+        assert_eq!(new_credits[0].text(), "moved from");
+        assert_eq!((new_credits[0].file.as_str(), new_credits[0].file_end), ("//d/old", 2));
     }
 }
