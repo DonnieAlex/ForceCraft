@@ -493,6 +493,7 @@ const SERVER_IDENTITY_KEY: &str = "server-identity";
 const TOPOLOGY_REGISTRY_KEY: &str = "topology-registry";
 const FAILOVER_CATCHUP_KEY: &str = "failover-catchup";
 const FAILOVER_TRANSFER_KEY: &str = "failover-transfer";
+const DATASET_ID_KEY: &str = "dataset-id";
 
 fn read_meta_text(conn: &Connection, key: &str) -> io::Result<Option<String>> {
     conn.query_row(
@@ -502,6 +503,90 @@ fn read_meta_text(conn: &Connection, key: &str) -> io::Result<Option<String>> {
     )
     .optional()
     .map_err(io_err)
+}
+
+/// Read the server-wide dataset identifier, if one has been persisted.
+pub fn load_dataset_id(root: &str) -> io::Result<Option<String>> {
+    if !exists(root) {
+        return Ok(None);
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, DATASET_ID_KEY)? else {
+        return Ok(None);
+    };
+    let id = text.trim().to_string();
+    if id.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(id))
+    }
+}
+
+/// Store the server-wide dataset identifier in the local metadata table.
+pub fn store_dataset_id(root: &str, id: &str) -> io::Result<()> {
+    let conn = open(root)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![DATASET_ID_KEY, id],
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+/// Aggregate depot statistics for servers whose file map is deferred.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DepotFileStats {
+    pub revisions: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub deleted: u64,
+}
+
+/// Count file rows, revision rows, stored bytes and deleted heads directly
+/// from the metadata store. Used by `counters` so store-backed servers never
+/// materialize the whole file map just to answer an aggregate.
+pub fn depot_file_stats(root: &str) -> io::Result<DepotFileStats> {
+    let path = db_path(root);
+    if !path.is_file() {
+        return Ok(DepotFileStats::default());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(io_err)?;
+    conn.busy_timeout(Duration::from_secs(30)).map_err(io_err)?;
+    let scalar = |sql: &str| -> io::Result<i64> {
+        conn.query_row(sql, [], |row| row.get(0)).map_err(io_err)
+    };
+    let files = scalar("SELECT COUNT(*) FROM files")?.max(0) as u64;
+    let deleted = scalar(
+        "SELECT COUNT(*) FROM files WHERE json_extract(body, '$.head_action') IN ('delete', 'move/delete')",
+    )?
+    .max(0) as u64;
+    let mut revisions = scalar("SELECT COUNT(*) FROM revisions")?.max(0) as u64;
+    let mut bytes = scalar(
+        "SELECT COALESCE(SUM(CASE WHEN action IN ('delete', 'move/delete') THEN 0 ELSE content_size END), 0) FROM revisions",
+    )?
+    .max(0) as u64;
+    // Old records can have no revision rows; their head fields are the only
+    // history available, matching the in-memory fallback.
+    let orphan_revisions = scalar(
+        "SELECT COALESCE(SUM(head_rev), 0) FROM files f WHERE NOT EXISTS (SELECT 1 FROM revisions r WHERE r.depot = f.depot)",
+    )?
+    .max(0) as u64;
+    let orphan_bytes = scalar(
+        "SELECT COALESCE(SUM(CASE WHEN json_extract(f.body, '$.head_action') IN ('delete', 'move/delete') THEN 0 ELSE f.content_size END), 0) FROM files f WHERE NOT EXISTS (SELECT 1 FROM revisions r WHERE r.depot = f.depot)",
+    )?
+    .max(0) as u64;
+    revisions = revisions.saturating_add(orphan_revisions);
+    bytes = bytes.saturating_add(orphan_bytes);
+    Ok(DepotFileStats {
+        revisions,
+        files,
+        bytes,
+        deleted,
+    })
 }
 
 fn parse_stored_identity(text: &str) -> io::Result<ServerIdentity> {
@@ -2203,6 +2288,12 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
     // A pre-cutover database may still carry those maps inside this same JSON
     // row, so keep them as migration input when the normalized tables are empty.
     let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
+    if let Some(id) = read_meta_text(&conn, DATASET_ID_KEY)? {
+        let id = id.trim();
+        if !id.is_empty() {
+            state.dataset_id = id.to_string();
+        }
+    }
     let legacy_files = state.files.clone_inner();
     let legacy_changes = state.changes.clone_inner();
     let legacy_opened = state.opened.clone_inner();
@@ -3184,6 +3275,13 @@ pub(crate) fn save_on(
         params![meta_json],
     )
     .map_err(io_err)?;
+    if !state.dataset_id.is_empty() {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+            params![DATASET_ID_KEY, state.dataset_id],
+        )
+        .map_err(io_err)?;
+    }
 
     if let Some(stamp) = stamp {
         tx.execute(
@@ -4750,7 +4848,7 @@ mod tests {
         crate::store::save_primary(&root, &state).unwrap();
         assert!(!exists(&root_s));
 
-        let loaded = crate::load_state(&root_s);
+        let loaded = crate::load_state(&root_s).unwrap();
         assert!(exists(&root_s));
         assert_eq!(loaded.files.len(), 1);
         assert_eq!(
