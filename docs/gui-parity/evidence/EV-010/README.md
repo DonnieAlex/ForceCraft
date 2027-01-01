@@ -5244,14 +5244,16 @@ revision selectors, reports every non-delete revision with the reference
 output, stream and exit status (`verify -q //...` is silent and exits 0),
 reports BAD!/MISSING! rows with error severity, computed/expected fields and
 tagged/-Mj shapes, validates regular, shelf (`-S`) and archive (`-A`)
-selectors, looks up shelves by path or pending `@=change` (base revision
-column, deletes omitted), applies per-file list/read/administrator checks
-without emitting denied metadata or digests, and is classified read-only.
-Every release tag remains a testing-only build not for production or
-important data.
+selectors (including explicit `@=N`-only pending checks, zero-change dates,
+archive range warnings, date-like out-of-range normalisation and multipart
+change ranges), looks up shelves by path or pending `@=change` (base revision
+column, deletes omitted), validates unknown depots before the `-U` summary,
+applies per-file list/read/administrator checks without emitting denied
+metadata or digests, and is classified read-only. Every release tag remains a
+testing-only build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1871-undo-verify-behavior.txt`](1871-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify option grammar/conflicts, healthy and BAD!/MISSING! rows with tagged/-Mj shapes, regular/shelf/archive selectors, per-file protection probes and refusals, and residual verification depth. |
-| [`1872-undo-verify-tests-and-checks.txt`](1872-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, review-fix selector/shelf/error/option tests, protected shelf and global shelf regressions, merged full server suite 1045 passed/1 ignored, 66-command plus 191-case differential and 24-case error-row probes, release build, prose/diff/evidence checks and changed files. |
-| [`1873-undo-verify-parity-run.txt`](1873-undo-verify-parity-run.txt) | #745 | Server parity 355 passed, 0 failed, 0 known of 355; no active known labels remain, earlier 354/1 and 350/5 history, acceptance and residual note. |
+| [`1871-undo-verify-behavior.txt`](1871-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify option grammar/conflicts, selector-edge rules for pending/zero/range/date/multipart selectors, healthy and BAD!/MISSING! rows with tagged/-Mj shapes, regular/shelf/archive selectors, per-file protection probes and refusals, and residual verification depth. |
+| [`1872-undo-verify-tests-and-checks.txt`](1872-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, review-fix selector/shelf/error/option tests, selector-edge pending/date/multipart tests, protected shelf and global shelf regressions, merged full server suite 1048 passed/1 ignored, 66-command plus 191-case differential, 24-case error-row and 78-case selector-edge probes, release build, prose/diff/evidence checks and changed files. |
+| [`1873-undo-verify-parity-run.txt`](1873-undo-verify-parity-run.txt) | #745 | Server parity 355 passed, 0 failed, 0 known of 355; no active known labels remain, earlier 354/1 and 350/5 history, 78-case selector-edge probe, acceptance and residual note. |

@@ -93,6 +93,91 @@ pub(super) fn date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
     ))
 }
 
+fn date_parts(text: &str, mark: char) -> Option<Vec<i64>> {
+    text.split(mark)
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<i64>().ok()
+        })
+        .collect()
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+/// Reference date selectors accept out-of-range numeric fields and normalise
+/// them like a calendar; a day past 31 is treated as no upper date.
+fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Option<i64> {
+    let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
+    let day = date_parts(day, '/')?;
+    let clock = date_parts(clock, ':')?;
+    let ([year, month, day_of_month], [hour, minute, second]) =
+        (day.as_slice(), clock.as_slice())
+    else {
+        return None;
+    };
+    if *day_of_month > 31 {
+        return Some(i64::MAX);
+    }
+    let total = hour
+        .checked_mul(3_600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(*second)?;
+    let extra_days = total.div_euclid(86_400);
+    let time = total.rem_euclid(86_400);
+    let month0 = month.checked_sub(1)?;
+    let mut year = year.checked_add(month0.div_euclid(12))?;
+    let mut month = month0.rem_euclid(12) + 1;
+    let mut day = day_of_month.checked_add(extra_days)?;
+    while day < 1 {
+        month -= 1;
+        if month < 1 {
+            month = 12;
+            year = year.checked_sub(1)?;
+        }
+        day += days_in_month(year, month);
+    }
+    loop {
+        let dim = days_in_month(year, month);
+        if day <= dim {
+            break;
+        }
+        day -= dim;
+        month += 1;
+        if month > 12 {
+            month = 1;
+            year = year.checked_add(1)?;
+        }
+    }
+    Some(crate::datetime::local_epoch_at_in(
+        tz,
+        now,
+        year,
+        month as u32,
+        day as u32,
+        time / 3_600,
+        (time % 3_600) / 60,
+        time % 60,
+    ))
+}
+
+/// Seconds for a date selector, including reference-normalised out-of-range
+/// date fields such as `2026/13/01`.
+pub(super) fn selector_date_seconds(text: &str) -> Option<i64> {
+    date_seconds(text).or_else(|| {
+        normalized_date_seconds_in_at(text, None, crate::datetime::current_epoch())
+    })
+}
+
 fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusal> {
     if text.is_empty() || (kind == '@' && text.contains(['@', '#'])) {
         let words = "Unintelligible revision specification '%arg%'.";
@@ -120,7 +205,7 @@ fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusa
     if text == "now" {
         return Ok(Mark::Time(i64::MAX));
     }
-    date_seconds(text).map(Mark::Time).ok_or_else(|| {
+    selector_date_seconds(text).map(Mark::Time).ok_or_else(|| {
         let words = "Invalid changelist/client/label/date '@%arg%'.";
         ("822351973", words, vec![("arg", text.to_string())])
     })
@@ -144,7 +229,37 @@ impl Pick {
         let (mut low, mut high) = (None, Mark::Head);
         if let Some(kind) = marks.chars().next() {
             let text = &marks[1..];
-            if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
+            let mut changes = None;
+            if kind == '@' && text.contains(',') {
+                let mut parts: Vec<(bool, u32)> = Vec::new();
+                let mut numeric = true;
+                for part in text.split(',') {
+                    let part = part.strip_prefix('@').unwrap_or(part);
+                    let exact = part.starts_with('=');
+                    let digits = part.strip_prefix('=').unwrap_or(part);
+                    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                        numeric = false;
+                        break;
+                    }
+                    parts.push((exact, digits.parse::<u32>().unwrap_or(u32::MAX)));
+                }
+                if numeric && parts.len() >= 2 {
+                    changes = Some(parts);
+                }
+            }
+            if let Some(parts) = changes {
+                let (first_exact, first) = parts[0];
+                let mut lower = first;
+                let mut upper = first_exact.then_some(first);
+                for &(exact, value) in &parts[1..] {
+                    if exact {
+                        lower = lower.max(value);
+                    }
+                    upper = Some(upper.map_or(value, |bound| bound.min(value)));
+                }
+                low = Some(Mark::Change(lower));
+                high = Mark::Change(upper.expect("at least one later change part"));
+            } else if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
                 match mark(st, client, kind, one) {
                     Ok(value) => {
                         high = value;
@@ -206,19 +321,6 @@ impl Pick {
     /// Whether no revision at all is asked for.
     pub fn none(&self) -> bool {
         self.high == Mark::None
-    }
-
-    /// A pending or shelved changelist named by a change selector.
-    pub fn pending_change(&self, st: &State) -> Option<u32> {
-        let pending = |mark: &Mark| match mark {
-            Mark::Change(number) => st
-                .changes
-                .get(number)
-                .filter(|change| matches!(change.status.as_str(), "pending" | "shelved"))
-                .map(|_| *number),
-            _ => None,
-        };
-        self.low.as_ref().and_then(pending).or_else(|| pending(&self.high))
     }
 
     /// The changelist of `@=7`.
@@ -335,12 +437,14 @@ impl Pick {
             let path = if self.typed.starts_with("//") { &self.typed[..end] } else { self.pattern.as_str() };
             return ("838998116", words, vec![("path", path.to_string()), ("client", client.to_string())]);
         }
+        let zero_change = matches!(self.high, Mark::Change(0));
         let backwards = matches!(
             (&self.low, &self.high),
             (Some(Mark::Rev(low)), Mark::Rev(high)) if low > high
         ) || (self.ranged() && self.none());
         let (code, text) = match &self.high {
             _ if !known => ("554768759", "[%argc% - no|No] such file(s)."),
+            _ if zero_change => ("554768779", "[%argc% - no|No] file(s) as of that date."),
             _ if backwards => ("554768788", "[%argc% - no|No] revision(s) below that revision."),
             _ if self.ranged() => ("554768759", "[%argc% - no|No] such file(s)."),
             Mark::Head | Mark::None | Mark::Rev(_) => ("554768782", "[%argc% - no|No] file(s) at that revision."),
@@ -546,7 +650,7 @@ pub(super) fn print(
                 hidden.push(typed.clone());
                 None
             } else {
-                Some(pick.nothing(&st, client, false))
+                Some(pick.nothing(&st, client, !files.is_empty()))
             }
         };
         for depot in hidden {
@@ -783,6 +887,35 @@ mod tests {
                 assert_eq!(date_seconds(bad), None, "{bad}");
             }
         });
+    }
+
+    #[test]
+    fn out_of_range_dates_and_multipart_changes_match_reference() {
+        crate::datetime::with_timezone("UTC", || {
+            assert_eq!(selector_date_seconds("2026/13/01"), date_seconds("2027/01/01"));
+            assert_eq!(selector_date_seconds("2026/00/01"), date_seconds("2025/12/01"));
+            assert_eq!(selector_date_seconds("2026/02/30"), date_seconds("2026/03/02"));
+            assert_eq!(
+                selector_date_seconds("2026/13/01:25:00:00"),
+                date_seconds("2027/01/02:01:00:00")
+            );
+            assert_eq!(selector_date_seconds("2026/01/32"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("2026/01/32:00:00:00"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("not/date"), None);
+        });
+        let st = default_state();
+        let changes = |typed: &str| {
+            let pick = Pick::parse(&st, "ws", "/ws", typed).unwrap();
+            (pick.low.clone(), pick.high.clone())
+        };
+        assert_eq!(changes("//depot/file@=1,2"), (Some(Mark::Change(1)), Mark::Change(1)));
+        assert_eq!(changes("//depot/file@=1,=2"), (Some(Mark::Change(2)), Mark::Change(1)));
+        assert_eq!(changes("//depot/file@1,2,3"), (Some(Mark::Change(1)), Mark::Change(2)));
+        assert_eq!(changes("//depot/file@1,3,2"), (Some(Mark::Change(1)), Mark::Change(2)));
+        assert_eq!(changes("//depot/file@=2,2,1"), (Some(Mark::Change(2)), Mark::Change(1)));
+        assert_eq!(changes("//depot/file@1,=2,3"), (Some(Mark::Change(2)), Mark::Change(2)));
+        let pick = Pick::parse(&st, "ws", "/ws", "//depot/file@2026/13/01").unwrap();
+        assert!(matches!(pick.high, Mark::Time(_)));
     }
 
     #[test]
