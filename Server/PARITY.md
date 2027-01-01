@@ -14,7 +14,7 @@ branches, labels and undo, comparing the files left on disk too. The run was
 [1866](../docs/gui-parity/evidence/EV-010/1866-undo-verify-parity-run.txt)
 records the latest run (350 matched, 5 known) and the active labels in
 [`scripts/parity-server.known`](../scripts/parity-server.known); 1859/1862,
-1854, 1851 and 1849 record the earlier 349/6, 340/15, 331/24 and 331/24 runs
+1854, 1849 and 1843 record the earlier 349/6, 340/15, 331/24 and 328/27 runs
 before #745, #743/#747, #744 and #742.
 
 | Item | Value |

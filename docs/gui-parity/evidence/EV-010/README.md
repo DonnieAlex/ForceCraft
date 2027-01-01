@@ -5204,16 +5204,20 @@ for production or important data.
 An open delete at an older workspace revision now submits without demanding a
 resolve, so undoing a first revision or first change with newer history
 leaves no dangling resolve, credit, have, open or pending-change state and
-keeps workspace/change listings consistent. `verify` parses its options,
-expands filespec patterns and revision selectors, reports every non-delete
-revision with the reference output, stream and exit status (`verify -q //...`
-is silent and exits 0), applies per-file list/read/administrator checks to
-regular, shelf (`-S`) and archive (`-A`) verification without emitting denied
-metadata or digests, and is classified read-only. Every release tag remains a
-testing-only build not for production or important data.
+keeps workspace/change listings consistent. `verify` parses its options with
+the reference grammar and conflict rules, expands filespec patterns and
+revision selectors, reports every non-delete revision with the reference
+output, stream and exit status (`verify -q //...` is silent and exits 0),
+reports BAD!/MISSING! rows with error severity, computed/expected fields and
+tagged/-Mj shapes, validates regular, shelf (`-S`) and archive (`-A`)
+selectors, looks up shelves by path or pending `@=change` (base revision
+column, deletes omitted), applies per-file list/read/administrator checks
+without emitting denied metadata or digests, and is classified read-only.
+Every release tag remains a testing-only build not for production or
+important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1864-undo-verify-behavior.txt`](1864-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify flags/output/errors, per-file protection probes and refusals, and residual verification depth. |
-| [`1865-undo-verify-tests-and-checks.txt`](1865-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, protected shelf and global shelf regressions, full server suite, reference verify and protection probes, release build, prose/diff/evidence checks and changed files. |
-| [`1866-undo-verify-parity-run.txt`](1866-undo-verify-parity-run.txt) | #745 | Server parity 350 passed, 0 failed, 5 known of 355; exact known line `end: verify` removed, active labels listed, acceptance and residual note. |
+| [`1864-undo-verify-behavior.txt`](1864-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify option grammar/conflicts, healthy and BAD!/MISSING! rows with tagged/-Mj shapes, regular/shelf/archive selectors, per-file protection probes and refusals, and residual verification depth. |
+| [`1865-undo-verify-tests-and-checks.txt`](1865-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, review-fix selector/shelf/error/option tests, protected shelf and global shelf regressions, full server suite 1019 passed/1 ignored, 66-command plus 191-case differential and 24-case error-row probes, release build, prose/diff/evidence checks and changed files. |
+| [`1866-undo-verify-parity-run.txt`](1866-undo-verify-parity-run.txt) | #745 | Server parity 350 passed, 0 failed, 5 known of 355; `end: verify` and stale known-list comment removed, active labels listed, acceptance and residual note. |

@@ -34633,6 +34633,10 @@ fn send_depots(
 }
 
 const VERIFY_USAGE: &str = "Usage: verify [ -m maxRevs ] [ -q -s --compressed 0|1 ] [ [ -q -Z ] | [ -t --only BAD|MISSING -r -z ] | [ -u | -v | -z | --only BAD|MISSING ] ] | [ -R ] [ -X ] [ -U | -S | -A ] [ -b batch ] files...";
+const VERIFY_R_USAGE: &str = "Usage: verify -R [ -m maxRevs ] [ -q -s ] [ -v | --only BAD|MISSING ] ] [ -X ] [ -b batch ] files...";
+const VERIFY_ROW_FMT: &str = "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]";
+const VERIFY_ERROR_FMT: &str = "%depotFile%%depotRev% - %action% %change% (%type%) %digest% %status%";
+const VERIFY_ERROR_CODE: &str = "922753754";
 
 #[derive(Default)]
 struct VerifyOptions {
@@ -34643,6 +34647,7 @@ struct VerifyOptions {
     compressed: u32,
     storage: bool,
     replica: bool,
+    replica_only: bool,
     only: Option<String>,
     repair: bool,
     skip_exclusive: bool,
@@ -34657,6 +34662,7 @@ struct VerifyOptions {
 
 enum VerifyArgError {
     UsageOnly,
+    RepairUsageOnly,
     UsageThenMissing,
     InvalidOption(String),
     OptionNeedsInteger(&'static str),
@@ -34664,7 +34670,8 @@ enum VerifyArgError {
 }
 
 fn verify_parse_integer(value: Option<&str>) -> Option<usize> {
-    let text = value?;
+    let text = value?.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let text = text.strip_prefix('+').unwrap_or(text);
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -34678,42 +34685,41 @@ fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), Verif
     while at < args.len() {
         let arg = &args[at];
         at += 1;
-        if arg == "--" {
-            operands.extend(args[at..].iter().cloned());
-            break;
-        }
         if let Some(long) = arg.strip_prefix("--") {
             let (name, inline) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value.to_string())),
                 None => (long, None),
             };
-            let mut take_value = |inline: Option<String>| -> Option<String> {
-                if inline.is_some() {
-                    return inline;
+            let mut take_value = |inline: Option<String>| -> Result<String, VerifyArgError> {
+                if let Some(value) = inline {
+                    return Ok(value);
                 }
                 if at < args.len() {
                     let value = args[at].clone();
                     at += 1;
-                    Some(value)
+                    Ok(value)
                 } else {
-                    None
+                    Err(VerifyArgError::OptionNeedsArgument(if name == "compressed" {
+                        "--compressed"
+                    } else {
+                        "--only"
+                    }))
                 }
             };
             match name {
                 "compressed" => {
-                    let value = take_value(inline);
-                    let Some(number) = verify_parse_integer(value.as_deref()) else {
+                    let value = take_value(inline)?;
+                    let Some(number) = verify_parse_integer(Some(&value)) else {
                         return Err(VerifyArgError::OptionNeedsInteger("--compressed"));
                     };
                     options.compressed = number as u32;
                 }
                 "only" => {
-                    let value = take_value(inline);
-                    match value.as_deref() {
-                        Some("BAD") => options.only = Some("BAD!".to_string()),
-                        Some("MISSING") => options.only = Some("MISSING!".to_string()),
-                        None => return Err(VerifyArgError::OptionNeedsArgument("--only")),
-                        Some(_) => {
+                    let value = take_value(inline)?;
+                    match value.as_str() {
+                        "BAD" => options.only = Some("BAD!".to_string()),
+                        "MISSING" => options.only = Some("MISSING!".to_string()),
+                        _ => {
                             return Err(if at >= args.len() {
                                 VerifyArgError::UsageThenMissing
                             } else {
@@ -34730,6 +34736,7 @@ fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), Verif
             let chars: Vec<char> = arg[1..].chars().collect();
             let mut index = 0;
             while index < chars.len() {
+                let start = index;
                 let flag = chars[index];
                 index += 1;
                 match flag {
@@ -34745,7 +34752,10 @@ fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), Verif
                         } else {
                             None
                         };
-                        let Some(number) = verify_parse_integer(value.as_deref()) else {
+                        let Some(value) = value else {
+                            return Err(VerifyArgError::OptionNeedsArgument(if flag == 'm' { "-m" } else { "-b" }));
+                        };
+                        let Some(number) = verify_parse_integer(Some(&value)) else {
                             return Err(VerifyArgError::OptionNeedsInteger(if flag == 'm' { "-m" } else { "-b" }));
                         };
                         if flag == 'm' {
@@ -34757,7 +34767,7 @@ fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), Verif
                     'q' => options.quiet = true,
                     's' => options.size = true,
                     'z' => options.avoid_duplicate = true,
-                    'r' => {}
+                    'r' => options.replica_only = true,
                     'u' => options.update_missing = true,
                     'v' => options.update_all = true,
                     't' => options.replica = true,
@@ -34767,31 +34777,50 @@ fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), Verif
                     'S' => options.shelf = true,
                     'A' => options.archive = true,
                     'Z' => options.storage = true,
-                    other => return Err(VerifyArgError::InvalidOption(format!("-{other}"))),
+                    _ => {
+                        let rest: String = chars[start..].iter().collect();
+                        return Err(VerifyArgError::InvalidOption(format!("-{rest}")));
+                    }
                 }
             }
             continue;
         }
         operands.push(arg.clone());
+        operands.extend(args[at..].iter().cloned());
+        break;
     }
-    let conflict = (options.update_missing && options.update_all)
+    let modes = usize::from(options.unload)
+        + usize::from(options.shelf)
+        + usize::from(options.archive);
+    let generic_conflict = (options.update_missing && options.update_all)
         || (options.avoid_duplicate && (options.update_missing || options.update_all))
-        || (options.replica && (options.update_all || options.storage || options.update_missing))
+        || (options.only.is_some() && (options.update_missing || options.update_all || options.storage))
+        || modes > 1
+        || (options.shelf && (options.update_missing || options.avoid_duplicate || options.storage))
         || (options.storage
             && (options.update_missing
                 || options.update_all
-                || options.replica
                 || options.avoid_duplicate
                 || options.size
-                || options.repair
                 || options.skip_exclusive
-                || options.unload
                 || options.shelf
                 || options.archive
                 || options.only.is_some()))
-        || (options.only.is_some() && (options.update_missing || options.update_all || options.storage));
-    if conflict {
+        || (options.replica && (options.update_missing || options.update_all))
+        || (options.replica_only && !options.replica);
+    if generic_conflict {
         return Err(VerifyArgError::UsageOnly);
+    }
+    let repair_conflict = options.repair
+        && (options.unload
+            || options.shelf
+            || options.archive
+            || options.storage
+            || options.replica
+            || options.update_missing
+            || options.avoid_duplicate);
+    if repair_conflict {
+        return Err(VerifyArgError::RepairUsageOnly);
     }
     Ok((options, operands))
 }
@@ -34800,6 +34829,9 @@ fn verify_send_error(stream: &mut impl Write, error: VerifyArgError) -> std::io:
     match error {
         VerifyArgError::UsageOnly => {
             send_message_line(stream, "805379416", VERIFY_USAGE, &[])
+        }
+        VerifyArgError::RepairUsageOnly => {
+            send_message_line(stream, "805379416", VERIFY_R_USAGE, &[])
         }
         VerifyArgError::UsageThenMissing => {
             send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
@@ -34888,13 +34920,40 @@ fn verify_access(st: &State, user: &str, depot: &str) -> VerifyAccess {
     VerifyAccess::Allowed
 }
 
+fn verify_selector_split(typed: &str) -> (&str, Option<&str>) {
+    match typed.find(['#', '@']) {
+        Some(at) => (&typed[..at], Some(&typed[at..])),
+        None => (typed, None),
+    }
+}
+
 fn verify_operand_specific(typed: &str) -> bool {
-    let path = typed.split(['#', '@']).next().unwrap_or(typed);
+    let (path, _) = verify_selector_split(typed);
     !path.is_empty() && !typed.starts_with(['#', '@']) && !is_pattern(path)
 }
 
-fn shelf_operand_specific(operand: &str) -> bool {
-    split_shelf_spec(operand).map_or(false, |(path, _)| !path.is_empty() && !is_pattern(path))
+fn verify_pending_change(state: &Arc<RwLock<State>>, typed: &str) -> Option<u32> {
+    let (_, selector) = verify_selector_split(typed);
+    let selector = selector?.strip_prefix('@')?;
+    let st = state.read_ok();
+    for part in selector.split(',') {
+        let token = part.trim_start_matches(['@', '=']);
+        if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()) {
+            let number: u32 = token.parse().ok()?;
+            if st
+                .changes
+                .get(&number)
+                .is_some_and(|change| matches!(change.status.as_str(), "pending" | "shelved"))
+            {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
+fn verify_range_error(stream: &mut impl Write) -> std::io::Result<()> {
+    send_message_line(stream, "805378146", "A revision range cannot be used here.", &[])
 }
 
 fn verify_list_denied(stream: &mut impl Write, typed: &str, specific: bool) -> std::io::Result<()> {
@@ -34924,44 +34983,147 @@ fn verify_permission_denied(stream: &mut impl Write, typed: &str) -> std::io::Re
     )
 }
 
-fn selector_change_number(typed: &str) -> Option<u32> {
-    let at = typed.find('@')?;
-    let spec = typed[at + 1..].strip_prefix('=').unwrap_or(&typed[at + 1..]);
-    let number: String = spec.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    if number.is_empty() {
-        return None;
-    }
-    number.parse().ok()
+struct VerifyContent {
+    digest: String,
+    file_size: u64,
+    expected_digest: String,
+    expected_size: u64,
+    status: &'static str,
 }
 
-/// The digest, size and status (`""`, `BAD!` or `MISSING!`) of one revision.
-fn verify_revision_digest(root: &str, file: &FileRecord, rev: u32) -> (String, u64, &'static str) {
+/// Digest, size and status for one revision or shelf body. Unreadable or
+/// absent bodies are MISSING!; a readable body that disagrees with the saved
+/// digest is BAD! and shows the computed digest plus the expected fields.
+fn verify_content(
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    stored_size: u64,
+    stored_digest: &str,
+) -> VerifyContent {
+    let (computed_digest, file_size) = if !content.is_empty() {
+        (md5_hex(content), content.len() as u64)
+    } else if !content_id.is_empty() {
+        match read_blob(root, content_id) {
+            Ok(data) => (md5_hex(&data), data.len() as u64),
+            Err(_) => {
+                return VerifyContent {
+                    digest: stored_digest.to_string(),
+                    file_size: stored_size,
+                    expected_digest: stored_digest.to_string(),
+                    expected_size: stored_size,
+                    status: "MISSING!",
+                };
+            }
+        }
+    } else if stored_size == 0 {
+        (md5_hex(b""), 0)
+    } else {
+        return VerifyContent {
+            digest: stored_digest.to_string(),
+            file_size: stored_size,
+            expected_digest: stored_digest.to_string(),
+            expected_size: stored_size,
+            status: "MISSING!",
+        };
+    };
+    let expected_digest = if stored_digest.is_empty() {
+        computed_digest.clone()
+    } else {
+        stored_digest.to_string()
+    };
+    let expected_size = if stored_size == 0 && file_size > 0 { file_size } else { stored_size };
+    let bad = !expected_digest.eq_ignore_ascii_case(&computed_digest);
+    VerifyContent {
+        digest: if bad { computed_digest } else { expected_digest.clone() },
+        file_size,
+        expected_digest,
+        expected_size,
+        status: if bad { "BAD!" } else { "" },
+    }
+}
+
+fn verify_revision_content(root: &str, file: &FileRecord, rev: u32) -> VerifyContent {
     let expected = content_digest_at_revision(file, rev).unwrap_or_default().to_string();
     let Some(body) = content_ref_at_revision(file, rev) else {
-        return (expected, 0, "MISSING!");
+        return VerifyContent {
+            digest: expected.clone(),
+            file_size: 0,
+            expected_digest: expected,
+            expected_size: 0,
+            status: "MISSING!",
+        };
     };
-    let size = if !body.content.is_empty() {
-        body.content.len() as u64
-    } else {
-        body.content_size
-    };
-    let computed = if !body.content.is_empty() {
-        Some(md5_hex(&body.content))
-    } else if !body.content_id.is_empty() {
-        read_blob(root, &body.content_id).ok().map(|data| md5_hex(&data))
-    } else if body.content_size == 0 {
-        Some(md5_hex(b""))
-    } else {
-        None
-    };
-    match computed {
-        None => (expected, size, "MISSING!"),
-        Some(digest) => {
-            let bad = !expected.is_empty() && !expected.eq_ignore_ascii_case(&digest);
-            let shown = if expected.is_empty() { digest } else { expected };
-            (shown, size, if bad { "BAD!" } else { "" })
-        }
+    verify_content(root, &body.content, &body.content_id, body.content_size, &expected)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_send_row(
+    stream: &mut impl Write,
+    depot: &str,
+    rev: &str,
+    action: &str,
+    change: &str,
+    kind: &str,
+    check: &VerifyContent,
+) -> std::io::Result<()> {
+    let file_size = check.file_size.to_string();
+    let expected_size = check.expected_size.to_string();
+    if check.status.is_empty() {
+        return send_message_line(
+            stream,
+            "385882474",
+            VERIFY_ROW_FMT,
+            &[
+                ("depotFile", depot),
+                ("depotRev", rev),
+                ("action", action),
+                ("change", change),
+                ("type", kind),
+                ("digest", &check.digest),
+                ("fileSize", &file_size),
+                ("expectedDigest", &check.expected_digest),
+                ("expectedFileSize", &expected_size),
+                ("status", ""),
+            ],
+        );
     }
+    if tagged::on() && !tagged::forms() {
+        let tagged_rev = rev.strip_prefix('#').unwrap_or(rev);
+        let tagged_change = change.strip_prefix("change ").unwrap_or(change);
+        return tagged::record(
+            stream,
+            &[
+                ("depotFile", depot),
+                ("rev", tagged_rev),
+                ("action", action),
+                ("change", tagged_change),
+                ("type", kind),
+                ("digest", &check.digest),
+                ("fileSize", &file_size),
+                ("status", check.status),
+                ("expectedDigest", &check.expected_digest),
+                ("expectedFileSize", &expected_size),
+            ],
+        );
+    }
+    send_message_line(
+        stream,
+        VERIFY_ERROR_CODE,
+        VERIFY_ERROR_FMT,
+        &[
+            ("depotFile", depot),
+            ("depotRev", rev),
+            ("action", action),
+            ("change", change),
+            ("type", kind),
+            ("digest", &check.digest),
+            ("fileSize", &file_size),
+            ("expectedDigest", &check.expected_digest),
+            ("expectedFileSize", &expected_size),
+            ("status", check.status),
+        ],
+    )
 }
 
 struct VerifyRow {
@@ -34970,9 +35132,7 @@ struct VerifyRow {
     action: String,
     change: u32,
     kind: String,
-    digest: String,
-    size: u64,
-    status: &'static str,
+    check: VerifyContent,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -34984,11 +35144,38 @@ fn verify_operand(
     options: &VerifyOptions,
     typed: &str,
 ) -> std::io::Result<()> {
+    if typed.is_empty() {
+        return send_message_line(
+            stream,
+            "805378144",
+            "An empty string is not allowed as a file name.",
+            &[],
+        );
+    }
+    if options.shelf {
+        return verify_shelf_operand(stream, state, root, (client, user, cwd), options, typed);
+    }
+    if verify_pending_change(state, typed).is_some() {
+        return send_message_line(
+            stream,
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+            &[],
+        );
+    }
     let pick = match pick::Pick::parse(&state.read_ok(), client, cwd, typed) {
         Ok(pick) => pick,
         Err(refusal) => return pick::refuse(stream, &refusal),
     };
-    if options.unload {
+    if pick.pending_change(&state.read_ok()).is_some() {
+        return send_message_line(
+            stream,
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+            &[],
+        );
+    }
+    if options.unload && !options.storage {
         return send_message_line(
             stream,
             "554768759",
@@ -34997,29 +35184,7 @@ fn verify_operand(
         );
     }
     if options.archive {
-        if let Some(number) = selector_change_number(typed) {
-            let status = state.read_ok().changes.get(&number).map(|change| change.status.clone());
-            if let Some(status) = status {
-                if status != "submitted" {
-                    return send_message_line(
-                        stream,
-                        "805379477",
-                        "Can't use a pending changelist number for this command.",
-                        &[],
-                    );
-                }
-                return send_message_line(
-                    stream,
-                    "554768759",
-                    "%pattern% - no file(s) at that changelist number.",
-                    &[("pattern", typed)],
-                );
-            }
-        }
-        return verify_archive_operand(stream, state, user, typed, &pick);
-    }
-    if options.shelf {
-        return verify_shelf_operand(stream, state, root, user, cwd, options, typed);
+        return verify_archive_operand(stream, state, client, user, typed, &pick);
     }
     pick.load(state, root, true);
     let specific = verify_operand_specific(typed);
@@ -35063,10 +35228,10 @@ fn verify_operand(
                     break;
                 }
                 left -= 1;
-                let (digest, size, status) = verify_revision_digest(root, file, rev);
+                let check = verify_revision_content(root, file, rev);
                 let keep = match &options.only {
-                    Some(only) => status == only,
-                    None => !options.quiet || !status.is_empty(),
+                    Some(only) => check.status == only,
+                    None => !options.quiet || !check.status.is_empty(),
                 };
                 if keep {
                     rows.push(VerifyRow {
@@ -35075,9 +35240,7 @@ fn verify_operand(
                         action: action.to_string(),
                         change,
                         kind: kind.clone(),
-                        digest,
-                        size,
-                        status,
+                        check,
                     });
                 }
             }
@@ -35098,20 +35261,26 @@ fn verify_operand(
         if list_denied > 0 {
             return verify_list_denied(stream, typed, specific);
         }
-        let text = if pick.none() {
-            "%path% - no revision(s) below that revision."
-        } else {
-            "%path% - no such file(s)."
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, false)
         };
-        return send_message_line(stream, "554768759", text, &[("path", typed)]);
+        return pick::refuse(stream, &refusal);
     }
     if !had_revisions {
-        let text = if pick.none() {
-            "%path% - no revision(s) below that revision."
-        } else {
-            "%path% - no such file(s)."
+        if pick.none() {
+            return send_message_line(
+                stream,
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+                &[("argc", typed)],
+            );
+        }
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, true)
         };
-        return send_message_line(stream, "554768759", text, &[("path", typed)]);
+        return pick::refuse(stream, &refusal);
     }
     if !live_revisions {
         return send_message_line(
@@ -35132,50 +35301,93 @@ fn verify_operand(
     for row in rows {
         let rev = format!("#{}", row.rev);
         let change = format!("change {}", row.change);
-        let size = row.size.to_string();
-        send_message_line(
-            stream,
-            "385882474",
-            "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
-            &[
-                ("depotFile", &row.depot),
-                ("depotRev", &rev),
-                ("action", &row.action),
-                ("change", &change),
-                ("type", &row.kind),
-                ("digest", &row.digest),
-                ("fileSize", &size),
-                ("expectedDigest", &row.digest),
-                ("expectedFileSize", &size),
-                ("status", row.status),
-            ],
-        )?;
+        verify_send_row(stream, &row.depot, &rev, &row.action, &change, &row.kind, &row.check)?;
     }
     Ok(())
+}
+
+fn verify_warning(
+    stream: &mut impl Write,
+    code: &str,
+    fmt: &str,
+    typed: &str,
+) -> std::io::Result<()> {
+    send_message_line(stream, code, fmt, &[("argc", typed)])
+}
+
+fn verify_archive_selector_warning(
+    stream: &mut impl Write,
+    typed: &str,
+    selector: &str,
+) -> std::io::Result<()> {
+    if let Some(revisions) = selector.strip_prefix('#') {
+        if revisions.contains(',') {
+            return verify_warning(
+                stream,
+                "554768777",
+                "[%argc% - no|No] revision(s) above that revision.",
+                typed,
+            );
+        }
+        return verify_warning(
+            stream,
+            "554768788",
+            "[%argc% - no|No] revision(s) below that revision.",
+            typed,
+        );
+    }
+    if let Some(at) = selector.strip_prefix('@') {
+        let token = at.strip_prefix('=').unwrap_or(at);
+        if token == "0" || pick::date_seconds(token).is_some() {
+            return verify_warning(
+                stream,
+                "554768779",
+                "[%argc% - no|No] file(s) as of that date.",
+                typed,
+            );
+        }
+        return verify_warning(
+            stream,
+            "554768778",
+            "[%argc% - no|No] file(s) at that changelist number.",
+            typed,
+        );
+    }
+    verify_warning(stream, "554768759", "[%argc% - no|No] such file(s).", typed)
 }
 
 fn verify_archive_operand(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    client: &str,
     user: &str,
     typed: &str,
     pick: &pick::Pick,
 ) -> std::io::Result<()> {
-    let (allowed, list_denied, permission_denied) = {
+    let (_, selector) = verify_selector_split(typed);
+    let specific = verify_operand_specific(typed);
+    let (files_empty, allowed, list_denied, permission_denied) = {
         let st = state.read_ok();
+        let files = pick.files(&st);
         let mut allowed = false;
         let mut list_denied = 0usize;
         let mut permission_denied = 0usize;
-        for (depot, _) in pick.files(&st) {
+        for (depot, _) in &files {
             match verify_access(&st, user, depot) {
                 VerifyAccess::Allowed => allowed = true,
                 VerifyAccess::ListDenied => list_denied += 1,
                 VerifyAccess::PermissionDenied => permission_denied += 1,
             }
         }
-        (allowed, list_denied, permission_denied)
+        (files.is_empty(), allowed, list_denied, permission_denied)
     };
-    let specific = verify_operand_specific(typed);
+    if files_empty {
+        let refusal = {
+            let st = state.read_ok();
+            pick.nothing(&st, client, false)
+        };
+        return pick::refuse(stream, &refusal);
+    }
     if specific && permission_denied > 0 {
         return verify_permission_denied(stream, typed);
     }
@@ -35185,6 +35397,9 @@ fn verify_archive_operand(
     if !specific && !allowed && permission_denied > 0 && list_denied == 0 {
         return verify_permission_denied(stream, typed);
     }
+    if let Some(selector) = selector {
+        return verify_archive_selector_warning(stream, typed, selector);
+    }
     send_message_line(
         stream,
         "554768759",
@@ -35193,31 +35408,196 @@ fn verify_archive_operand(
     )
 }
 
-/// Verify shelved revisions named by `@=change` selectors.
+fn verify_shelf_miss(
+    stream: &mut impl Write,
+    typed: &str,
+    selection: ShelfSelection,
+) -> std::io::Result<()> {
+    match selection {
+        ShelfSelection::InvalidReference { path, client } => send_message_line(
+            stream,
+            "838998116",
+            "%path% - must refer to client '%client%' or a depot.",
+            &[("path", &path), ("client", &client)],
+        ),
+        ShelfSelection::NotInView => send_message_line(
+            stream,
+            "554768759",
+            "%path% - file(s) not in client view.",
+            &[("path", typed)],
+        ),
+        ShelfSelection::EmptyShelf => send_message_line(
+            stream,
+            "554768759",
+            "%path% - no file(s) at that changelist number.",
+            &[("path", typed)],
+        ),
+        _ => send_message_line(
+            stream,
+            "554768759",
+            "%path% - no such file(s).",
+            &[("path", typed)],
+        ),
+    }
+}
+
+fn resolve_verify_shelf_path(
+    state: &Arc<RwLock<State>>,
+    cwd: &str,
+    path: &str,
+) -> Result<(String, bool), ShelfSelection> {
+    if path.is_empty() {
+        return Ok(("//...".to_string(), false));
+    }
+    if path.starts_with("//") {
+        let first = path.trim_start_matches("//").split('/').next().unwrap_or_default();
+        let client = VIEW_CTX.with(|view| view.borrow().client.clone());
+        if !client.is_empty() && first == client {
+            return match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+                Some(depot) => Ok((depot, true)),
+                None => Err(ShelfSelection::NotInView),
+            };
+        }
+        let known_depot = first == "depot" || first == "..." || {
+            let st = state.read_ok();
+            stored_get(&st.depots, first).is_some()
+        };
+        if known_depot {
+            return Ok((path.to_string(), false));
+        }
+        return Err(ShelfSelection::InvalidReference {
+            path: path.to_string(),
+            client,
+        });
+    }
+    match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+        Some(depot) => Ok((depot, true)),
+        None => Err(ShelfSelection::NotInView),
+    }
+}
+
+/// Verify shelved revisions named by `@=change` selectors or by path.
 fn verify_shelf_operand(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
     root: &str,
-    user: &str,
-    cwd: &str,
+    (client, user, cwd): (&str, &str, &str),
     options: &VerifyOptions,
     typed: &str,
 ) -> std::io::Result<()> {
-    let selection = select_shelf(state, user, cwd, typed);
-    let ShelfSelection::Matched(change, files) = selection else {
-        let text = match selection {
-            ShelfSelection::NotInView => "%path% - file(s) not in client view.",
-            ShelfSelection::EmptyShelf => "%path% - no file(s) at that changelist number.",
-            _ => "%path% - no such file(s).",
-        };
-        return send_message_line(stream, "554768759", text, &[("path", typed)]);
+    let (path_part, selector) = verify_selector_split(typed);
+    let selector = selector.unwrap_or("");
+    let mut exact_change = None;
+    let mut unmatched_selector = false;
+    if !selector.is_empty() {
+        if selector.contains(',') {
+            return verify_range_error(stream);
+        }
+        if let Err(refusal) = pick::Pick::parse(&state.read_ok(), client, cwd, typed) {
+            return pick::refuse(stream, &refusal);
+        }
+        if let Some(token) = selector.strip_prefix("@=") {
+            let Ok(number) = token.parse::<u32>() else {
+                return verify_range_error(stream);
+            };
+            let pending = {
+                let st = state.read_ok();
+                number > 0
+                    && st
+                        .changes
+                        .get(&number)
+                        .is_some_and(|change| matches!(change.status.as_str(), "pending" | "shelved"))
+            };
+            if !pending {
+                return verify_range_error(stream);
+            }
+            exact_change = Some(number);
+        } else {
+            unmatched_selector = true;
+        }
+    }
+    let (depot_pattern, local_operand) = match resolve_verify_shelf_path(state, cwd, path_part) {
+        Ok(value) => value,
+        Err(selection) => return verify_shelf_miss(stream, typed, selection),
     };
-    let specific = shelf_operand_specific(typed);
+    if unmatched_selector {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%path% - no such file(s).",
+            &[("path", typed)],
+        );
+    }
+    let specific = !path_part.is_empty() && !is_pattern(path_part);
+    let entries: Vec<(u32, ShelvedFile)> = {
+        let st = state.read_ok();
+        let mut entries = Vec::new();
+        if let Some(number) = exact_change {
+            let Some(record) = st.changes.get(&number) else {
+                return verify_shelf_miss(stream, typed, ShelfSelection::MissingChange);
+            };
+            if !shelf_visible_to(&st, user, record) {
+                return verify_shelf_miss(stream, typed, ShelfSelection::MissingChange);
+            }
+            if record.shelved.is_empty() {
+                return verify_shelf_miss(stream, typed, ShelfSelection::EmptyShelf);
+            }
+            for file in &record.shelved {
+                if deletes_file(&file.action) {
+                    continue;
+                }
+                if !depot_matches_strict(&depot_pattern, &file.depot_file) {
+                    continue;
+                }
+                if local_operand
+                    && !VIEW_CTX.with(|view| view.borrow().in_view(&file.depot_file))
+                {
+                    continue;
+                }
+                entries.push((number, file.clone()));
+            }
+        } else {
+            for (number, record) in st.changes.iter() {
+                if !matches!(record.status.as_str(), "pending" | "shelved")
+                    || record.shelved.is_empty()
+                {
+                    continue;
+                }
+                if !shelf_visible_to(&st, user, record) {
+                    continue;
+                }
+                for file in &record.shelved {
+                    if deletes_file(&file.action) {
+                        continue;
+                    }
+                    if !depot_matches_strict(&depot_pattern, &file.depot_file) {
+                        continue;
+                    }
+                    if local_operand
+                        && !VIEW_CTX.with(|view| view.borrow().in_view(&file.depot_file))
+                    {
+                        continue;
+                    }
+                    entries.push((*number, file.clone()));
+                }
+            }
+        }
+        entries
+    };
+    if entries.is_empty() {
+        return verify_shelf_miss(stream, typed, ShelfSelection::NoMatch);
+    }
+    let mut entries = entries;
+    entries.sort_by(|a, b| {
+        a.1.depot_file
+            .cmp(&b.1.depot_file)
+            .then_with(|| b.0.cmp(&a.0))
+    });
     let mut left = if options.max == 0 { usize::MAX } else { options.max };
     let mut allowed_files = 0usize;
     let mut list_denied = 0usize;
     let mut permission_denied = 0usize;
-    for file in files {
+    for (change, file) in entries {
         match {
             let st = state.read_ok();
             verify_access(&st, user, &file.depot_file)
@@ -35233,53 +35613,29 @@ fn verify_shelf_operand(
             }
         }
         allowed_files += 1;
+        let record = {
+            let st = state.read_ok();
+            st.files.get(&file.depot_file).cloned()
+        };
+        let kind = shelved_kind(&file, record.as_ref());
+        if options.skip_exclusive && kind.contains("+X") {
+            continue;
+        }
         if left == 0 {
             break;
         }
         left -= 1;
-        let kind = if file.file_type.is_empty() { "text".to_string() } else { file.file_type.clone() };
-        let (digest, size, status) = {
-            let digest = if !file.content.is_empty() {
-                md5_hex(&file.content)
-            } else if !file.content_id.is_empty() {
-                read_blob(root, &file.content_id).map(|data| md5_hex(&data)).unwrap_or_else(|_| file.content_digest.clone())
-            } else if file.content_size == 0 {
-                md5_hex(b"")
-            } else {
-                file.content_digest.clone()
-            };
-            let expected = file.content_digest.clone();
-            let bad = !expected.is_empty() && !expected.eq_ignore_ascii_case(&digest);
-            let size = if !file.content.is_empty() { file.content.len() as u64 } else { file.content_size };
-            (if expected.is_empty() { digest } else { expected }, size, if bad { "BAD!" } else { "" })
-        };
+        let rev = shelved_rev_text(&file, record.as_ref());
+        let check = verify_content(root, &file.content, &file.content_id, file.content_size, &file.content_digest);
         if let Some(only) = &options.only {
-            if status != only {
+            if check.status != only {
                 continue;
             }
-        } else if options.quiet && status.is_empty() {
+        } else if options.quiet && check.status.is_empty() {
             continue;
         }
-        let rev = format!("#{}", file.base_rev + 1);
         let change_text = format!("change {}", change);
-        let size = size.to_string();
-        send_message_line(
-            stream,
-            "385882474",
-            "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
-            &[
-                ("depotFile", &file.depot_file),
-                ("depotRev", &rev),
-                ("action", &file.action),
-                ("change", &change_text),
-                ("type", &kind),
-                ("digest", &digest),
-                ("fileSize", &size),
-                ("expectedDigest", &digest),
-                ("expectedFileSize", &size),
-                ("status", status),
-            ],
-        )?;
+        verify_send_row(stream, &file.depot_file, &rev, &file.action, &change_text, &kind, &check)?;
     }
     if allowed_files == 0 {
         if permission_denied > 0 {
@@ -45932,10 +46288,7 @@ mod stream_creation_tests {
             );
         }
         let lines = |args: &[&str]| {
-            message_lines(&run(&root, &state, &[cwd_args("user-verify", &ws, args)]))
-        };
-        let rendered = |args: &[&str]| {
-            rendered_messages(&run(&root, &state, &[cwd_args("user-verify", &ws, args)]))
+            verify_render(&run(&root, &state, &[cwd_args("user-verify", &ws, args)]))
         };
         let raw = |args: &[&str]| {
             let frames = run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
@@ -46007,17 +46360,1034 @@ mod stream_creation_tests {
             raw(&["--only"]),
             [VERIFY_USAGE.to_string(), "Option: --only needs argument.".to_string()]
         );
-        // A changed saved digest is reported and survives both filters.
+        // A changed saved digest is reported as an error-severity row with the
+        // computed digest and survives both filters.
         {
             let key = "//depot/b.txt".to_string();
             state.write_ok().files.get_mut(&key).unwrap().content_digest =
                 "00000000000000000000000000000000".into();
         }
         let bad = format!(
-            "//depot/b.txt#2 - edit change 2 (text) 00000000000000000000000000000000 BAD!"
+            "//depot/b.txt#2 - edit change 2 (text) {} BAD!",
+            md5_hex(b"b2\n")
         );
-        assert_eq!(rendered(&["-q", "//depot/b.txt"]), bad);
-        assert_eq!(rendered(&["--only", "BAD", "//depot/b.txt"]), bad);
+        for args in [
+            &["-q", "//depot/b.txt"][..],
+            &["--only", "BAD", "//depot/b.txt"][..],
+        ] {
+            let frames = run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+            assert_eq!(verify_render(&frames), [bad.clone()], "{args:?}");
+            let row = frames
+                .iter()
+                .find(|frame| frame.get_str("fmt0") == Some(VERIFY_ERROR_FMT))
+                .unwrap_or_else(|| panic!("{args:?}: {frames:?}"));
+            assert_eq!(row.get_str("code0"), Some(VERIFY_ERROR_CODE), "{args:?}");
+            let severity = (VERIFY_ERROR_CODE.parse::<u32>().unwrap() >> 28) & 0xf;
+            assert_eq!(severity, 3, "{args:?}");
+            assert_eq!(row.get_str("status"), Some("BAD!"), "{args:?}");
+            assert_eq!(row.get_str("digest"), Some(md5_hex(b"b2\n").as_str()), "{args:?}");
+            assert_eq!(row.get_str("expectedDigest"), Some("00000000000000000000000000000000"), "{args:?}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [bad.clone()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        }
+        let only_missing = run(&root, &state, &[cwd_args("user-verify", &ws, &["--only", "MISSING", "//depot/b.txt"])]);
+        assert!(verify_rows(&only_missing).is_empty(), "{only_missing:?}");
+        let (_, stderr, exit) = verify_client_outcome(&only_missing);
+        assert!(stderr.is_empty() && exit == 0, "{only_missing:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn verify_reference_args(func: &str, cwd: &str, args: &[&str]) -> Message {
+        let mut message = cwd_args(func, cwd, args);
+        message.put("prog", "p4");
+        message
+    }
+
+    fn verify_raw_lines(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let mut line = frame.get_str("fmt0")?.to_string();
+                for (key, value) in &frame.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    line = line.replace(&format!("%{key}%"), &value);
+                }
+                Some(line)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verify_selectors_and_archive_warnings_match_reference() {
+        let (root, state, ws) = case_workspace("verify-selectors");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/base.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"base one\n".to_vec()),
+                        (2, 3, "edit", b"base two\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, status) in [(1, "submitted"), (3, "submitted"), (2, "pending")] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + number as i64,
+                        description: format!("change {number}"),
+                        files: vec!["//depot/base.txt".into()],
+                        status: status.into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let check_warning = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 0, "{args:?}");
+        };
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        let b2 = format!("//depot/base.txt#2 - edit change 3 (text) {}", md5_hex(b"base two\n"));
+        let b1 = format!("//depot/base.txt#1 - add change 1 (text) {}", md5_hex(b"base one\n"));
+        assert_eq!(rendered(&["//depot/base.txt"]), [b2.clone(), b1.clone()]);
+        assert_eq!(rendered(&["//depot/base.txt@1"]), [b1.clone()]);
+        assert_eq!(rendered(&["//depot/base.txt@=3"]), [b2.clone()]);
+        check_error(
+            &["//depot/base.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_error(
+            &["//bogus/file.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_warning(
+            &["//depot/base.txt@2020/01/01"],
+            "554768779",
+            "//depot/base.txt@2020/01/01 - no file(s) as of that date.",
+        );
+        check_warning(
+            &["//depot/base.txt#2,#1"],
+            "554768788",
+            "//depot/base.txt#2,#1 - no revision(s) below that revision.",
+        );
+        check_warning(
+            &["//depot/base.txt#none"],
+            "554768788",
+            "//depot/base.txt#none - no revision(s) below that revision.",
+        );
+        check_warning(
+            &["//depot/nope"],
+            "554768759",
+            "//depot/nope - no such file(s).",
+        );
+        check_error(
+            &["//bogus/file.txt"],
+            "838998116",
+            "//bogus/file.txt - must refer to client 'wsa' or a depot.",
+        );
+        let empty = "An empty string is not allowed as a file name.";
+        let frames = go(&[""]);
+        assert_eq!(verify_raw_lines(&frames), [empty.to_string()]);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805378144")));
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+        let frames = go(&["", "//depot/base.txt"]);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805378144")));
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert_eq!(stdout, [b2.clone(), b1.clone()]);
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+
+        check_warning(
+            &["-A", "//depot/base.txt"],
+            "554768759",
+            "//depot/base.txt - file(s) already have digests.",
+        );
+        for (arg, code, line) in [
+            (
+                "//depot/base.txt#2",
+                "554768788",
+                "//depot/base.txt#2 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#none",
+                "554768788",
+                "//depot/base.txt#none - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#0",
+                "554768788",
+                "//depot/base.txt#0 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#9",
+                "554768788",
+                "//depot/base.txt#9 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/base.txt#2,#1",
+                "554768777",
+                "//depot/base.txt#2,#1 - no revision(s) above that revision.",
+            ),
+            (
+                "//depot/base.txt#1,#2",
+                "554768777",
+                "//depot/base.txt#1,#2 - no revision(s) above that revision.",
+            ),
+            (
+                "//depot/base.txt@=1",
+                "554768778",
+                "//depot/base.txt@=1 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/base.txt@=999",
+                "554768778",
+                "//depot/base.txt@=999 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/base.txt@1",
+                "554768778",
+                "//depot/base.txt@1 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/base.txt@=0",
+                "554768779",
+                "//depot/base.txt@=0 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/base.txt@2026/01/01",
+                "554768779",
+                "//depot/base.txt@2026/01/01 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/base.txt@2030/01/01",
+                "554768779",
+                "//depot/base.txt@2030/01/01 - no file(s) as of that date.",
+            ),
+        ] {
+            check_warning(&["-A", arg], code, line);
+        }
+        check_error(
+            &["-A", "//depot/base.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_error(
+            &["-A", "//depot/base.txt@=2,@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_error(
+            &["-A", "//depot/base.txt#abc"],
+            "822155281",
+            "Invalid revision number 'abc'.",
+        );
+        check_error(
+            &["-A", "//depot/base.txt@abc"],
+            "822351973",
+            "Invalid changelist/client/label/date '@abc'.",
+        );
+        check_error(
+            &["-A", "//bogus/file.txt"],
+            "838998116",
+            "//bogus/file.txt - must refer to client 'wsa' or a depot.",
+        );
+        check_error(
+            &["-A", "//bogus/file.txt@=2"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        check_warning(
+            &["-A", "//depot/nope"],
+            "554768759",
+            "//depot/nope - no such file(s).",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_shelf_paths_selectors_revisions_and_deletes_match_reference() {
+        let (root, state, ws) = case_workspace("verify-shelf-matrix");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/base.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"base one\n".to_vec()),
+                        (2, 3, "edit", b"base two\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, status) in [(1, "submitted"), (3, "submitted")] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + number as i64,
+                        description: format!("change {number}"),
+                        files: vec!["//depot/base.txt".into()],
+                        status: status.into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            st.changes.insert(
+                2,
+                ChangeRecord {
+                    number: 2,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 1_700_000_002,
+                    description: "shelf two".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![
+                        shelved_entry("//depot/base.txt", "edit", b"shelf base two\n", 1, "text"),
+                        shelved_entry("//depot/new.txt", "add", b"shelf new two\n", 0, "text"),
+                        shelved_entry("//depot/del.txt", "delete", b"", 1, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.changes.insert(
+                4,
+                ChangeRecord {
+                    number: 4,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 1_700_000_004,
+                    description: "shelf four".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![
+                        shelved_entry("//depot/base.txt", "edit", b"shelf base four\n", 2, "text"),
+                        shelved_entry("//depot/new2.txt", "add", b"shelf new2 four\n", 0, "text"),
+                    ],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let row = |depot: &str, rev: &str, action: &str, change: u32, digest: String| {
+            format!("{depot}{rev} - {action} change {change} (text) {digest}")
+        };
+        let base4 = row(
+            "//depot/base.txt",
+            "#2",
+            "edit",
+            4,
+            md5_hex(b"shelf base four\n"),
+        );
+        let base2 = row(
+            "//depot/base.txt",
+            "#1",
+            "edit",
+            2,
+            md5_hex(b"shelf base two\n"),
+        );
+        let new2 = row("//depot/new.txt", "#none", "add", 2, md5_hex(b"shelf new two\n"));
+        let new4 = row("//depot/new2.txt", "#none", "add", 4, md5_hex(b"shelf new2 four\n"));
+        assert_eq!(rendered(&["-S", "//depot/base.txt"]), [base4.clone(), base2.clone()]);
+        assert_eq!(rendered(&["-S", "base.txt"]), [base4.clone(), base2.clone()]);
+        assert_eq!(rendered(&["-S", "//depot/new.txt"]), [new2.clone()]);
+        assert_eq!(
+            rendered(&["-S", "//depot/del.txt"]),
+            ["//depot/del.txt - no such file(s).".to_string()]
+        );
+        assert_eq!(
+            rendered(&["-S", "//depot/del.txt@=2"]),
+            ["//depot/del.txt@=2 - no such file(s).".to_string()]
+        );
+        assert_eq!(
+            rendered(&["-S", "//depot/..."]),
+            [base4.clone(), base2.clone(), new2.clone(), new4.clone()]
+        );
+        assert_eq!(rendered(&["-S", "@=2"]), [base2.clone(), new2.clone()]);
+        assert_eq!(rendered(&["-S", "//...@=4"]), [base4.clone(), new4.clone()]);
+        assert_eq!(rendered(&["-S", "//depot/base.txt@=2"]), [base2.clone()]);
+        assert_eq!(rendered(&["-S", "//depot/base.txt@=4"]), [base4.clone()]);
+        assert_eq!(rendered(&["-S", "//wsa/base.txt@=2"]), [base2.clone()]);
+        assert_eq!(rendered(&["-S", "-m", "1", "//..."]), [base4.clone()]);
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        for arg in [
+            "//depot/base.txt@=1",
+            "//depot/base.txt@=3",
+            "//depot/base.txt@=999",
+            "//depot/base.txt@=0",
+            "//depot/base.txt@=2026/01/01",
+            "//depot/base.txt@=2,4",
+            "//depot/base.txt@=2,@=4",
+            "//depot/base.txt@=4,@=4",
+            "//depot/base.txt@=7,@=7",
+            "//depot/base.txt#1,#2",
+        ] {
+            check_error(
+                &["-S", arg],
+                "805378146",
+                "A revision range cannot be used here.",
+            );
+        }
+        for arg in ["//depot/base.txt@2026/01/01", "//depot/base.txt#1"] {
+            let line = format!("{arg} - no such file(s).");
+            let frames = go(&["-S", arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("554768759")));
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty());
+            assert_eq!(stderr, [line]);
+            assert_eq!(exit, 0);
+        }
+        check_error(
+            &["-S", "//depot/base.txt@=abc"],
+            "822351973",
+            "Invalid changelist/client/label/date '@=abc'.",
+        );
+        check_error(
+            &["-S", "//depot/base.txt@abc"],
+            "822351973",
+            "Invalid changelist/client/label/date '@abc'.",
+        );
+        for (arg, path) in [
+            ("//bogus/file.txt", "//bogus/file.txt"),
+            ("//bogus/file.txt@=2", "//bogus/file.txt"),
+            ("//wsbogus/base.txt@=2", "//wsbogus/base.txt"),
+        ] {
+            let line = format!("{path} - must refer to client 'wsa' or a depot.");
+            check_error(&["-S", arg], "838998116", &line);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_error_rows_missing_content_and_blob_removal_match_reference() {
+        let (root, state, ws) = case_workspace("verify-error-rows");
+        state.write_ok().case_insensitive = false;
+        let root_s = root.to_string_lossy().into_owned();
+        let blob_one = write_blob(&root_s, b"one\n").unwrap();
+        let blob_two = write_blob(&root_s, b"two\n").unwrap();
+        let blob_shelf = write_blob(&root_s, b"shelf\n").unwrap();
+        seed_source_file(&root, &state, "//depot/shelf.txt", b"base\n", "add");
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/b.txt".into(),
+                FileRecord {
+                    head_rev: 2,
+                    head_action: "edit".into(),
+                    head_type: "text".into(),
+                    head_time: 2,
+                    head_change: 2,
+                    head_mod_time: 2,
+                    content: Vec::new(),
+                    content_id: blob_two.clone(),
+                    content_size: 4,
+                    content_digest: md5_hex(b"two\n"),
+                    revisions: vec![
+                        Revision {
+                            rev: 1,
+                            action: "add".into(),
+                            change: 1,
+                            time: 1,
+                            content: Vec::new(),
+                            content_id: blob_one.clone(),
+                            content_size: 4,
+                            content_digest: md5_hex(b"one\n"),
+                        },
+                        Revision {
+                            rev: 2,
+                            action: "edit".into(),
+                            change: 2,
+                            time: 2,
+                            content: Vec::new(),
+                            content_id: blob_two.clone(),
+                            content_size: 4,
+                            content_digest: md5_hex(b"two\n"),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+            st.files.insert(
+                "//depot/blank.txt".into(),
+                FileRecord {
+                    head_rev: 1,
+                    head_action: "add".into(),
+                    head_type: "text".into(),
+                    head_time: 1,
+                    head_change: 1,
+                    head_mod_time: 1,
+                    content: Vec::new(),
+                    content_id: String::new(),
+                    content_size: 7,
+                    content_digest: "ABCDEF0123456789ABCDEF0123456789".into(),
+                    revisions: vec![Revision {
+                        rev: 1,
+                        action: "add".into(),
+                        change: 1,
+                        time: 1,
+                        content: Vec::new(),
+                        content_id: String::new(),
+                        content_size: 7,
+                        content_digest: "ABCDEF0123456789ABCDEF0123456789".into(),
+                    }],
+                    ..Default::default()
+                },
+            );
+            st.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 7,
+                    description: "shelf".into(),
+                    files: Vec::new(),
+                    status: "shelved".into(),
+                    shelved: vec![ShelvedFile {
+                        depot_file: "//depot/shelf.txt".into(),
+                        action: "edit".into(),
+                        content: Vec::new(),
+                        content_id: blob_shelf.clone(),
+                        content_size: 6,
+                        content_digest: md5_hex(b"shelf\n"),
+                        base_rev: 1,
+                        file_type: "text".into(),
+                        moved: String::new(),
+                    }],
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let state = Arc::new(RwLock::new(load_state(&root_s).unwrap()));
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let check_error = |frames: &[Message],
+                           line: &str,
+                           code: &str,
+                           status: Option<&str>,
+                           digest: &str,
+                           expected: &str,
+                           size: &str| {
+            assert_eq!(verify_render(frames), [line.to_string()], "{frames:?}");
+            let row = frames
+                .iter()
+                .find(|frame| frame.get_str("fmt0") == Some(VERIFY_ERROR_FMT))
+                .unwrap_or_else(|| panic!("{frames:?}"));
+            assert_eq!(row.get_str("code0"), Some(code), "{frames:?}");
+            if let Some(status) = status {
+                assert_eq!(row.get_str("status"), Some(status), "{frames:?}");
+            }
+            assert_eq!(row.get_str("digest"), Some(digest), "{frames:?}");
+            assert_eq!(row.get_str("expectedDigest"), Some(expected), "{frames:?}");
+            assert_eq!(row.get_str("fileSize"), Some(size), "{frames:?}");
+            assert_eq!(row.get_str("expectedFileSize"), Some(size), "{frames:?}");
+            let (stdout, stderr, exit) = verify_client_outcome(frames);
+            assert!(stdout.is_empty(), "{frames:?}");
+            assert_eq!(stderr, [line.to_string()], "{frames:?}");
+            assert_eq!(exit, 1, "{frames:?}");
+        };
+        let b2 = format!("//depot/b.txt#2 - edit change 2 (text) {}", md5_hex(b"two\n"));
+        let b1 = format!("//depot/b.txt#1 - add change 1 (text) {}", md5_hex(b"one\n"));
+        assert_eq!(rendered(&["//depot/b.txt"]), [b2.clone(), b1.clone()]);
+
+        state.write_ok().files.get_mut(&"//depot/b.txt".to_string()).unwrap().content_digest =
+            "00000000000000000000000000000000".into();
+        let bad = format!("//depot/b.txt#2 - edit change 2 (text) {} BAD!", md5_hex(b"two\n"));
+        for args in [
+            &["-q", "//depot/b.txt"][..],
+            &["--only", "BAD", "//depot/b.txt"][..],
+        ] {
+            let frames = go(args);
+            check_error(
+                &frames,
+                &bad,
+                VERIFY_ERROR_CODE,
+                Some("BAD!"),
+                &md5_hex(b"two\n"),
+                "00000000000000000000000000000000",
+                "4",
+            );
+        }
+        let frames = go(&["--only", "MISSING", "//depot/b.txt"]);
+        assert!(verify_render(&frames).is_empty(), "{frames:?}");
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty() && stderr.is_empty() && exit == 0, "{frames:?}");
+        let frames = run(
+            &root,
+            &state,
+            &[tagged_args("user-verify", &ws, &["--only", "BAD", "//depot/b.txt"])],
+        );
+        let record = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(
+            field_order(record),
+            [
+                "depotFile", "rev", "action", "change", "type", "digest",
+                "fileSize", "status", "expectedDigest", "expectedFileSize"
+            ]
+        );
+        assert_eq!(record.get_str("rev"), Some("2"));
+        assert_eq!(record.get_str("change"), Some("2"));
+        assert_eq!(record.get_str("status"), Some("BAD!"));
+        assert_eq!(record.get_str("digest"), Some(md5_hex(b"two\n").as_str()));
+        assert_eq!(record.get_str("expectedDigest"), Some("00000000000000000000000000000000"));
+        assert!(!frames.iter().any(|frame| frame.get_str("fmt0") == Some(VERIFY_ERROR_FMT)));
+        let mut hello = Message::new();
+        hello
+            .put("func", "protocol")
+            .put("client", "wsa")
+            .put("user", "alice")
+            .put("tag", "")
+            .put("specstring", "");
+        let frames = run(
+            &root,
+            &state,
+            &[
+                hello,
+                cwd_args("user-verify", &ws, &["--only", "BAD", "//depot/b.txt"]),
+            ],
+        );
+        let msg = frames
+            .iter()
+            .find(|frame| frame.get_str("code0") == Some(VERIFY_ERROR_CODE))
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        assert_eq!(msg.func(), Some("client-Message"));
+        assert_eq!(msg.get_str("fmt0"), Some(VERIFY_ERROR_FMT));
+        assert_eq!(msg.get_str("depotRev"), Some("#2"));
+        assert_eq!(msg.get_str("change"), Some("change 2"));
+        assert_eq!(msg.get_str("status"), Some("BAD!"));
+        assert_eq!(msg.get_str("digest"), Some(md5_hex(b"two\n").as_str()));
+        assert_eq!(msg.get_str("expectedDigest"), Some("00000000000000000000000000000000"));
+
+        state.write_ok().files.get_mut(&"//depot/b.txt".to_string()).unwrap().content_digest = md5_hex(b"two\n");
+        std::fs::remove_file(blob_path(&root_s, &blob_two).unwrap()).unwrap();
+        content_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let missing = format!(
+            "//depot/b.txt#2 - edit change 2 (text) {} MISSING!",
+            md5_hex(b"two\n")
+        );
+        for args in [
+            &["-q", "//depot/b.txt#2"][..],
+            &["--only", "MISSING", "//depot/b.txt#2"][..],
+        ] {
+            let frames = go(args);
+            check_error(
+                &frames,
+                &missing,
+                VERIFY_ERROR_CODE,
+                Some("MISSING!"),
+                &md5_hex(b"two\n"),
+                &md5_hex(b"two\n"),
+                "4",
+            );
+        }
+        let frames = go(&["--only", "BAD", "//depot/b.txt#2"]);
+        assert!(verify_render(&frames).is_empty(), "{frames:?}");
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty() && stderr.is_empty() && exit == 0, "{frames:?}");
+        let blank = "//depot/blank.txt#1 - add change 1 (text) ABCDEF0123456789ABCDEF0123456789 MISSING!";
+        let frames = go(&["//depot/blank.txt"]);
+        check_error(
+            &frames,
+            blank,
+            VERIFY_ERROR_CODE,
+            Some("MISSING!"),
+            "ABCDEF0123456789ABCDEF0123456789",
+            "ABCDEF0123456789ABCDEF0123456789",
+            "7",
+        );
+
+        let shelf_ok = format!("//depot/shelf.txt#1 - edit change 7 (text) {}", md5_hex(b"shelf\n"));
+        assert_eq!(rendered(&["-S", "//depot/shelf.txt@=7"]), [shelf_ok]);
+        state.write_ok().changes.get_mut(&7).unwrap().shelved[0].content_digest =
+            "00000000000000000000000000000000".into();
+        let shelf_bad = format!(
+            "//depot/shelf.txt#1 - edit change 7 (text) {} BAD!",
+            md5_hex(b"shelf\n")
+        );
+        let frames = go(&["-S", "--only", "BAD", "//depot/shelf.txt@=7"]);
+        check_error(
+            &frames,
+            &shelf_bad,
+            VERIFY_ERROR_CODE,
+            Some("BAD!"),
+            &md5_hex(b"shelf\n"),
+            "00000000000000000000000000000000",
+            "6",
+        );
+        state.write_ok().changes.get_mut(&7).unwrap().shelved[0].content_digest = md5_hex(b"shelf\n");
+        std::fs::remove_file(blob_path(&root_s, &blob_shelf).unwrap()).unwrap();
+        content_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let shelf_missing = format!(
+            "//depot/shelf.txt#1 - edit change 7 (text) {} MISSING!",
+            md5_hex(b"shelf\n")
+        );
+        let frames = go(&["-S", "-q", "//depot/shelf.txt@=7"]);
+        check_error(
+            &frames,
+            &shelf_missing,
+            VERIFY_ERROR_CODE,
+            Some("MISSING!"),
+            &md5_hex(b"shelf\n"),
+            &md5_hex(b"shelf\n"),
+            "6",
+        );
+        {
+            let mut st = state.write_ok();
+            let entry = &mut st.changes.get_mut(&7).unwrap().shelved[0];
+            entry.content = Vec::new();
+            entry.content_id.clear();
+            entry.content_size = 6;
+            entry.content_digest = md5_hex(b"shelf\n");
+        }
+        let frames = go(&["-S", "--only", "MISSING", "//depot/shelf.txt@=7"]);
+        check_error(
+            &frames,
+            &shelf_missing,
+            VERIFY_ERROR_CODE,
+            Some("MISSING!"),
+            &md5_hex(b"shelf\n"),
+            &md5_hex(b"shelf\n"),
+            "6",
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_options_match_reference_grammar_and_conflicts() {
+        let (root, state, ws) = case_workspace("verify-options");
+        state.write_ok().case_insensitive = false;
+        seed_source_file(&root, &state, "//depot/a.txt", b"a\n", "add");
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let raw = |args: &[&str]| verify_raw_lines(&go(args));
+        let rendered = |args: &[&str]| verify_render(&go(args));
+        let row = format!("//depot/a.txt#1 - add change 1 (text) {}", md5_hex(b"a\n"));
+        let usage = VERIFY_USAGE.to_string();
+        let r_usage = VERIFY_R_USAGE.to_string();
+        let integer = |option: &str| {
+            format!("Option: {option} needs a non-negative integer argument.")
+        };
+        let missing_arg = |option: &str| format!("Option: {option} needs argument.");
+        assert_eq!(raw(&["-m"]), [usage.clone(), missing_arg("-m")]);
+        assert_eq!(raw(&["-b"]), [usage.clone(), missing_arg("-b")]);
+        assert_eq!(raw(&["--compressed"]), [usage.clone(), missing_arg("--compressed")]);
+        assert_eq!(raw(&["--only"]), [usage.clone(), missing_arg("--only")]);
+        for (args, option) in [
+            (&["-m", "//depot/a.txt"][..], "-m"),
+            (&["-m", "-q", "//depot/a.txt"][..], "-m"),
+            (&["-m", "1 ", "//depot/a.txt"][..], "-m"),
+            (&["-m", "-1", "//depot/a.txt"][..], "-m"),
+            (&["-m", "0x2", "//depot/a.txt"][..], "-m"),
+            (&["-m", "+ 1", "//depot/a.txt"][..], "-m"),
+            (&["-m", "+", "//depot/a.txt"][..], "-m"),
+            (&["-m", "++1", "//depot/a.txt"][..], "-m"),
+            (&["-b", "//depot/a.txt"][..], "-b"),
+            (&["-b", "-1", "//depot/a.txt"][..], "-b"),
+            (&["--compressed", "//depot/a.txt"][..], "--compressed"),
+            (&["--compressed=", "//depot/a.txt"][..], "--compressed"),
+        ] {
+            assert_eq!(
+                raw(args),
+                [usage.clone(), integer(option)],
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["-m", "+2", "//depot/a.txt"][..],
+            &["-m", " 1", "//depot/a.txt"][..],
+            &["-m2", "//depot/a.txt"][..],
+            &["-m+2", "//depot/a.txt"][..],
+            &["-b", "+1", "//depot/a.txt"][..],
+            &["-b2", "//depot/a.txt"][..],
+            &["--compressed", "+1", "//depot/a.txt"][..],
+            &["--compressed", " 1", "//depot/a.txt"][..],
+            &["--compressed=2", "//depot/a.txt"][..],
+        ] {
+            assert_eq!(rendered(args), [row.clone()], "{args:?}");
+        }
+        assert_eq!(rendered(&["-m", " 1", "//depot/a.txt"]), [row.clone()]);
+        assert_eq!(
+            raw(&["--", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: --.".to_string()]
+        );
+        let after_operand = |args: &[&str]| {
+            let frames = go(args);
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            (verify_render(&frames), stdout, stderr, exit)
+        };
+        let (lines, stdout, stderr, exit) = after_operand(&["//depot/a.txt", "-q"]);
+        assert_eq!(lines, [row.clone(), "-q - no such file(s).".to_string()]);
+        assert_eq!(stdout, [row.clone()]);
+        assert_eq!(stderr, ["-q - no such file(s).".to_string()]);
+        assert_eq!(exit, 0);
+        let (lines, stdout, stderr, exit) = after_operand(&["//depot/a.txt", "-m", "1"]);
+        assert_eq!(
+            lines,
+            [
+                row.clone(),
+                "-m - no such file(s).".to_string(),
+                "1 - no such file(s).".to_string(),
+            ]
+        );
+        assert_eq!(stdout, [row.clone()]);
+        assert_eq!(
+            stderr,
+            ["-m - no such file(s).".to_string(), "1 - no such file(s).".to_string()]
+        );
+        assert_eq!(exit, 0);
+        let (lines, _, _, _) = after_operand(&["//depot/a.txt", "--only", "BAD"]);
+        assert_eq!(
+            lines,
+            [
+                row.clone(),
+                "--only - no such file(s).".to_string(),
+                "BAD - no such file(s).".to_string(),
+            ]
+        );
+        assert_eq!(
+            raw(&["-ab", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: -ab.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-qa", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: -a.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-qab", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: -ab.".to_string()]
+        );
+        assert_eq!(
+            raw(&["--bogus", "//depot/a.txt"]),
+            [usage.clone(), "Invalid option: --bogus.".to_string()]
+        );
+        let empty = "An empty string is not allowed as a file name.";
+        let frames = go(&[""]);
+        assert_eq!(verify_raw_lines(&frames), [empty.to_string()]);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805378144")));
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert!(stdout.is_empty());
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+        let frames = go(&["", "//depot/a.txt"]);
+        let (stdout, stderr, exit) = verify_client_outcome(&frames);
+        assert_eq!(stdout, [row.clone()]);
+        assert_eq!(stderr, [empty.to_string()]);
+        assert_eq!(exit, 1);
+
+        for flags in [
+            &["-U", "-S"][..],
+            &["-S", "-U"][..],
+            &["-U", "-A"][..],
+            &["-A", "-U"][..],
+            &["-S", "-A"][..],
+            &["-A", "-S"][..],
+            &["-u", "-v"][..],
+            &["-u", "-z"][..],
+            &["-v", "-z"][..],
+            &["-u", "--only", "BAD"][..],
+            &["-v", "--only", "BAD"][..],
+            &["-S", "-u"][..],
+            &["-S", "-z"][..],
+            &["-S", "-Z"][..],
+            &["-S", "-r"][..],
+            &["-U", "-r"][..],
+            &["-A", "-r"][..],
+            &["-Z", "-A"][..],
+            &["-Z", "-S"][..],
+            &["-Z", "-s"][..],
+            &["-Z", "-X"][..],
+            &["-Z", "-z"][..],
+            &["-Z", "-u"][..],
+            &["-Z", "-v"][..],
+            &["-Z", "--only", "BAD"][..],
+            &["-r"][..],
+            &["-t", "-u"][..],
+            &["-t", "-v"][..],
+            &["-S", "-A", "-R"][..],
+            &["-R", "-v", "--only", "BAD"][..],
+            &["-R", "-r"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            assert_eq!(raw(&args), [usage.clone()], "{flags:?}");
+        }
+        for flags in [
+            &["-R", "-U"][..],
+            &["-R", "-A"][..],
+            &["-R", "-S"][..],
+            &["-R", "-Z"][..],
+            &["-R", "-t"][..],
+            &["-R", "-u"][..],
+            &["-R", "-z"][..],
+            &["-S", "-R"][..],
+            &["-U", "-R"][..],
+            &["-t", "-R", "-Z"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            assert_eq!(raw(&args), [r_usage.clone()], "{flags:?}");
+        }
+        for flags in [
+            &["-R", "-v"][..],
+            &["-R", "-q"][..],
+            &["-R", "-m", "1"][..],
+            &["-R", "--only", "BAD"][..],
+            &["-R", "-s"][..],
+            &["-R", "-X"][..],
+            &["-R", "-b", "1"][..],
+            &["-R", "--compressed", "0"][..],
+            &["-S", "-v"][..],
+            &["-S", "-q"][..],
+            &["-S", "-b", "1"][..],
+            &["-S", "-m", "1"][..],
+            &["-S", "-X"][..],
+            &["-S", "-s"][..],
+            &["-S", "--only", "BAD"][..],
+            &["-S", "--compressed", "0"][..],
+            &["-A", "-u"][..],
+            &["-A", "-v"][..],
+            &["-A", "-z"][..],
+            &["-A", "-q"][..],
+            &["-A", "-s"][..],
+            &["-A", "-X"][..],
+            &["-A", "-b", "1"][..],
+            &["-A", "-m", "1"][..],
+            &["-A", "--only", "BAD"][..],
+            &["-A", "--compressed", "0"][..],
+            &["-U", "-u"][..],
+            &["-U", "-v"][..],
+            &["-U", "-z"][..],
+            &["-U", "-q"][..],
+            &["-U", "-s"][..],
+            &["-U", "-X"][..],
+            &["-U", "-b", "1"][..],
+            &["-U", "-m", "1"][..],
+            &["-U", "--only", "BAD"][..],
+            &["-U", "-Z"][..],
+            &["-U", "--compressed", "0"][..],
+            &["-Z", "-q"][..],
+            &["-Z", "-U"][..],
+            &["-Z", "-m", "1"][..],
+            &["-Z", "-b", "1"][..],
+            &["-Z", "--compressed", "0"][..],
+            &["-z"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            let lines = raw(&args);
+            assert!(
+                !lines.contains(&usage) && !lines.contains(&r_usage),
+                "{flags:?}: {lines:?}"
+            );
+        }
+        assert_eq!(rendered(&["-Z", "-U", "//depot/a.txt"]), [row.clone()]);
+        for flags in [
+            &["-t", "-Z"][..],
+            &["-t", "-z"][..],
+            &["-t", "-S"][..],
+            &["-t", "-A"][..],
+            &["-t", "-U"][..],
+            &["-t", "--only", "BAD"][..],
+            &["-t", "-s"][..],
+            &["-t", "-X"][..],
+            &["-t", "-b", "1"][..],
+            &["-t", "-m", "1"][..],
+            &["-t", "--compressed", "0"][..],
+            &["-t", "-r"][..],
+            &["-t", "-q"][..],
+        ] {
+            let mut args = flags.to_vec();
+            args.push("//depot/a.txt");
+            assert_eq!(
+                raw(&args),
+                ["Verify -t only allowed on replica servers.".to_string()],
+                "{flags:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -46056,11 +47426,11 @@ mod stream_creation_tests {
     fn verify_rows(frames: &[Message]) -> Vec<(String, String)> {
         frames
             .iter()
-            .filter(|frame| {
-                frame.get_str("fmt0")
-                    == Some("%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]")
-            })
             .filter_map(|frame| {
+                let fmt = frame.get_str("fmt0")?;
+                if fmt != VERIFY_ROW_FMT && fmt != VERIFY_ERROR_FMT {
+                    return None;
+                }
                 Some((
                     frame.get_str("depotFile")?.to_string(),
                     frame.get_str("digest")?.to_string(),
@@ -46077,6 +47447,78 @@ mod stream_creation_tests {
 
     fn has_verify_fmt(frames: &[Message], fmt: &str) -> bool {
         frames.iter().any(|frame| frame.get_str("fmt0") == Some(fmt))
+    }
+
+    fn verify_render_frame(frame: &Message) -> Option<String> {
+        let mut line = frame.get_str("fmt0")?.to_string();
+        loop {
+            let Some(start) = line.find('[') else { break };
+            let Some(end) = line[start..].find(']').map(|at| start + at) else { break };
+            let inner = line[start + 1..end].to_string();
+            let chosen = if let Some((left, right)) = inner.split_once('|') {
+                let empty = left
+                    .split('%')
+                    .enumerate()
+                    .any(|(at, part)| at % 2 == 1 && frame.get_str(part).is_none_or(str::is_empty));
+                if empty { right } else { left }
+            } else {
+                let empty = inner
+                    .split('%')
+                    .enumerate()
+                    .any(|(at, part)| at % 2 == 1 && frame.get_str(part).is_none_or(str::is_empty));
+                if empty { "" } else { inner.as_str() }
+            };
+            line.replace_range(start..=end, chosen);
+        }
+        Some(line)
+    }
+
+    fn verify_render(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let mut line = verify_render_frame(frame)?;
+                for (key, value) in &frame.fields {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let key = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    line = line.replace(&format!("%{key}%"), &value);
+                }
+                Some(line)
+            })
+            .collect()
+    }
+
+    fn verify_client_outcome(frames: &[Message]) -> (Vec<String>, Vec<String>, i32) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit = 0;
+        for frame in frames {
+            let Some(code) = frame.get_str("code0") else { continue };
+            let Ok(number) = code.parse::<u32>() else { continue };
+            let severity = (number >> 28) & 0xf;
+            let Some(line) = verify_render_frame(frame) else { continue };
+            let line = frame.fields.iter().fold(line, |mut text, (key, value)| {
+                if key.is_empty() {
+                    return text;
+                }
+                let key = String::from_utf8_lossy(key);
+                let value = String::from_utf8_lossy(value);
+                text = text.replace(&format!("%{key}%"), &value);
+                text
+            });
+            match severity {
+                0 | 1 => stdout.push(line),
+                2 => stderr.push(line),
+                _ => {
+                    stderr.push(line);
+                    exit = 1;
+                }
+            }
+        }
+        (stdout, stderr, exit)
     }
 
     #[test]
@@ -46176,7 +47618,7 @@ mod stream_creation_tests {
                 "Can't use a pending changelist number for this command."
             ), "{args:?}: {frames:?}");
             assert!(frames.iter().any(|frame| {
-                frame.get_str("code0") == Some("805379477")
+                frame.get_str("code0") == Some("805378474")
             }), "{args:?}: {frames:?}");
         }
         let _ = std::fs::remove_dir_all(&root);

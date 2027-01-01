@@ -14,9 +14,9 @@ Result
 ------
   parity-server: 350 passed, 0 failed, 5 known differences, 355 total
   exit status 0; kept sandbox
-  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.m2AmUH
-  (merged-branch rerun on master 0d6007f including #743/#747; same totals
-  and active labels)
+  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.0qs5g1
+  (final review-fix rerun on master 0d6007f including #743/#747; same totals
+  and active labels as the merged-branch rerun)
 
 The pre-#745 baseline (master 0ccab7b, and still the 0d6007f known list
 before this issue's removal) was:
@@ -35,20 +35,27 @@ previously passing case regressed; the per-case `undo: undo`, `undo: opened`,
 `undo: submit`, `undo: print`, `end: changes`, `end: opened`, `end: have` and
 `end: verify` captures all pass.
 
-Known-list line removed
------------------------
-Exact line removed from scripts/parity-server.known:
+Known-list lines removed
+------------------------
+Exact line removed from scripts/parity-server.known for `end: verify`:
   end: verify
-The preceding comment line
-`# Undo of a first revision, and what differs at the end because of it.`
-was left unchanged per the allowed edit; the active known list has five
-labels.
+The review fix also removed the stale trailing comment line and its blank
+separator:
+  # Undo of a first revision, and what differs at the end because of it.
+The active known list has five labels: delete: files -e, delete: edit old,
+disk: revert, merge: outdated submit and merge: sync.
 
 Verify and undo acceptance
 --------------------------
 - `end: verify` now matches reference stdout (empty), stderr (empty) and exit
   status 0 for `verify -q //...`.
-- The verify differential matrix (66/66 command lines) and the undo first-
+- The original verify differential matrix remains 66/66 command lines. The
+  review-fix differential matrix matched 188 of 191 cases; the three
+  differences are only the documented `-Z` storage-table format residual
+  (`-Z -U`, `-Z -m 1`, `-Z -b 1` print normal revision rows). A separate
+  24-case error-row probe (missing/blob-missing and readable digest mismatch
+  for depot and shelf files across plain, -q, --only, -ztag and -Mj) matched
+  reference stdout, stderr and exit status byte for byte. The undo first-
   revision/first-change probes match reference output, exit status and
   workspace/state transitions apart from the documented #172 addition-gone
   residual. Full details and boundaries are in records 1864 and 1865.

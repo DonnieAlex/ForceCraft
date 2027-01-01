@@ -17,7 +17,36 @@ cargo test --locked -p forcecraft --bin forcecraft verify_reports
   --only BAD/MISSING, client/depot/glob/selector operands, #none/#0, missing
   paths and delete-only selections (file(s) already have digests), usage and
   invalid-option/integer/argument errors, conflicting flag usage, -t refusal,
-  and BAD! digest reporting.
+  and BAD! error rows with computed/expected fields and the error-severity
+  stream/exit outcome.
+
+Review-fix verify tests
+-----------------------
+cargo test --locked -p forcecraft --bin forcecraft verify
+  12 passed, 0 failed:
+  - verify_selectors_and_archive_warnings_match_reference: regular pending
+    selector refusals, unknown-depot wording, past-date/backwards/#none/missing
+    warnings with reference codes and exit status, empty-operand handling with
+    and without another operand, archive summary and #rev/#range/@change/@date
+    warnings, invalid revision/changelist tokens and pending archive selectors.
+  - verify_shelf_paths_selectors_revisions_and_deletes_match_reference:
+    path-only and local/client path shelf lookup, depot/change ordering,
+    base-revision and #none columns, delete omission, pending shelf selectors,
+    range refusals for submitted/missing/zero/date/ranged selectors, no-equal
+    selector warnings, @=abc argument preservation and bogus-depot errors.
+  - verify_error_rows_missing_content_and_blob_removal_match_reference:
+    metadata save/reload, BAD! computed/expected digest and size fields,
+    -q and --only filtering, -ztag error field order with plain rev/change,
+    -Mj/protocol error message fields, persisted blob removal and
+    content_size-without-content MISSING! rows, and shelf BAD!/MISSING! rows.
+  - verify_options_match_reference_grammar_and_conflicts: missing vs invalid
+    values for -m/-b/--compressed/--only, accepted +/whitespace/attached
+    forms, stop at first operand, -- and cluster unknown options, empty
+    operand, mutual-exclusion conflicts, -S/-U/-A/-Z/-t/-r combinations, the
+    distinct -R usage line, allowed flag combinations and -Z -U precedence.
+  - verify_shelf_and_paths_apply_file_permissions_without_leaks,
+    verify_denied_read_right_and_per_file_admin_fail_closed and
+    verify_global_shelf_keeps_per_file_protections remain passing.
 
 cargo test --locked -p forcecraft --bin forcecraft undo_first
   3 passed, 0 failed:
@@ -39,9 +68,10 @@ cargo test --locked -p forcecraft --bin forcecraft undo_first
 Review follow-up protection tests
 ---------------------------------
 cargo test --locked -p forcecraft --bin forcecraft verify
-  8 passed, 0 failed: the original verify test, three new protection tests
-  and the existing structured verify fields, legacy password verification and
-  hosted backup verification tests.
+  (included in the 12 passed above: the original verify test, four new
+  review-fix verify tests, three protection tests and the existing structured
+  verify fields, legacy password verification and hosted backup verification
+  tests.)
   - verify_shelf_and_paths_apply_file_permissions_without_leaks: admin on
     //... with list/read revoked on a shelved file omits it from `-S //...@=7`,
     `-S @=7` and `-S -q //depot/open.txt@=7`; explicit shelf and regular
@@ -68,14 +98,15 @@ cargo test --locked -p forcecraft --bin forcecraft undo
 Full server suite
 -----------------
 cargo test --locked -p forcecraft
--> 1015 passed, 0 failed, 1 ignored
-   (265 library, 722 binary with 1 ignored, 23 replication_forward,
+-> 1019 passed, 0 failed, 1 ignored
+   (265 library, 726 binary with 1 ignored, 23 replication_forward,
     5 server_cli, 0 doc-tests)
 This is merged master 0d6007f (#743/#747) at 1008 passed/1 ignored plus the
-four original #745 focused tests and three follow-up protection tests; no
-existing test was removed or weakened except the deliberate delete-outdated
-expectation updated to match the reference (submit of an open delete at an
-older workspace revision no longer demands a resolve).
+four original #745 focused tests, three follow-up protection tests and four
+review-fix verify tests; no existing test was removed or weakened except the
+deliberate delete-outdated expectation updated to match the reference (submit
+of an open delete at an older workspace revision no longer demands a
+resolve).
 
 Reference differential probes (scratch, not committed)
 ------------------------------------------------------
@@ -88,7 +119,27 @@ invalid/missing/joined/clustered, -s, -v, -u, -u/-v conflicts, -t and -t -v,
 client and depot missing paths, glob with no match, existing/delete-only
 revision selectors, #head/#none/#0/#rev/range/@change errors, and --only
 BAD/MISSING no-value arguments. Re-running the same 66-command matrix after
-the protection follow-up gave 66 passed, 0 failed.
+the protection follow-up and after the review fixes gave 66 passed, 0 failed.
+
+A review-fix two-server probe compared 191 verify command lines against the
+reference client/server, checking stdout, stderr and exit status byte for
+byte: 188 matched and 3 differed only in the documented `-Z` storage-table
+format residual (`verify -Z -U`, `-Z -m 1`, `-Z -b 1` print normal revision
+rows here instead of the reference storage table). The rest covered option
+missing/invalid/accepted forms, stop-at-first-operand, clusters, `--`, empty
+operands and non-empty follow-up operands, the full conflict matrix including
+`-R` usage and `-S`/`-U`/`-A`/`-Z`/`-t`/`-r` combinations, regular and shelf
+selectors, path-only/local/client shelf lookup, delete omission, base
+revisions, archive selector warnings and healthy `-ztag`/`-Mj` rows.
+
+A disposable error-content two-server probe compared 24 cases across plain,
+`-q`, `--only BAD`, `--only MISSING`, `-ztag`, `-ztag -q` and `-Mj` for a
+missing depot archive/blob, a readable digest mismatch on a depot file, and
+shelf digest mismatch and missing shelf archive/blob; all 24 matched stdout,
+stderr and exit status byte for byte. The ForceCraft side deleted the stored
+content blob (or replaced its bytes for the digest mismatch) and restarted the
+server before each phase; the reference side removed, recompressed or replaced
+its archive file.
 
 A second disposable two-server probe compared undo of a first revision with a
 later edit, undo of a first change, undo into the default and numbered
@@ -122,7 +173,7 @@ Release build and checks
 ------------------------
 - cargo build --locked --release -p forcecraft
   -> completed successfully; the only warning is the pre-existing
-     unused-assignment warning for `moves` in Server/src/main.rs:30137.
+     unused-assignment warning for `moves` in Server/src/main.rs:30142.
 - ./scripts/check-original-prose.sh
   -> original-prose: ok
 - git diff --check
@@ -132,18 +183,33 @@ Release build and checks
 
 Changed files
 -------------
-- Server/src/main.rs: verify argument parser and handler (all documented flags
-  parsed, shared filespec matching, all non-delete revisions, quiet/error-only
-  filters, digest/size/status reporting, reference usage and refusal messages),
-  per-file list/read/administrator permission checks for regular, `-S` shelf
-  and `-A` archive verification, verify-specific admin-anywhere command gate,
-  archive pending/submitted selector handling, read-only classification for
-  verify, outdated_for_submit now allows an open delete at an older have
-  revision while keeping edit/integrate/move-delete checks, removed the
-  obsolete single-path depot helper, seven focused tests (four original plus
-  three protection follow-up tests).
-- scripts/parity-server.known: removed the single line `end: verify` (the
-  preceding section comment line was left in place, per the edit boundary).
+- Server/src/main.rs: verify argument parser with reference missing/invalid
+  value errors, stop-at-first-operand, clusters/-- and full conflict grammar
+  including the distinct `-R` usage; shared content verification producing
+  info rows and error-severity `BAD!`/`MISSING!` rows with computed/expected
+  digest and size fields, tagged field order and -Mj message path; regular
+  pending/selector/empty-operand handling; shelf path-only lookup, ordering,
+  base revision/#none column, delete omission, selector validation and
+  permission checks; archive selector warnings and pending refusal; per-file
+  list/read/administrator permission checks for regular, `-S` shelf and `-A`
+  archive verification; verify-specific admin-anywhere command gate;
+  read-only classification for verify; outdated_for_submit now allows an open
+  delete at an older have revision while keeping edit/integrate/move-delete
+  checks; removed the obsolete single-path depot helper; eleven focused tests
+  (four original, three protection follow-up and four review-fix tests).
+- Server/src/pick.rs: invalid `@=` selector errors preserve the `=` in the
+  reported `arg` value (so `@=abc` renders as `'@=abc'`), and a pending/shelved
+  changelist lookup helper for verify selectors.
+- scripts/parity-server.known: removed the `end: verify` line and, in the
+  review fix, the stale trailing comment line `# Undo of a first revision, and
+  what differs at the end because of it.` and its blank separator; five active
+  labels remain.
+- PARITY.md: server parity summary updated to 350 matched, 5 known of 355
+  (orchestrator-approved integration edit).
+- Server/PARITY.md: latest run evidence updated to 1866 (350/5 of 355) and
+  earlier-run summary references corrected to 1849 (331/24 before #744) and
+  1843 (328/27 before #742) alongside 1859/1862 and 1854
+  (orchestrator-approved integration edit).
 - docs/gui-parity/evidence/EV-010/README.md and records 1864-1866.
 - No Client, Gui, GuiGpui, release, root README, parity script, shelf,
   protection, timezone or structured-status behavior was changed by #745; the
@@ -153,13 +219,20 @@ Changed files
 Residual boundaries
 -------------------
 - Verify -Z prints normal revision rows rather than the reference storage-table
-  format; -S verifies selected shelf entries in the normal row shape; -U
-  reports the no-unloaded summary; -A applies the permission gate and
-  pending-selector refusal but still reports the no-archive summary without a
-  separate archive verification pass.
-- A denied `=read` right is refused fail-closed instead of reproducing the
-  reference digest; a global shelf with any unreadable file remains hidden as
-  a whole under the #744 shelf-visibility rule.
+  format (including with -U/-m/-b); -S verifies selected shelf entries in the
+  normal row shape; -U reports the no-unloaded summary; -A applies the
+  permission gate, selector validation and warnings but still reports the
+  no-archive summary without a separate archive verification pass; -R parses
+  but does not repair; -v/-u do not write digests; -s does not compare stored
+  sizes; --compressed, -b and -z are accepted without changing output.
+- A corrupt archive that the reference reports as `BAD! (open failed)` is
+  represented here by storage rather than a gzip archive: missing or
+  unreadable blobs and `content_size > 0` bodies without content/content id
+  report `MISSING!`, while readable bodies with a mismatched MD5 report `BAD!`
+  with computed and expected fields, per the review finding. A denied `=read`
+  right is refused fail-closed instead of reproducing the reference digest; a
+  global shelf with any unreadable file remains hidden as a whole under the
+  #744 shelf-visibility rule.
 - Undo of an addition that is already gone again remains the documented #172
   up-to-date response; undo of other first revisions and first changes now
   submits without dangling resolve, credit, have, open or pending state.

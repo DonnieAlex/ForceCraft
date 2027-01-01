@@ -145,8 +145,22 @@ impl Pick {
         if let Some(kind) = marks.chars().next() {
             let text = &marks[1..];
             if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
-                high = mark(st, client, kind, one)?;
-                low = Some(high.clone());
+                match mark(st, client, kind, one) {
+                    Ok(value) => {
+                        high = value;
+                        low = Some(high.clone());
+                    }
+                    Err((code, words, mut values)) => {
+                        if code == "822351973" {
+                            for (name, value) in &mut values {
+                                if *name == "arg" {
+                                    *value = text.to_string();
+                                }
+                            }
+                        }
+                        return Err((code, words, values));
+                    }
+                }
             } else if let Some((from, to)) = text.split_once(',') {
                 low = Some(mark(st, client, kind, from)?);
                 let (to_kind, to) = match to.strip_prefix(['#', '@']) {
@@ -192,6 +206,19 @@ impl Pick {
     /// Whether no revision at all is asked for.
     pub fn none(&self) -> bool {
         self.high == Mark::None
+    }
+
+    /// A pending or shelved changelist named by a change selector.
+    pub fn pending_change(&self, st: &State) -> Option<u32> {
+        let pending = |mark: &Mark| match mark {
+            Mark::Change(number) => st
+                .changes
+                .get(number)
+                .filter(|change| matches!(change.status.as_str(), "pending" | "shelved"))
+                .map(|_| *number),
+            _ => None,
+        };
+        self.low.as_ref().and_then(pending).or_else(|| pending(&self.high))
     }
 
     /// The changelist of `@=7`.
