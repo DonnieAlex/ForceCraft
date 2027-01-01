@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS have (
     depot  TEXT NOT NULL,
     local  TEXT NOT NULL DEFAULT '',
     rev    INTEGER NOT NULL DEFAULT 0,
+    sync_time INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (client, depot)
 );
 CREATE INDEX IF NOT EXISTS have_client ON have(client);
@@ -178,7 +179,30 @@ fn open(root: &str) -> io::Result<Connection> {
     conn.pragma_update(None, "synchronous", sync_mode())
         .map_err(io_err)?;
     conn.execute_batch(SCHEMA).map_err(io_err)?;
+    upgrade_have_sync_time(&conn)?;
     Ok(conn)
+}
+
+/// Databases created before `have.sync_time` keep their rows; add the column
+/// once, defaulting older rows to zero.
+fn upgrade_have_sync_time(conn: &Connection) -> io::Result<()> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(have)")
+        .map_err(io_err)?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(io_err)?;
+    let mut has_sync_time = false;
+    for column in columns {
+        if column.map_err(io_err)? == "sync_time" {
+            has_sync_time = true;
+        }
+    }
+    if !has_sync_time {
+        conn.execute("ALTER TABLE have ADD COLUMN sync_time INTEGER NOT NULL DEFAULT 0", [])
+            .map_err(io_err)?;
+    }
+    Ok(())
 }
 
 /// Load the authoritative metadata store, or `None` when it does not exist (or
@@ -2268,12 +2292,28 @@ fn load_spec_set(conn: &Connection, kind: &str) -> io::Result<HashSet<String>> {
     Ok(values)
 }
 
+/// Give a legacy protections table without a recorded update time a stable
+/// value from the database file instead of leaving the form field empty.
+fn backfill_protects_time(path: &Path, state: &mut State) {
+    if state.protects_time > 0 || state.protects.trim().is_empty() {
+        return;
+    }
+    let from_file = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .filter(|time| *time > 0);
+    state.protects_time = from_file.unwrap_or_else(crate::unix_now);
+}
+
 fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
     let conn = Connection::open(path).map_err(io_err)?;
     // Repair/upgrade the schema before reading: a pre-cutover database has no
     // `changes`/`opened`/`have` tables yet, and those maps are recovered from
     // the JSON meta row below.
     conn.execute_batch(SCHEMA).map_err(io_err)?;
+    upgrade_have_sync_time(&conn)?;
     let meta: Option<String> = conn
         .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
             row.get(0)
@@ -2294,6 +2334,7 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
             state.dataset_id = id.to_string();
         }
     }
+    backfill_protects_time(path, &mut state);
     let legacy_files = state.files.clone_inner();
     let legacy_changes = state.changes.clone_inner();
     let legacy_opened = state.opened.clone_inner();
@@ -2534,9 +2575,10 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
 
     let mut have: HashMap<String, String> = HashMap::new();
     let mut have_rev: HashMap<String, u32> = HashMap::new();
+    let mut have_time: HashMap<String, i64> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT client, depot, local, rev FROM have")
+            .prepare("SELECT client, depot, local, rev, sync_time FROM have")
             .map_err(io_err)?;
         let rows = stmt
             .query_map([], |row| {
@@ -2545,17 +2587,21 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(io_err)?;
         for row in rows {
-            let (client, depot, local, rev) = row.map_err(io_err)?;
+            let (client, depot, local, rev, sync_time) = row.map_err(io_err)?;
             let key = crate::have_key(&client, &depot);
             have.insert(key.clone(), local);
             // Revision zero means "no recorded revision"; keeping it out of the
             // map preserves the legacy fallback to the file's head revision.
             if rev > 0 {
-                have_rev.insert(key, rev as u32);
+                have_rev.insert(key.clone(), rev as u32);
+            }
+            if sync_time > 0 {
+                have_time.insert(key, sync_time);
             }
         }
     }
@@ -2564,11 +2610,17 @@ fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
         have = legacy_have;
         have_rev = legacy_have_rev;
     }
+    let legacy_have_time = state.have_time.clone_inner();
+    if have_migrated && !legacy_have_time.is_empty() {
+        have_time = legacy_have_time;
+    }
     state.have = DirtyMap::from_inner(have);
     state.have_rev = DirtyMap::from_inner(have_rev);
+    state.have_time = DirtyMap::from_inner(have_time);
     if have_migrated {
         state.have.mark_all_dirty();
         state.have_rev.mark_all_dirty();
+        state.have_time.mark_all_dirty();
     }
 
     Ok(Some(state))
@@ -3167,6 +3219,7 @@ pub(crate) fn save_on(
         .dirty_keys()
         .iter()
         .chain(state.have_rev.dirty_keys().iter())
+        .chain(state.have_time.dirty_keys().iter())
         .cloned()
         .collect();
     let have_removed: BTreeSet<String> = state
@@ -3174,6 +3227,7 @@ pub(crate) fn save_on(
         .removed_keys()
         .iter()
         .chain(state.have_rev.removed_keys().iter())
+        .chain(state.have_time.removed_keys().iter())
         .cloned()
         .collect();
 
@@ -3197,6 +3251,7 @@ pub(crate) fn save_on(
         opened,
         have,
         have_rev,
+        have_time,
         resolves,
         credits,
         clients,
@@ -3235,6 +3290,7 @@ pub(crate) fn save_on(
             "opened",
             "have",
             "have_rev",
+            "have_time",
             "resolves",
             "credits",
             "clients",
@@ -3425,10 +3481,11 @@ pub(crate) fn save_on(
         };
         let local = state.have.get(key).map(String::as_str).unwrap_or("");
         let rev = state.have_rev.get(key).copied().unwrap_or(0);
+        let sync_time = state.have_time.get(key).copied().unwrap_or(0);
         tx.execute(
-            "INSERT INTO have(client, depot, local, rev) VALUES(?1, ?2, ?3, ?4)\
-             ON CONFLICT(client, depot) DO UPDATE SET local = excluded.local, rev = excluded.rev",
-            params![client, depot, local, rev as i64],
+            "INSERT INTO have(client, depot, local, rev, sync_time) VALUES(?1, ?2, ?3, ?4, ?5)\
+             ON CONFLICT(client, depot) DO UPDATE SET local = excluded.local, rev = excluded.rev, sync_time = excluded.sync_time",
+            params![client, depot, local, rev as i64, sync_time],
         )
         .map_err(io_err)?;
         report.have += 1;
@@ -3530,6 +3587,7 @@ pub(crate) fn save_on(
     state.opened.clear_tracking();
     state.have.clear_tracking();
     state.have_rev.clear_tracking();
+    state.have_time.clear_tracking();
     state.resolves.clear_tracking();
     state.credits.clear_tracking();
     state.clients.clear_tracking();
@@ -3565,11 +3623,15 @@ pub(crate) fn save_on(
 
 /// One-time (or repair) import from the legacy JSON state: everything is dirty.
 pub fn migrate_from_json(root: &str, state: &mut State) -> io::Result<()> {
+    if state.protects_time <= 0 && !state.protects.trim().is_empty() {
+        state.protects_time = crate::unix_now();
+    }
     state.files.mark_all_dirty();
     state.changes.mark_all_dirty();
     state.opened.mark_all_dirty();
     state.have.mark_all_dirty();
     state.have_rev.mark_all_dirty();
+    state.have_time.mark_all_dirty();
     state.resolves.mark_all_dirty();
     state.credits.mark_all_dirty();
     state.clients.mark_all_dirty();
@@ -4330,6 +4392,64 @@ mod tests {
         assert_eq!(local, "/ws1/a.txt.old");
         assert_eq!(rev, 9);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn have_sync_time_roundtrips_and_old_schema_adds_the_column() {
+        let root = scratch("have-sync-time");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = crate::have_key("ws1", "//depot/a.txt");
+        let mut state = default_state();
+        state.have.insert(key.clone(), "/ws1/a.txt".to_string());
+        state.have_rev.insert(key.clone(), 2);
+        state.have_time.insert(key.clone(), 1700000456);
+        let report = save_reporting(&root_s, &mut state).unwrap();
+        assert_eq!(report.have, 1);
+        let loaded = load(&root_s).expect("metadata db");
+        assert_eq!(loaded.have_time.get(&key), Some(&1700000456));
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let stored: (String, i64, i64) = conn
+            .query_row(
+                "SELECT local, rev, sync_time FROM have WHERE client = 'ws1' AND depot = '//depot/a.txt'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("/ws1/a.txt".to_string(), 2, 1700000456));
+        drop(conn);
+
+        let legacy = scratch("have-sync-time-legacy");
+        let legacy_s = legacy.to_string_lossy().into_owned();
+        std::fs::create_dir_all(&legacy).unwrap();
+        let conn = Connection::open(db_path(&legacy_s)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE have (client TEXT NOT NULL, depot TEXT NOT NULL, \
+             local TEXT NOT NULL DEFAULT '', rev INTEGER NOT NULL DEFAULT 0, \
+             PRIMARY KEY (client, depot)); \
+             INSERT INTO have(client, depot, local, rev) VALUES('ws', '//depot/a', '/ws/a', 3);",
+        )
+        .unwrap();
+        upgrade_have_sync_time(&conn).unwrap();
+        upgrade_have_sync_time(&conn).unwrap();
+        let upgraded: i64 = conn
+            .query_row("SELECT sync_time FROM have", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(upgraded, 0);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn legacy_protections_get_an_update_time_on_load() {
+        let root = scratch("legacy-protects-time");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.protects = "super user alice * //...\n".to_string();
+        state.protects_time = 0;
+        save(&root_s, &mut state).unwrap();
+        let loaded = load(&root_s).expect("metadata db");
+        assert!(loaded.protects_time > 0, "missing backfilled protections update time");
         let _ = std::fs::remove_dir_all(&root);
     }
 

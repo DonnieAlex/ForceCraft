@@ -11,22 +11,23 @@ Run on **2027-01-01** on Linux x86_64 with fork #140, #142 to #144 and #149, whi
 write: adding, editing, deleting, moving, merging, folders, changelists, shelves,
 branches, labels and undo, comparing the files left on disk too. The run was
 `scripts/parity-server.sh --keep --timeout 20`; EV-010
-[1849](../docs/gui-parity/evidence/EV-010/1849-move-history-parity-run.txt)
-records the latest run (331 matched, 24 known) and the active labels in
-[`scripts/parity-server.known`](../scripts/parity-server.known); 1843 and 1838
-record the earlier 328/27 and 325/30 runs before #742 and #740.
+[1854](../docs/gui-parity/evidence/EV-010/1854-shelf-parity-parity.txt)
+records the latest run (340 matched, 15 known) and the active labels in
+[`scripts/parity-server.known`](../scripts/parity-server.known); 1849, 1843
+and 1838 record the earlier 331/24, 328/27 and 325/30 runs before #744, #742
+and #740.
 
 | Item | Value |
 |---|---|
 | Reference server and client | version 2026.2, build 3151160 |
 | Compared cases | **355** |
-| Matched | **331** |
-| Known differences | **24**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Matched | **340** |
+| Known differences | **15**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
 | Script exit status | **0** |
 
 A known difference does not fail the run. A listed case that matches again does,
 until its line is removed, so the list cannot go stale. Most of
-them are wording, shelves and `undo` of a first revision.
+them are wording and `undo` of a first revision.
 
 A new 2026.2 database refuses users without a password. The script therefore
 starts it once, stops it, sets `security` and `dm.user.noautocreate` back, and
@@ -223,6 +224,7 @@ status.
 | `YYYY/MM/DD`, `YYYY-MM-DD` | `<DATE>` | Run timestamps. |
 | `HH:MM:SS(.fraction)`, including uptime | `<TIME>` | Run timestamps and uptime. |
 | trailing `+HHMM GMT` / `+HHMM UTC` | `<TZ>` | Local time-zone rendering. |
+| `depotStats` `changes(...)` epoch values | `<TIME>` | Sequential setups can cross a second boundary; change counts and flag suffixes are kept. |
 
 The server/peer/client address lines are normalized as whole values because
 one server reports `localhost`, another reports a loopback address, and the

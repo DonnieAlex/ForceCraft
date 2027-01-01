@@ -1,4 +1,4 @@
-EV-010 1854 — Timezone rendering tests, checks and summary (issue #747, 2027-01-01)
+EV-010 1860 — Timezone rendering tests, checks and summary (issue #747, 2027-01-01)
 
 Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-747
 Branch:   issue/747-timezone-rendering
@@ -70,7 +70,7 @@ Checks
 - git diff --check
   -> clean (no output)
 - ./scripts/check-evidence-index.sh
-  -> evidence-index: ok: 1854 numbered files, contiguous 1..1854, all indexed
+  -> evidence-index: ok: 1860 numbered files, contiguous 1..1860, all indexed
 
 Environment assumptions
 -----------------------
