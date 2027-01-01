@@ -49,7 +49,7 @@ visible read-denied (`//depot/noread.txt`, `write` followed by `=read`
 denial), visible open-denied (`//depot/noopen.txt`) and missing paths: files,
 print, sync, edit, delete, lock, unlock, add, sizes. The loopback pair matched
 the reference server for all of these except the explicit boundaries listed
-in 1861. `files //depot/...` and `print //depot/...` omit hidden/read-denied
+in 1864. `files //depot/...` and `print //depot/...` omit hidden/read-denied
 files and keep the readable rows.
 
 2. Right denials and opens

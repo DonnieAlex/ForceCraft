@@ -58,7 +58,7 @@ validate through the filespec parser.
 - valid-looking `//spec/...#N` without a spec depot: 822155366
   `Unintelligible revision specification '%arg%'.` with the path before #;
 - with a spec depot configured: warning 554768782 `%argc% - no file(s) at
-  that revision.` (historical snapshots are not stored; see 1861).
+  that revision.` (historical snapshots are not stored; see 1864).
 - wildcard path components in a validated spec report 822155275 before depot
   resolution; left-to-right path components also report 822155274 (dot) and
   822155273 (empty) where the reference does, and `./foo` / `./foo#1` /
@@ -73,4 +73,4 @@ non-super file queries omit fully excluded and owner-only rows while super
 Tests: protects::tests covers the option/error matrix, the -m/-M cases above,
 the multi-path wildcard cases, row filtering, spec validation including
 wildcard and dot forms, and canonical quoted table saving. The full server
-suite and scripts/parity-authz.sh (70/70) passed as recorded in 1860.
+suite and scripts/parity-authz.sh (70/70) passed as recorded in 1863.
