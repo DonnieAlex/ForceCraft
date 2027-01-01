@@ -1,0 +1,85 @@
+Issue #751 protections visibility and matching semantics
+Date: 2027-01-01   Linux x86_64. Reference server 2026.2, build 3151160,
+observed from the outside only. Every release tag remains a testing-only build
+not for production or important data.
+
+1. Protection forms and visibility
+
+The 12 protection forms recorded in 1837 stay covered: a hidden exclusion in
+each of the path, wildcard-tail, quoted-path, host, address-pattern, user and
+group forms hides the path, and the negative forms (a wildcard crossing a
+folder boundary, `?` as an ordinary character, a group name taken as a user,
+and `none` granting or removing nothing) still do not match. Unit coverage is
+kept in protects::tests and security_tests, and a live two-server loopback
+pair rechecked the forms with a `write user * * //...` base and one exclusion
+at a time.
+
+Hidden and visible refusals now follow the reference server wording:
+- a hidden exact path (list access denied, file exists) reports warning
+  554768754: `%argc% - protected namespace - access denied.` for `files`,
+  `print`, `sync`, `edit`, `delete`, `lock`, `unlock`, `add` and `sizes`;
+- a visible path refused by a right denial reports warning 554768753:
+  `%argc% - no permission for operation on file(s).` (for example `=read`
+  denied on `print`/`sync`, `=open` denied on `edit`/`delete`);
+- a user without the required level anywhere gets error 805705769:
+  `You don't have permission for this operation.` (for example a list-only
+  user printing or syncing, a read-only user opening, locking or unlocking);
+- wildcard operands omit hidden or unreadable files silently and report
+  no such file(s) when nothing visible matches.
+
+Commands compared for hidden (`//depot/hidden.txt`), visible read-denied
+(`//depot/noread.txt`, `write` followed by `=read` denial), visible open-denied
+(`//depot/noopen.txt`) and missing paths: files, print, sync, edit, delete,
+lock, unlock, add, sizes. The loopback pair matched the reference server for
+all of these except the known residuals listed in 1844. `files //depot/...`
+and `print //depot/...` omit hidden/read-denied files and keep the readable
+rows.
+
+2. Right denials and opens
+
+The table walk keeps capabilities in line order. A grant restores the
+capabilities it includes; a later exclusion removes them again:
+- `write` then `=read` keeps level write, edit/open and write allowed, and
+  blocks print/sync (file-level 554768753). `=read` before the grant restores
+  read. Previously the exclusion lowered the level to list and also blocked
+  opening.
+- `write` then `=open` keeps level write and read allowed, blocks edit/delete
+  with file-level 554768753.
+- `write` then `=write` reports level open, keeps edit/read allowed, and
+  blocks submit.
+- `=branch` denies integrate source use while leaving write level.
+- `none` is ignored in the walk.
+
+3. Host and address matching
+
+`proxy-` rows now match only a client address carrying the `proxy-` prefix;
+direct loopback connections no longer match `proxy-127.0.0.1` (live print
+denied after the change, matched the reference server). A comma-separated host
+field accepts only address/CIDR entries; wildcard entries inside a comma list
+are ignored, while a standalone wildcard still matches. The reference prefix
+behaviour was matched, including odd lengths: `/33` acts as `/1`, `/40` as
+`/8`, `/64` as `/32`, lengths over 128 act as the full width, netmask text is
+parsed by its leading number, IPv4 short forms pad with zeroes, `127/24` is
+invalid, IPv6 brackets work, and IPv6 CIDR rules compare IPv4 clients through
+the IPv4-mapped form (`::/0` and `::1/64` match IPv4, `[::1]/127` does not).
+A 50-pattern host matrix and live rule checks matched the reference server.
+
+4. Quoted table values
+
+Saving a table writes the reference canonical form: unnecessary quotes are
+removed, a path with whitespace stays quoted (with an exclusion dash inside
+the quotes), whitespace in non-path fields becomes `_`, comments and inline
+comments are kept (inline after a tab), and blank lines are dropped. A quoted
+table round-trip through `protect -o` and `protects` matched the reference
+server row for row:
+  read user plain * "//depot/a b.txt"	## inline
+  list user plain * "-//depot/c d"
+Quoted user, host and path values are parsed correctly by the rules walker.
+
+5. Workspace precondition
+
+`protects` and `protect` are not workspace operations, so the client-owner
+precondition no longer refuses them with another user's workspace name. A
+plain user with `P4CLIENT` naming the super user's workspace received their
+own rule rows, matching the reference server; workspace operations keep the
+fail-closed owner refusal.

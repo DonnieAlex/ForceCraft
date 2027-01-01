@@ -79,15 +79,50 @@ fn plan(
     coming: &HashMap<String, Option<u32>>,
     known: &mut Option<Places>,
     denied: &mut Vec<String>,
+    hidden_denied: &mut Vec<String>,
 ) -> Result<Vec<Step>, pick::Refusal> {
     let client = asker.client;
+    let exact = !is_pattern(&pick.pattern) && !pick.anywhere;
     let mine = st.opened.values().filter(|open| open.client == client);
     let opens: HashMap<&str, &str> = mine.map(|open| (open.depot_file.as_str(), open.action.as_str())).collect();
     let (mut steps, mut found, mut held) = (Vec::new(), false, false);
     let files = pick.files(st);
     for (depot, file) in &files {
+        if !has_list_access(st, asker.user, depot) {
+            if exact {
+                hidden_denied.push(depot.to_string());
+            }
+            continue;
+        }
         if !has_read_access(st, asker.user, depot) {
-            denied.push(depot.to_string());
+            if let Some(action) = opens.get(depot.as_str()).copied() {
+                let key = have_key(client, depot);
+                let local = VIEW_CTX.with(|view| view.borrow().depot_to_local(depot));
+                if let Some(local) = local {
+                    let had = st
+                        .have_rev
+                        .get(&key)
+                        .copied()
+                        .or_else(|| st.have.contains_key(&key).then_some(1));
+                    steps.push(Step {
+                        depot: depot.to_string(),
+                        local,
+                        record: file.without_content(),
+                        want: None,
+                        gone: true,
+                        had,
+                        open: Some(action.to_string()),
+                        over: None,
+                        forget: false,
+                    });
+                    continue;
+                }
+            }
+            if exact {
+                denied.push(depot.to_string());
+            } else {
+                found = true;
+            }
             continue;
         }
         let key = have_key(client, depot);
@@ -138,8 +173,11 @@ fn plan(
         });
     }
     settle_places(st, client, &mut steps, coming, known);
-    if steps.is_empty() && denied.is_empty() && !found && (!held || pick.ranged()) {
-        let refusal = pick.nothing(st, client, !files.is_empty());
+    if steps.is_empty() && denied.is_empty() && hidden_denied.is_empty() && !found && (!held || pick.ranged()) {
+        let known_visible = files
+            .iter()
+            .any(|(depot, _)| has_list_access(st, asker.user, depot));
+        let refusal = pick.nothing(st, client, known_visible);
         if !pick.none() || pick.ranged() || refusal.0 == "838998116" {
             return Err(refusal);
         }
@@ -249,8 +287,27 @@ pub(super) fn sync(
         }
         pick.load(state, asker.root, false);
         let mut denied = Vec::new();
-        let steps = plan(&state.read_ok(), &pick, asker, force, &coming, &mut known, &mut denied);
+        let mut hidden_denied = Vec::new();
+        let steps = plan(
+            &state.read_ok(),
+            &pick,
+            asker,
+            force,
+            &coming,
+            &mut known,
+            &mut denied,
+            &mut hidden_denied,
+        );
         denied.sort();
+        hidden_denied.sort();
+        for depot in &hidden_denied {
+            send_message_line(
+                stream,
+                "554768754",
+                "%argc% - protected namespace - access denied.",
+                &[("argc", depot)],
+            )?;
+        }
         for depot in &denied {
             let text = "[%argc% - no|No] permission for operation on file(s).";
             send_message_line(stream, "554768753", text, &[("argc", depot)])?;
@@ -262,7 +319,7 @@ pub(super) fn sync(
                 continue;
             }
         };
-        if steps.is_empty() && denied.is_empty() && !quiet {
+        if steps.is_empty() && denied.is_empty() && hidden_denied.is_empty() && !quiet {
             send_message_line(stream, "554768772", UP_TO_DATE, &[("argc", &typed)])?;
         }
         steps.truncate(left);
@@ -612,7 +669,18 @@ mod tests {
         let asker =
             Asker { client: "c", user: "u", cwd: "/w", prog: "", root: "", charset: Charset::Utf8, resume: false };
         let pick = Pick::parse(st, "c", "/w", "").ok().unwrap();
-        let steps = plan(st, &pick, &asker, false, &HashMap::new(), &mut None, &mut Vec::new()).ok().unwrap();
+        let steps = plan(
+            st,
+            &pick,
+            &asker,
+            false,
+            &HashMap::new(),
+            &mut None,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .ok()
+        .unwrap();
         let verb = |step: &Step| match step {
             Step { forget: true, .. } => "forget",
             Step { open: Some(_), .. } => "open",

@@ -506,6 +506,19 @@ run_compare() {
 # polarity_of RC -> allowed/denied
 polarity_of() { [[ $1 -eq 0 ]] && echo allowed || echo denied; }
 
+# A file-level permission denial is a warning record (exit 0) in the
+# reference protocol; treat a non-zero exit or an access-denied message as
+# denied.
+polarity_of_side() {
+    local rc=$1 prefix=$2
+    if [[ $rc -ne 0 ]] ||
+       grep -Eiq 'permission|access denied' "$prefix.stdout" "$prefix.stderr"; then
+        echo denied
+    else
+        echo allowed
+    fi
+}
+
 # run_action LABEL EXPECTED ROLE [ARGS...]
 # EXPECTED is allowed or denied. Args may contain @SIDE@ (p4/fcc) and
 # @DUPCLIENT@ / @CHANGELIST@ placeholders that are expanded per client.
@@ -530,7 +543,7 @@ run_action() {
         capture "$FCC_BIN" "$CAP/fcc" "$user" "$client" "$fcc_dir" "${expanded[@]}"
         local rc got
         rc=$(cat "$CAP/fcc.rc")
-        got=$(polarity_of "$rc")
+        got=$(polarity_of_side "$rc" "$CAP/fcc")
         if [[ $rc -eq 124 || $rc -eq 137 ]]; then
             fail_case "$label"; echo "      timed out after ${CMD_TIMEOUT}s"; return
         fi
@@ -575,7 +588,7 @@ run_action() {
             expanded+=("$args")
         done
         capture "$bin" "$CAP/$side" "$user" "$client" "$dir" "${expanded[@]}"
-        printf '%s' "$(polarity_of "$(cat "$CAP/$side.rc")")" >"$CAP/$side.polarity"
+        printf '%s' "$(polarity_of_side "$(cat "$CAP/$side.rc")" "$CAP/$side")" >"$CAP/$side.polarity"
     done
 
     local p4pol fccpol rc
@@ -836,10 +849,10 @@ CASE_MARKER="no permission for operation" run_compare "sync list-only file denie
 run_compare "sync -k list-only file denied" 0 plain sync -k '//depot/secret/hidden-secret.txt'
 run_compare "print host rule exact match" 0 plain print '//depot/hostonly/host-local.txt'
 run_compare "print host rule CIDR match" 0 plain print '//depot/cidr/cidr-local.txt'
-CASE_MARKER="no permission for operation" run_compare "print host rule mismatch" 0 plain print '//depot/badhost/host-remote.txt'
+CASE_MARKER="protected namespace - access denied" run_compare "print host rule mismatch" 0 plain print '//depot/badhost/host-remote.txt'
 run_compare "print group member path" 0 plain print '//depot/grouppath/group-member.txt'
-CASE_MARKER="no permission for operation" run_compare "print group non-member path" 0 plain print '//depot/strangerpath/group-stranger.txt'
-CASE_MARKER="no permission for operation" run_compare "print owner-not-member path" 0 plain print '//depot/ownerspath/owner-not-member.txt'
+CASE_MARKER="protected namespace - access denied" run_compare "print group non-member path" 0 plain print '//depot/strangerpath/group-stranger.txt'
+CASE_MARKER="protected namespace - access denied" run_compare "print owner-not-member path" 0 plain print '//depot/ownerspath/owner-not-member.txt'
 run_compare "sizes omits read-denied path" 0 plain sizes '//depot/secret/...'
 run_compare "sizes readable path" 0 plain sizes '//depot/public/...'
 run_compare "filelog readable file" 0 plain filelog '//depot/public/public.txt'

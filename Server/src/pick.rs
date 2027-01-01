@@ -372,6 +372,10 @@ pub(super) fn files(
         let mut rows = Vec::new();
         let refusal = {
             let st = state.read_ok();
+            let hidden_exact = !pick.anywhere
+                && !is_pattern(&pick.pattern)
+                && stored_key(&st.files, &pick.pattern).is_some()
+                && !has_list_access(&st, user, &pick.pattern);
             let mut named = pick.files(&st);
             named.retain(|(depot, _)| {
                 // A label alone stays inside the workspace view.
@@ -389,7 +393,13 @@ pub(super) fn files(
                     }
                 }
             }
-            (!found).then(|| pick.nothing(&st, client, !named.is_empty()))
+            if found {
+                None
+            } else if hidden_exact {
+                Some(hidden_refusal(&pick.pattern))
+            } else {
+                Some(pick.nothing(&st, client, !named.is_empty()))
+            }
         };
         if let Some(refusal) = refusal {
             refuse(stream, &refusal)?;
@@ -449,30 +459,49 @@ pub(super) fn print(
         };
         pick.anywhere = !foreign && !typed.contains('/');
         pick.load(state, root, has("-a"));
+        let mut hidden = Vec::new();
         let mut denied = Vec::new();
         let refusal = {
             let st = state.read_ok();
             let files = pick.files(&st);
+            let exact = !pick.anywhere && !is_pattern(&pick.pattern);
+            let hidden_exact = exact
+                && stored_key(&st.files, &pick.pattern).is_some()
+                && !has_list_access(&st, user, &pick.pattern);
             let mut found = false;
-            for (depot, file) in &files {
-                let revs = pick.revisions(&st, depot, file, has("-a"));
-                found |= !revs.is_empty();
-                if revs.is_empty() {
-                    continue;
-                }
-                if !has_read_access(&st, user, depot) {
-                    denied.push(depot.to_string());
-                } else if left > 0 {
-                    left -= 1;
-                    let revs = revs.into_iter().map(|rev| rev.0).collect();
-                    chosen.push((depot.to_string(), file.without_content(), revs));
+            if hidden_exact {
+                hidden.push(pick.pattern.clone());
+            } else {
+                for (depot, file) in &files {
+                    let revs = pick.revisions(&st, depot, file, has("-a"));
+                    if revs.is_empty() {
+                        continue;
+                    }
+                    if !has_read_access(&st, user, depot) {
+                        if exact {
+                            denied.push(depot.to_string());
+                        }
+                        continue;
+                    }
+                    found = true;
+                    if left > 0 {
+                        left -= 1;
+                        let revs = revs.into_iter().map(|rev| rev.0).collect();
+                        chosen.push((depot.to_string(), file.without_content(), revs));
+                    }
                 }
             }
-            (!found).then(|| pick.nothing(&st, client, !files.is_empty()))
+            if found || hidden_exact || !denied.is_empty() {
+                None
+            } else {
+                Some(pick.nothing(&st, client, false))
+            }
         };
+        for depot in hidden {
+            send_hidden_path(stream, &depot)?;
+        }
         for depot in denied {
-            let text = "[%argc% - no|No] permission for operation on file(s).";
-            send_message_line(stream, "554768753", text, &[("argc", &depot)])?;
+            send_file_permission_denied(stream, &depot)?;
         }
         if let Some(refusal) = refusal {
             refuse(stream, &refusal)?;

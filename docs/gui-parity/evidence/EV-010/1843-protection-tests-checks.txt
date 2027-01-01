@@ -1,0 +1,40 @@
+Issue #751 protection tests and checks
+Date: 2027-01-01   Linux x86_64. Every release tag remains a testing-only build
+not for production or important data.
+
+Targeted and full server tests (release test profile not required):
+  cargo test --locked -p forcecraft protects::tests
+    -> 7 passed, 0 failed (rows/quotes/comments; pattern meeting; unreadable
+       table refusal; sees rules about self and -m/-M/-S/-A/-s options;
+       quoted canonical form; right order/capabilities; spec depot source)
+  cargo test --locked -p forcecraft security_tests::
+    -> 40 passed, 0 failed (includes new host CIDR/comma/proxy/mapped tests,
+       right-denial/open/write tests, hidden/visible helper tests,
+       command-level gate tests, and workspace-owner precondition test)
+  cargo test --locked -p forcecraft
+    -> lib 260 passed, 0 failed
+       bin 647 passed, 0 failed, 1 ignored
+       replication_forward 23 passed, 0 failed
+       server_cli 5 passed, 0 failed
+       total 935 passed, 0 failed, 1 ignored
+
+Authorization parity (local reference client and our client against our
+server, shadowing the reference server behaviour):
+  scripts/parity-authz.sh --timeout 20
+    -> 70 passed, 0 failed, 70 total
+  The script's three hidden-path print cases now expect the reference wording
+  "protected namespace - access denied", and action polarity treats a
+  file-level permission warning (exit 0) as denied; see 1844 for the owner
+  note on that script change.
+
+Release build:
+  cargo build --locked --release -p forcecraft --bin forcecraft
+    -> succeeded; only the two pre-existing warnings in main.rs
+       (unused assignment moves, unused record_for_path).
+
+Documentation and hygiene checks:
+  ./scripts/check-original-prose.sh -> original-prose: ok
+  git diff --check -> clean (no output)
+  bash -n scripts/parity-authz.sh -> clean
+  ./scripts/check-evidence-index.sh
+    -> evidence-index: ok: 1844 numbered files, contiguous 1..1844, all indexed
