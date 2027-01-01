@@ -388,7 +388,9 @@ pub(super) fn files(
 ) -> std::io::Result<()> {
     let has = |flag: &str| args.iter().any(|arg| *arg == flag.as_bytes());
     let (every, living) = (has("-a"), has("-e"));
-    let mut left = flag_value(args, "-m").and_then(|max| max.parse().ok()).unwrap_or(usize::MAX);
+    let mut left = flag_value(args, "-m")
+        .and_then(|max| max.parse().ok())
+        .map_or(usize::MAX, |max: usize| if max == 0 { usize::MAX } else { max });
     let mut named = file_operands(args, &["-m"]);
     if named.is_empty() {
         if FOREIGN.with(|foreign| foreign.get()) {
@@ -410,24 +412,44 @@ pub(super) fn files(
         let mut rows = Vec::new();
         let refusal = {
             let st = state.read_ok();
+            let mut hidden_matched = false;
+            let mut visible_matched = false;
             let mut named = pick.files(&st);
             named.retain(|(depot, _)| {
                 // A label alone stays inside the workspace view.
                 let seen = !typed.starts_with(['#', '@']) || VIEW_CTX.with(|view| view.borrow().in_view(depot));
-                seen && has_list_access(&st, user, depot)
+                if seen && !has_list_access(&st, user, depot) {
+                    hidden_matched = true;
+                }
+                let listed = seen && has_list_access(&st, user, depot);
+                if listed {
+                    visible_matched = true;
+                }
+                listed
             });
             let mut found = false;
+            let mut skipped_deleted = false;
             for (depot, file) in &named {
                 for (rev, action, change) in pick.revisions(&st, depot, file, every) {
+                    if living && deletes_file(action) {
+                        skipped_deleted = true;
+                        continue;
+                    }
                     found = true;
-                    if rows.len() < left && !(living && deletes_file(action)) {
+                    if rows.len() < left {
                         let time = file.revisions.iter().find(|known| known.rev == rev).map_or(file.head_time, |known| known.time);
                         let kind = file.head_type.clone();
                         rows.push((depot.to_string(), rev, action.to_string(), change, kind, time.to_string()));
                     }
                 }
             }
-            (!found).then(|| pick.nothing(&st, client, !named.is_empty()))
+            if found {
+                None
+            } else if hidden_matched && !visible_matched {
+                Some(hidden_refusal(&typed))
+            } else {
+                Some(pick.nothing(&st, client, !named.is_empty() && !skipped_deleted))
+            }
         };
         if let Some(refusal) = refusal {
             refuse(stream, &refusal)?;
@@ -487,30 +509,51 @@ pub(super) fn print(
         };
         pick.anywhere = !foreign && !typed.contains('/');
         pick.load(state, root, has("-a"));
+        let mut hidden = Vec::new();
         let mut denied = Vec::new();
         let refusal = {
             let st = state.read_ok();
             let files = pick.files(&st);
             let mut found = false;
+            let mut hidden_matched = false;
+            let mut denied_matched = false;
             for (depot, file) in &files {
+                if !has_list_access(&st, user, depot) {
+                    hidden_matched = true;
+                    continue;
+                }
                 let revs = pick.revisions(&st, depot, file, has("-a"));
-                found |= !revs.is_empty();
                 if revs.is_empty() {
                     continue;
                 }
                 if !has_read_access(&st, user, depot) {
-                    denied.push(depot.to_string());
-                } else if left > 0 {
+                    denied_matched = true;
+                    continue;
+                }
+                found = true;
+                if left > 0 {
                     left -= 1;
                     let revs = revs.into_iter().map(|rev| rev.0).collect();
                     chosen.push((depot.to_string(), file.without_content(), revs));
                 }
             }
-            (!found).then(|| pick.nothing(&st, client, !files.is_empty()))
+            if found {
+                None
+            } else if denied_matched {
+                denied.push(typed.clone());
+                None
+            } else if hidden_matched {
+                hidden.push(typed.clone());
+                None
+            } else {
+                Some(pick.nothing(&st, client, false))
+            }
         };
+        for depot in hidden {
+            send_hidden_path(stream, &depot)?;
+        }
         for depot in denied {
-            let text = "[%argc% - no|No] permission for operation on file(s).";
-            send_message_line(stream, "554768753", text, &[("argc", &depot)])?;
+            send_file_permission_denied(stream, &depot)?;
         }
         if let Some(refusal) = refusal {
             refuse(stream, &refusal)?;
@@ -893,5 +936,86 @@ mod tests {
         ] {
             assert_eq!(picked(arg, false), Err(want), "{arg}");
         }
+    }
+
+    #[test]
+    fn wildcard_hidden_and_denied_operands_warn_with_the_typed_operand() {
+        let mut st = default_state();
+        st.protects = "super user root * //...\n\
+write user plain * //...\n\
+list user plain * -//depot/hidden/...\n\
+list user plain * -//depot/bothh/...\n\
+write user plain * //depot/noread/...\n\
+=read user plain * -//depot/noread/...\n\
+write user plain * //depot/bothr/...\n\
+=read user plain * -//depot/bothr/...\n"
+            .to_string();
+        let record = || FileRecord {
+            head_rev: 1,
+            head_action: "add".into(),
+            head_change: 1,
+            ..Default::default()
+        };
+        for depot in [
+            "//depot/hidden/hid.txt",
+            "//depot/noread/no.txt",
+            "//depot/public/ok.txt",
+            "//depot/bothh/a.txt",
+            "//depot/bothr/a.txt",
+        ] {
+            st.files.insert(depot.into(), record());
+        }
+        VIEW_CTX.with(|view| {
+            *view.borrow_mut() = ViewCtx {
+                client: "ws".into(),
+                root: "/w".into(),
+                rules: vec![ViewRule {
+                    depot: "//depot/...".into(),
+                    client: "//ws/...".into(),
+                }],
+                ..Default::default()
+            }
+        });
+        let state = Arc::new(RwLock::new(st));
+        let files_out = |arg: &str| -> String {
+            let mut msg = Message::new();
+            msg.put("", arg);
+            let args = msg.args();
+            let mut out = Vec::new();
+            files(&mut out, &state, "", ("ws", "plain", "/w"), &args).unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let print_out = |arg: &str| -> String {
+            let mut msg = Message::new();
+            msg.put("", arg);
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut deferred = Vec::new();
+            print(
+                &mut out,
+                &mut deferred,
+                &state,
+                "",
+                ("ws", "plain", "/w"),
+                &msg,
+                false,
+                Charset::Utf8,
+            )
+            .unwrap();
+            String::from_utf8_lossy(out.get_ref()).into_owned()
+        };
+        for arg in ["hidden/hid.txt", "hidden/hid.txt#1", "//depot/hidden/..."] {
+            let out = files_out(arg);
+            assert!(out.contains("554768754") && out.contains(arg), "{arg}: {out}");
+        }
+        let out = files_out("//depot/...");
+        assert!(!out.contains("554768754") && out.contains("//depot/public/ok.txt"), "{out}");
+        for arg in ["//depot/noread/...", "noread/no.txt#1"] {
+            let out = print_out(arg);
+            assert!(out.contains("554768753") && out.contains(arg), "{arg}: {out}");
+        }
+        let out = print_out("//depot/hidden/...");
+        assert!(out.contains("554768754") && out.contains("//depot/hidden/..."), "{out}");
+        let out = print_out("//depot/both*/...");
+        assert!(out.contains("554768753") && out.contains("//depot/both*/...") && !out.contains("554768754"), "{out}");
     }
 }

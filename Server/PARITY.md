@@ -11,22 +11,25 @@ Run on **2027-01-01** on Linux x86_64 with fork #140, #142 to #144 and #149, whi
 write: adding, editing, deleting, moving, merging, folders, changelists, shelves,
 branches, labels and undo, comparing the files left on disk too. The run was
 `scripts/parity-server.sh --keep --timeout 20`; EV-010
-[1866](../docs/gui-parity/evidence/EV-010/1866-undo-verify-parity-run.txt)
-records the latest run (350 matched, 5 known) and the active labels in
-[`scripts/parity-server.known`](../scripts/parity-server.known); 1859/1862,
-1854, 1849 and 1843 record the earlier 349/6, 340/15, 331/24 and 328/27 runs
-before #745, #743/#747, #744 and #742.
+[1873](../docs/gui-parity/evidence/EV-010/1873-undo-verify-parity-run.txt)
+records the latest run (355 matched, 0 known). No active labels remain in
+[`scripts/parity-server.known`](../scripts/parity-server.known). Earlier
+#745 history before #746/#751 recorded 350/5; 1869 records the 354/1 run on
+#751 and 1866 records 354/1 on #746; 1859/1862, 1854, 1849, 1843 and 1838
+record the 349/6, 340/15, 331/24, 328/27 and 325/30 runs before #743/#747,
+#744, #742 and #740.
 
 | Item | Value |
 |---|---|
 | Reference server and client | version 2026.2, build 3151160 |
 | Compared cases | **355** |
-| Matched | **350** |
-| Known differences | **5**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Matched | **355** |
+| Known differences | **0**; [`scripts/parity-server.known`](../scripts/parity-server.known) has no active labels |
 | Script exit status | **0** |
 
 A known difference does not fail the run. A listed case that matches again does,
-until its line is removed, so the list cannot go stale. The remaining entries cover deleted-file, disk-revert and merge wording.
+until its line is removed, so the list cannot go stale. There are no active
+known labels.
 
 A new 2026.2 database refuses users without a password. The script therefore
 starts it once, stops it, sets `security` and `dm.user.noautocreate` back, and
