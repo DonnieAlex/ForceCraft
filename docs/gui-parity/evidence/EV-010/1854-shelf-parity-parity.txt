@@ -33,7 +33,7 @@ Merged with master (#742/#750) rerun:
 Final review-fix parity rerun:
   340 passed, 0 failed, 15 known differences, 355 total
   Exit status 0; kept sandbox
-  /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.0sZJ8m
+  /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.FZrOss
   The view/permission/release follow-up left the parity totals and active
   label list unchanged.
 

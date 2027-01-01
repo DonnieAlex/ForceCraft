@@ -34979,9 +34979,11 @@ enum ShelfSelection {
     EmptyShelf,
     NoMatch,
     NotInView,
+    InvalidReference { path: String, client: String },
 }
 
 fn resolve_shelf_pattern(
+    state: &Arc<RwLock<State>>,
     cwd: &str,
     pattern: &str,
 ) -> Result<(String, u32, bool), ShelfSelection> {
@@ -34991,13 +34993,32 @@ fn resolve_shelf_pattern(
     if path.is_empty() {
         return Ok(("//...".to_string(), change, false));
     }
-    // Depot paths and selectors are answered from the shelf as the reference
-    // does, without requiring them to be in the client view.
     if path.starts_with("//") {
-        return Ok((path.to_string(), change, false));
+        let first = path
+            .trim_start_matches("//")
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let client = VIEW_CTX.with(|view| view.borrow().client.clone());
+        if !client.is_empty() && first == client {
+            return match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
+                Some(depot) => Ok((depot, change, true)),
+                None => Err(ShelfSelection::NotInView),
+            };
+        }
+        let known_depot = first == "depot" || first == "..." || {
+            let st = state.read_ok();
+            stored_get(&st.depots, first).is_some()
+        };
+        if known_depot {
+            return Ok((path.to_string(), change, false));
+        }
+        return Err(ShelfSelection::InvalidReference {
+            path: path.to_string(),
+            client,
+        });
     }
-    // Local/client-syntax operands resolve through the view and reject a path
-    // outside it.
+    // Local operands resolve through the view and reject a path outside it.
     match VIEW_CTX.with(|view| view.borrow().local_to_depot(path, cwd)) {
         Some(depot) => Ok((depot, change, true)),
         None => Err(ShelfSelection::NotInView),
@@ -35010,10 +35031,11 @@ fn select_shelf(
     cwd: &str,
     pattern: &str,
 ) -> ShelfSelection {
-    let (depot_pattern, change, local_operand) = match resolve_shelf_pattern(cwd, pattern) {
-        Ok(value) => value,
-        Err(selection) => return selection,
-    };
+    let (depot_pattern, change, local_operand) =
+        match resolve_shelf_pattern(state, cwd, pattern) {
+            Ok(value) => value,
+            Err(selection) => return selection,
+        };
     let (record, visible) = {
         let st = state.read_ok();
         match st.changes.get(&change) {
@@ -35055,16 +35077,32 @@ fn report_shelf_miss(
     pattern: &str,
     selection: ShelfSelection,
 ) -> std::io::Result<()> {
-    let (code, text) = match selection {
-        ShelfSelection::NotInView => {
-            ("554768759", "%pattern% - file(s) not in client view.")
-        }
-        ShelfSelection::EmptyShelf => {
-            ("554768759", "%pattern% - no file(s) at that changelist number.")
-        }
-        _ => ("554768759", "%pattern% - no such file(s)."),
-    };
-    send_message_line(stream, code, text, &[("pattern", pattern)])
+    match selection {
+        ShelfSelection::NotInView => send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) not in client view.",
+            &[("pattern", pattern)],
+        ),
+        ShelfSelection::EmptyShelf => send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no file(s) at that changelist number.",
+            &[("pattern", pattern)],
+        ),
+        ShelfSelection::InvalidReference { path, client } => send_message_line(
+            stream,
+            "838998116",
+            "%path% - must refer to client '%client%' or a depot.",
+            &[("path", &path), ("client", &client)],
+        ),
+        _ => send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no such file(s).",
+            &[("pattern", pattern)],
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -45369,6 +45407,13 @@ mod stream_creation_tests {
         let visible_locally = vec![all[1].clone(), all[2].clone(), all[4].clone()];
         assert_eq!(file_rows(&files(&ws, &["@=7"])), all);
         assert_eq!(file_rows(&files(&ws, &["ws/a.txt@=7"])), vec![all[1].clone()]);
+        assert_eq!(file_rows(&files(&ws, &["//wsa/ws/a.txt@=7"])), vec![all[1].clone()]);
+        let frames = files(&ws, &["//wsa/ws/deep/c.txt@=7"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("//wsa/ws/deep/c.txt@=7")
+        }), "{frames:?}");
         let frames = files(&ws, &["a.txt@=7"]);
         assert!(file_rows(&frames).is_empty(), "{frames:?}");
         assert!(frames.iter().any(|f| {
@@ -45589,6 +45634,20 @@ mod stream_creation_tests {
         assert!(frames.iter().any(|f| {
             f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
                 && f.get_str("pattern") == Some("ws/deep/e.txt@=6")
+        }), "{frames:?}");
+        let frames = files(&["//wsa/ws/deep/e.txt@=6"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0") == Some("%pattern% - file(s) not in client view.")
+                && f.get_str("pattern") == Some("//wsa/ws/deep/e.txt@=6")
+        }), "{frames:?}");
+        let frames = files(&["//nope/ws/deep/e.txt@=6"]);
+        assert!(file_rows(&frames).is_empty(), "{frames:?}");
+        assert!(frames.iter().any(|f| {
+            f.get_str("fmt0")
+                == Some("%path% - must refer to client '%client%' or a depot.")
+                && f.get_str("path") == Some("//nope/ws/deep/e.txt")
+                && f.get_str("client") == Some("wsa")
         }), "{frames:?}");
         let frames = print(&["ws/deep/e.txt@=6"]);
         assert!(!frames.iter().any(|f| {
