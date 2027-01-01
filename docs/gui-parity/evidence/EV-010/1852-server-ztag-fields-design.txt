@@ -17,11 +17,12 @@ forms.
   `parentViewDefault inheritAll`, `unloadSupport disabled`,
   `extensionsSupport enabled`, and the zero resource-pressure fields in the
   reference order. `info -s` omits the password, client root/lock and
-  resource-pressure fields as the reference does. Marshalled requests
-  (`-G` and `-Mj -ztag`, which carry `specstring`) also append `depotStats`
-  after `resourcePressureMem`, computed from the current counters; plain
-  `-ztag info` does not carry that form marker and omits it. `depotStatsEnc`
-  is not implemented and is omitted (see Boundaries).
+  resource-pressure fields as the reference does. Non-short marshalled
+  requests (`-G` and `-Mj -ztag`, which carry `specstring`) also append
+  `depotStats` after `resourcePressureMem`, computed from the current
+  counters; `info -s` omits it, and plain `-ztag info` does not carry that
+  form marker and omits it. `depotStatsEnc` is not implemented and is omitted
+  (see Boundaries).
 - Workspace forms and listings: `client -o`/`workspace -o` and `clients`
   append `Type writeable` and `Backup enable` (or the stored values) after
   the view fields; user forms append `Type standard` and `AuthMethod
@@ -47,6 +48,9 @@ forms.
   (files are opened) while keeping the status local-path output shape and
   suppressing the already-open listing. `-A`, the `-a`/`-e`/`-d` subset and
   `-s` are mutually exclusive and refused with the reference usage line.
+  `-n` is invalid for status (including `status -A -n`) and is refused with
+  the Usage line and `Invalid option: -n.` without changing state; `-n`
+  remains a reconcile/clean preview option.
 - `review`: emits `change`, `user`, `email`, `name` instead of one text line.
 - `verify`: emits `depotFile`, `rev`, `action`, `change`, `type`, `digest`,
   `fileSize`, `expectedDigest`, `expectedFileSize` in reference order.
@@ -104,8 +108,12 @@ After:
   fields are omitted rather than filled with values from another implementation.
 - `depotStatsEnc` is not implemented: the reference's opaque encrypted counter
   blob has no equivalent signature here, so only the readable `depotStats`
-  value is emitted for marshalled requests and the encrypted field is omitted.
-  `-ztag info` does not carry the `specstring` form marker and also omits it.
+  value is emitted for non-short marshalled requests and the encrypted field is
+  omitted. `-ztag info` does not carry the `specstring` form marker and also
+  omits it.
+- A cold or restarted reference server omits `depotStats` from info until its
+  counter cache is populated; ForceCraft always reports it for non-short
+  marshalled requests.
 - `protects -g NAME` for a name that has no group record still filters through
   the existing protection code and omits the row; protection evaluation lives in
   `Server/src/protects.rs`, which is outside this issue's owned region.

@@ -14,6 +14,7 @@ Focused tests added for each corrected structured-output case:
   structured_status_summary_orders_and_plain_lines
   structured_status_scopes_entries_to_cwd
   structured_status_rejects_exclusive_option_sets
+  status_n_is_rejected_without_changing_state
   status_upper_a_reconciles_and_opens_files
   status_preview_uses_typemap_for_adds
   structured_review_and_verify_fields
@@ -38,17 +39,17 @@ Targeted runs after the PR #762 review fixes:
   cargo test --locked -p forcecraft structured_
   16 passed, 0 failed
 
-  cargo test --locked -p forcecraft -- status_upper_a status_preview_uses_typemap replicated_have_rows legacy_protections_get reconcile_types_drop have_sync_time_roundtrips typemap
-  24 passed, 0 failed
+  cargo test --locked -p forcecraft -- status_upper_a status_preview_uses_typemap status_n_is_rejected replicated_have_rows legacy_protections_get reconcile_types_drop have_sync_time_roundtrips typemap
+  25 passed, 0 failed
 
 Full server suite after merging master (#742/#750) and review fixes:
 
   cargo test --locked -p forcecraft
   lib:                 260 passed, 0 failed, 0 ignored
-  bin forcecraft:      685 passed, 0 failed, 1 ignored
+  bin forcecraft:      686 passed, 0 failed, 1 ignored
   replication_forward:  23 passed, 0 failed, 0 ignored
   server_cli:            5 passed, 0 failed, 0 ignored
-  total:               973 passed, 0 failed, 1 ignored
+  total:               974 passed, 0 failed, 1 ignored
 
 Release build:
 

@@ -58,17 +58,22 @@ against the reference server:
   by local path; plain status lines sort all plan entries by local path.
 - `status -a -s`, `status -A -s`, `status -A -a/-e/-d` and other mixed summary
   or all/subset combinations exit 1 with the reference usage line.
+- `status -n` and `status -A -n` exit 1 with the Usage line followed by
+  `Invalid option: -n.` and leave opened state unchanged; `reconcile -n` and
+  `clean -n` remain valid.
 - A typemap row such as `text+x //depot/tx/...` makes status preview report
   `type text+x` for a new file, matching the actual open path.
-- `info` emits `depotStats` after `resourcePressureMem` for marshalled requests
-  (`-G`, `-Mj -ztag`, which carry `specstring`) with the readable counter body;
-  plain `-ztag info` omits it (the reference also omits it on its first request
-  before the counter cache exists; this server limits it to marshalled form
-  requests). The opaque `depotStatsEnc` field remains an explicit boundary.
+- `info` emits `depotStats` after `resourcePressureMem` for non-short
+  marshalled requests (`-G`, `-Mj -ztag`, which carry `specstring`) with the
+  readable counter body; marshalled `info -s` and plain `-ztag info` omit it
+  (the reference also omits it on its first request before the counter cache
+  exists; this server limits it to non-short marshalled form requests). The
+  opaque `depotStatsEnc` field remains an explicit boundary.
 
 `-Mj -ztag` was checked for have, opened -s, status, review, verify, client -o
 and info; all matched after the same normalisation, with `depotStats` present
-in `-G info` and `-Mj -ztag info` after `resourcePressureMem`.
+in non-short `-G info` and `-Mj -ztag info` after `resourcePressureMem` and
+absent from marshalled `info -s`.
 
 `info` differs only in environment/boundary fields: server address spelling
 (`localhost` vs loopback address), random dataset ID, and the deliberately
@@ -113,6 +118,9 @@ regressed.
 
 - `info` omits `memoryManager` and `transportInfo` as documented in 1852, and
   omits `depotStatsEnc` as an opaque-signature boundary.
+- A cold or restarted reference server omits `depotStats` until its counter
+  cache is populated while ForceCraft always reports it for non-short
+  marshalled requests.
 - `protects -g NAME` for a nonexistent group remains governed by the existing
   protection filter in `Server/src/protects.rs`; options/files and structured
   field order match for existing rules.

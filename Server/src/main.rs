@@ -30297,6 +30297,9 @@ struct Scan {
     dir: String,
 }
 
+const STATUS_USAGE: &str =
+    "Usage: status [ -c changelist# ] [ -A | [ -a -e -d -M ] | [ -s ] ] [ -f -m -I ] [--parallel=N] [files...]";
+
 /// One path action ready to be rendered, either as a status/reconcile record
 /// or as a summary entry for a directory of adds.
 #[derive(Clone)]
@@ -30482,9 +30485,16 @@ fn start_scan(
             }
             continue;
         }
+        if status && flags.contains('n') {
+            send_message_line(stream, "805379416", STATUS_USAGE, &[])?;
+            send_message_line(stream, "805379416", "Invalid option: -n.", &[])?;
+            send_release(stream)?;
+            return Ok(None);
+        }
         // `m` only saves work and `l` only names files: neither changes which.
         let known = |flag| match flag {
-            'n' | 'a' | 'e' | 'd' | 'm' | 'l' => true,
+            'n' if !status => true,
+            'a' | 'e' | 'd' | 'm' | 'l' => true,
             's' | 'A' if status => true,
             _ => false,
         };
@@ -30506,12 +30516,7 @@ fn start_scan(
         scan.delete |= flags.contains('d') || flags.contains('A');
     }
     if status && ((all && (subset || summary)) || (summary && subset)) {
-        send_message_line(
-            stream,
-            "805379416",
-            "Usage: status [ -c changelist# ] [ -A | [ -a -e -d -M ] | [ -s ] ] [ -f -m -I ] [--parallel=N] [files...]",
-            &[],
-        )?;
+        send_message_line(stream, "805379416", STATUS_USAGE, &[])?;
         send_release(stream)?;
         return Ok(None);
     }
@@ -31137,7 +31142,7 @@ fn send_info(
 
     if tagged::on() {
         let dataset_id = { state.read_ok().dataset_id.clone() };
-        let depot_stats = tagged::forms().then(|| {
+        let depot_stats = (tagged::forms() && !short).then(|| {
             let st = state.read_ok();
             format!("{};", depot_stats_head(&st, root))
         });
@@ -43410,38 +43415,46 @@ mod stream_creation_tests {
         assert!(!field_order(plain_tag).iter().any(|name| name == "depotStats"), "{frames:?}");
 
         for protocol_tag in [false, true] {
-            let mut hello = Message::new();
-            hello
-                .put("func", "protocol")
-                .put("client", "wsa")
-                .put("user", "alice")
-                .put("specstring", "");
-            if protocol_tag {
-                hello.put("tag", "");
+            for short in [false, true] {
+                let mut hello = Message::new();
+                hello
+                    .put("func", "protocol")
+                    .put("client", "wsa")
+                    .put("user", "alice")
+                    .put("specstring", "");
+                if protocol_tag {
+                    hello.put("tag", "");
+                }
+                let args = if short { vec!["-s"] } else { Vec::new() };
+                let frames = run(
+                    &root,
+                    &state,
+                    &[hello, tagged_args("user-info", &ws, &args)],
+                );
+                let record = frames
+                    .iter()
+                    .find(|frame| frame.func() == Some("client-FstatInfo") && frame.get_str("userName").is_some())
+                    .unwrap_or_else(|| panic!("{frames:?}"));
+                let names = field_order(record);
+                if short {
+                    assert_eq!(names.last().map(String::as_str), Some("extensionsSupport"), "{names:?}");
+                    assert!(!names.iter().any(|name| name == "depotStats"), "{names:?}");
+                } else {
+                    assert_eq!(
+                        &names[names.len() - 2..],
+                        ["resourcePressureMem", "depotStats"],
+                        "{names:?}"
+                    );
+                    let stats = record.get_str("depotStats").unwrap_or("");
+                    assert!(
+                        stats.starts_with("revs(1R/1F/4B/0D/0C/0U); changes(0T/0C/0:0L/0:0LC/0:0F/0:0FC); users("),
+                        "{stats}"
+                    );
+                    assert!(stats.contains("); lastCalculated("), "{stats}");
+                    assert!(stats.ends_with(");"), "{stats}");
+                    assert!(!stats.contains(";#"), "{stats}");
+                }
             }
-            let frames = run(
-                &root,
-                &state,
-                &[hello, tagged_args("user-info", &ws, &[])],
-            );
-            let record = frames
-                .iter()
-                .find(|frame| frame.func() == Some("client-FstatInfo") && frame.get_str("userName").is_some())
-                .unwrap_or_else(|| panic!("{frames:?}"));
-            let names = field_order(record);
-            assert_eq!(
-                &names[names.len() - 2..],
-                ["resourcePressureMem", "depotStats"],
-                "{names:?}"
-            );
-            let stats = record.get_str("depotStats").unwrap_or("");
-            assert!(
-                stats.starts_with("revs(1R/1F/4B/0D/0C/0U); changes(0T/0C/0:0L/0:0LC/0:0F/0:0FC); users("),
-                "{stats}"
-            );
-            assert!(stats.contains("); lastCalculated("), "{stats}");
-            assert!(stats.ends_with(");"), "{stats}");
-            assert!(!stats.contains(";#"), "{stats}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -43931,6 +43944,36 @@ mod stream_creation_tests {
         ] {
             let frames = run(&root, &state, &[tagged_args("user-status", &ws, args)]);
             assert!(frames.iter().any(|frame| frame.get_str("fmt0") == Some(usage)), "{args:?}: {frames:?}");
+            assert!(!frames.iter().any(|frame| frame.func() == Some("client-FstatInfo")), "{args:?}: {frames:?}");
+            assert!(state.read_ok().opened.is_empty(), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_n_is_rejected_without_changing_state() {
+        let (root, state, ws) = case_workspace("status-invalid-n");
+        let depot = "//depot/a.txt".to_string();
+        seed_source_file(&root, &state, &depot, b"one\n", "add");
+        let local = format!("{ws}/a.txt");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", &depot);
+            st.have.insert(key.clone(), local);
+            st.have_rev.insert(key, 1);
+        }
+        let usage = "Usage: status [ -c changelist# ] [ -A | [ -a -e -d -M ] | [ -s ] ] [ -f -m -I ] [--parallel=N] [files...]";
+        for args in [&["-n"][..], &["-A", "-n"][..]] {
+            let frames = run(&root, &state, &[tagged_args("user-status", &ws, args)]);
+            assert!(
+                frames.iter().any(|frame| frame.get_str("fmt0") == Some(usage)),
+                "{args:?}: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|frame| frame.get_str("fmt0") == Some("Invalid option: -n.")),
+                "{args:?}: {frames:?}"
+            );
+            assert!(!frames.iter().any(|frame| frame.func() == Some("client-ReconcileEdit")), "{args:?}: {frames:?}");
             assert!(!frames.iter().any(|frame| frame.func() == Some("client-FstatInfo")), "{args:?}: {frames:?}");
             assert!(state.read_ok().opened.is_empty(), "{args:?}");
         }
