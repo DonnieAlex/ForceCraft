@@ -25,40 +25,44 @@ Targeted and full server tests (release test profile not required):
     -> 4 passed, 0 failed (includes typed hidden/read-denied warning operands)
   cargo test --locked -p forcecraft
     -> lib 260 passed, 0 failed
-       bin 663 passed, 0 failed, 1 ignored
+       bin 712 passed, 0 failed, 1 ignored
        replication_forward 23 passed, 0 failed
        server_cli 5 passed, 0 failed
-       total 951 passed, 0 failed, 1 ignored
-  (blind-review follow-up rerun on this branch head)
+       total 1000 passed, 0 failed, 1 ignored
+  (merged branch head on current master 4fb760d, including #744 shelf and
+   #741 structured-answer field completion)
 
-Server parity after merging master (earlier merge state, not rerun for the
-blind-review follow-up):
+Server parity after merging current master (4fb760d):
+  P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  SERVER_BIN=target/release/forcecraft \
   scripts/parity-server.sh --keep --timeout 20
-    -> 328 passed, 0 failed, 27 known differences, 355 total (exit 0)
-       kept sandbox /tmp/forcecraft-parity-server.hUUEcI
-  No protection-related regression against the 2026.2 reference server in
-  that earlier merge check; the blind-review cases were probed separately
-  against the reference server and client.
+    -> 340 passed, 0 failed, 15 known differences, 355 total (exit 0)
+       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.XVUBWJ
+  The active known list matches master's 15 labels: 2 delete, 1 disk revert,
+  2 merge, 8 change and 2 end labels; #751 removes none.
 
 Authorization parity (local reference client and our client against our
 server, shadowing the reference server behaviour):
+  PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-751-work \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
   scripts/parity-authz.sh --timeout 20
     -> 70 passed, 0 failed, 70 total
   The script's three hidden-path print cases now expect the reference wording
   "protected namespace - access denied", action polarity treats a file-level
   permission warning (exit 0) as denied, and the unopened open-only lock case
-  is allowed after the permission-ordering fix; see 1855 for the owner note
+  is allowed after the permission-ordering fix; see 1861 for the owner note
   on those script changes.
 
 Release build:
   cargo build --locked --release -p forcecraft --bin forcecraft
-    -> succeeded; only the two pre-existing warnings in main.rs
-       (unused assignment moves, unused record_for_path).
+    -> succeeded; only the one remaining warning in main.rs
+       (unused assignment moves).
 
 Documentation and hygiene checks:
   ./scripts/check-original-prose.sh -> original-prose: ok
   git diff --check -> clean (no output)
   bash -n scripts/parity-authz.sh -> clean
   ./scripts/check-evidence-index.sh
-    -> evidence-index: ok: 1855 numbered files, contiguous 1..1855, all indexed
-  (protection records renumbered 1852-1855 after merging master)
+    -> evidence-index: ok: 1861 numbered files, contiguous 1..1861, all indexed
+  (protection records renumbered 1858-1861 after merging master)

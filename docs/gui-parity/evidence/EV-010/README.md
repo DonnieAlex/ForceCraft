@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1855 numbered records, contiguous 1-1855, and every
+Index status (2027-01-01): 1861 numbered records, contiguous 1-1861, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -32,8 +32,10 @@ consolidation (PR #735), 1768-1770 the end-user guide and state audit
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
 2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server surface
 fields (#740), 1844-1847 the fcc option and structured-output parity slice
-(#750), 1848-1851 move metadata and history continuity (#742), and 1852-1855
-protection visibility and matching semantics (#751).
+(#750), 1848-1851 move metadata and history continuity (#742), 1852-1854
+shelf semantics, @=N resolution and refusal contracts (#744), 1855-1857 the
+server structured-answer field completion (#741), and 1858-1861 protection
+visibility and matching semantics (#751).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5131,6 +5133,41 @@ important data.
 | [`1850-move-history-tests-and-checks.txt`](1850-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
 | [`1851-move-history-summary.txt`](1851-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
 
+## Shelf semantics, @=N and refusal contracts (issue #744, 2027-01-01)
+
+The server refuses a second `shelve -c N` without `-f`, resolves shelved
+revisions in `files @=N` and `print @=N` with view-independent selector/depot
+operands, view-aware local operands, per-file permissions, mixed operands,
+`-m` and print output/attribute options, shows the pending/shelved header and
+shelved rows or reference diff modes in `describe -S`, orders and reports
+unshelve clobbers as the reference does, and matches reference text/exit codes
+for submit, change delete, mixed shelf delete and subset shelve warnings. The
+stored shelf format is unchanged. Every release tag remains a testing-only
+build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1852-shelf-parity-behaviour.txt`](1852-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the shelf gaps and review follow-up: view-independent depot/selector and view-aware local resolution, per-file permissions and protected explicit-path refusals, `-m`/`-o`/`-T`, submitted and non-short `describe -S`, mixed delete, subset warnings, one-release charset refusal, live probes and boundaries. |
+| [`1853-shelf-parity-tests.txt`](1853-shelf-parity-tests.txt) | #744 | Focused shelf 22 passed, unshelve 6 passed, merged full server suite 963 passed, 1 ignored, live probes and checks. |
+| [`1854-shelf-parity-parity.txt`](1854-shelf-parity-parity.txt) | #744 | Final review-fix parity 340 passed, 0 failed, 15 known; shelf and move labels removed, normalization note and active label list. |
+
+## Server structured-answer field completion (issue #741, 2027-01-01)
+
+Structured server replies now match the reference field surface for `have`
+(`syncTime`), `info` and `info -s`, workspace/user form defaults, 2026.2
+typemap and reconcile type rules, `opened -s`, `status`/`status -s` including
+status `-A` reconcile execution, cwd scoping and ordering, `review`, `verify`,
+`resolve`/`resolved`, several-number `describe`, `protects` field order and the
+protections form `Update`. Plain form output is unchanged, and scripts were
+exercised with the reference server. Every release tag remains a testing-only
+build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1855-server-ztag-fields-design.txt`](1855-server-ztag-fields-design.txt) | #741 | Structured fields corrected, before/after field lists, form round-trips and explicit info/protects boundaries. |
+| [`1856-server-ztag-fields-tests.txt`](1856-server-ztag-fields-tests.txt) | #741 | Focused structured/status/resolve/metadata tests, merged full server suite 986 passed, 1 ignored, and checks recorded. |
+| [`1857-server-ztag-fields-parity.txt`](1857-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes, typemap/form matrices, parity 340 passed/15 known, and boundaries. |
+
 ## Protection semantics follow-up (issue #751, 2027-01-01)
 
 Protections visibility, rights ordering, host/address matching, quoted table
@@ -5142,7 +5179,7 @@ data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1852-protection-semantics.txt`](1852-protection-semantics.txt) | #751 | 12 protection forms and negative cases; hidden/visible operand warnings, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables and workspace precondition. |
-| [`1853-protects-options-m.txt`](1853-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results including wildcard path-scoped walks, own file-row filtering, `-S`/`-A`/`-s` handling and error codes. |
-| [`1854-protection-tests-checks.txt`](1854-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security/lock/sync/pick tests, parity-authz 70/70, prose, diff and evidence index checks. |
-| [`1855-protection-residuals.txt`](1855-protection-residuals.txt) | #751 | Residual boundaries in handlers owned elsewhere, historical `-s` snapshots, streamspec limits, proxy synthesis, and the parity-authz owner note. |
+| [`1858-protection-semantics.txt`](1858-protection-semantics.txt) | #751 | 12 protection forms and negative cases; hidden/visible operand warnings, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables and workspace precondition. |
+| [`1859-protects-options-m.txt`](1859-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results including wildcard path-scoped walks, own file-row filtering, `-S`/`-A`/`-s` handling and error codes. |
+| [`1860-protection-tests-checks.txt`](1860-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security/lock/sync/pick tests, parity-authz 70/70, prose, diff and evidence index checks. |
+| [`1861-protection-residuals.txt`](1861-protection-residuals.txt) | #751 | Residual boundaries in handlers owned elsewhere, historical `-s` snapshots, streamspec limits, proxy synthesis, and the parity-authz owner note. |
