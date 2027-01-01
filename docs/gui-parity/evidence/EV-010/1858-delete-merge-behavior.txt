@@ -1,4 +1,4 @@
-EV-010 1855 — Deleted-file, revert/disk and merge/sync behavior (issue #746, 2027-01-01)
+EV-010 1858 — Deleted-file, revert/disk and merge/sync behavior (issue #746, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #746
@@ -174,9 +174,13 @@ Residual boundaries
 - The deliberate outdated delete-open refusal documented in EV-010 1816 is
   unchanged; conflict-resolution algorithms and delete-open semantics were not
   altered.
-- Only the five named parity cases changed. The remaining 19 known differences
-  (changelists, shelves and the undo end-state) stay in
-  scripts/parity-server.known.
+- Only the five named parity cases changed. The remaining 10 known differences
+  (eight changelist cases and the two undo end-state cases) stay in
+  scripts/parity-server.known; the master shelf and move removals are
+  preserved.
+- Merging current master keeps the structured-answer, status and protection
+  changes from #741 and the #744 normalization rule for the reference parity
+  harness.
 - A path that an edit opens without any recorded workspace revision keeps the
   existing fallback behavior.
 - Every release tag remains a testing-only build not for production or

@@ -1,4 +1,4 @@
-EV-010 1856 — Deleted-file and merge/sync tests and checks (issue #746, 2027-01-01)
+EV-010 1859 — Deleted-file and merge/sync tests and checks (issue #746, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #746
@@ -30,7 +30,7 @@ Existing test updated
 ---------------------
 - a_submit_never_undoes_a_newer_revision now expects the workspace revision to
   stay at the held revision when an outdated submit is refused, matching the
-  reference probe in EV-010 1852 instead of the previous head advance.
+  reference probe in EV-010 1858 instead of the previous head advance.
 
 Targeted run
 ------------
@@ -43,7 +43,7 @@ Command:
     failed_submit_locks_opens_and_revert_reports_unlocked \
     a_submit_never_undoes_a_newer_revision \
     opened_shows_the_held_revision_and_what_to_resolve
-Result: 7 passed, 0 failed, 0 ignored (662 filtered out of the server binary).
+Result: 7 passed, 0 failed, 0 ignored (697 filtered out of the server binary).
 
 Full server suite
 -----------------
@@ -51,10 +51,10 @@ Command:
   cargo test --locked -p forcecraft -- --test-threads=4
 Result:
   lib: 260 passed, 0 failed, 0 ignored
-  server binary: 668 passed, 0 failed, 1 ignored
+  server binary: 703 passed, 0 failed, 1 ignored
   tests/replication_forward.rs: 23 passed, 0 failed, 0 ignored
   tests/server_cli.rs: 5 passed, 0 failed, 0 ignored
-  total: 956 passed, 0 failed, 1 ignored
+  total: 991 passed, 0 failed, 1 ignored
 
 Release build
 -------------
@@ -65,10 +65,10 @@ Result: exit 0.
 Other checks
 ------------
 - ./scripts/check-original-prose.sh: original-prose: ok
-- ./scripts/check-evidence-index.sh: ok, 1854 numbered files, contiguous
-  1..1854, all indexed (after adding this issue's three artifacts).
+- ./scripts/check-evidence-index.sh: ok, 1860 numbered files, contiguous
+  1..1860, all indexed (after adding this issue's three artifacts).
 - git diff --check: no output (passes).
-- scripts/parity-server.sh --keep --timeout 20: see EV-010 1854.
+- scripts/parity-server.sh --keep --timeout 20: see EV-010 1860.
 
 Every release tag remains a testing-only build not for production or
 important data.
