@@ -19,6 +19,12 @@ Targeted and full server tests (release test profile not required):
        total 944 passed, 0 failed, 1 ignored
   (rerun after merging master, including #740 server fields)
 
+Server parity after merging master:
+  scripts/parity-server.sh --keep --timeout 20
+    -> 328 passed, 0 failed, 27 known differences, 355 total (exit 0)
+       kept sandbox /tmp/forcecraft-parity-server.hUUEcI
+  No protection-related regression against the 2026.2 reference server.
+
 Authorization parity (local reference client and our client against our
 server, shadowing the reference server behaviour):
   scripts/parity-authz.sh --timeout 20
