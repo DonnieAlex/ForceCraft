@@ -18,14 +18,17 @@ and leaves the shelf unchanged. `-f` still replaces the selected entries.
 2. Shelved revisions in files and print
 
 `files @=N`, `files path@=N` and `print path@=N` resolve the files on the shelf
-of a pending or shelved changelist. Shelf operands use the same client-view
-path mapping as normal filespecs: relative paths resolve from the session
-working directory (client root or subdirectory), depot and client paths resolve
-through the view, `...` is recursive and `*` stays within one path segment,
-and paths outside or excluded by the client view report
-`path@=N - file(s) not in client view.`. The `@=N` selector itself also filters
-rows through the client view. Either way, the mapping and filtering happen per
-operand, and rows stay in depot-path order within each operand.
+of a pending or shelved changelist. The `@=N` selector and depot-path operands
+(`//depot/...@=N`) do not apply the client view: shelf entries outside the
+client view are still listed and printed, matching the reference. Local/client
+operands resolve through the client view: relative paths resolve from the
+session working directory (client root or subdirectory), an excluded specific
+path reports `path@=N - file(s) not in client view.`, and a local wildcard such
+as `ws/...@=N` maps through the view and filters matched rows through it (an
+excluded row is omitted; if none remain the reply is
+`ws/...@=N - no such file(s).`). `...` is recursive and `*` stays within one
+path segment. Mapping and filtering happen per operand, and rows stay in
+depot-path order within each operand.
 
 - files rows use the reference layout
   `//depot/file#rev - action change N (type)`, with `#none` for an add and the
@@ -47,11 +50,15 @@ operand, and rows stay in depot-path order within each operand.
   operand keeps the existing normal listing/print row. Submitted changelist
   selectors such as `//depot/...@=submitted` still take the existing
   submitted-change path.
-- Per-file permissions apply after shelf visibility and view filtering:
-  files requires list access per row, print requires read access per body.
-  Inaccessible rows are omitted; an explicit `print path@=N` for a protected
-  file reports the normal permission refusal (`path@=N - no permission for
-  operation on file(s).`) and no content.
+- Per-file permissions apply per row: files requires list access and print
+  requires read access. Selector and wildcard operands omit inaccessible rows
+  silently, matching the reference probes. An explicit non-wildcard path whose
+  matching shelf entries are all filtered by list access reports
+  `path@=N - protected namespace - access denied.` (exit 0) for files and
+  print. When list access remains but read access is denied, explicit print
+  reports `path@=N - no permission for operation on file(s).` and no content.
+  A print body that cannot be encoded in the connection charset is refused
+  with the reference message and exactly one release frame.
 - Tagged/structured (`-ztag`/`-G`/`-Mj`) shelf files and print requests remain
   on the existing structured path owned by issue #741.
 
@@ -128,9 +135,18 @@ bytes (body md5 501cd77f3a3ba08f7229448fb16d78e0); unshelve restored the same
 bytes into the workspace. Refusals left the shelf and opened files in place.
 
 A review follow-up dual-server live probe compared the reference and ForceCraft
-clients for relative paths, wildcards, view exclusions, mixed operands, `-m`,
-`-o`, `-T` missing attribute, submitted and shelved `describe -S` modes, mixed
-`shelve -d` and subset shelve warnings; all 30 shelf comparisons matched.
-A separate live permission probe with the reference protection table matched
-the reference output for listing and explicit print refusal. The server remains
-a testing-only build, not for production or important data.
+clients for relative paths, wildcards, mixed operands, `-m`, `-o`, `-T`
+missing attribute, submitted and shelved `describe -S` modes, mixed `shelve
+-d` and subset shelve warnings; these shelf comparisons matched.
+
+A further reference-backed live probe checked the final view and permission
+cases. With a view excluding `//depot/ws/deep/...`, `files @=2`,
+`files //depot/ws/deep/e.txt@=2`, `print @=2`,
+`print //depot/ws/deep/e.txt@=2` and `files //depot/ws/...@=2` listed or
+printed the excluded shelf entry; local `ws/deep/e.txt@=2` reported
+`file(s) not in client view.` and local `ws/...@=2` filtered through the view.
+With list access denied on `//depot/ws/secret.txt`, `files @=2` and wildcard
+operands omitted it while explicit `files` and `print` path operands reported
+`path@=2 - protected namespace - access denied.` (exit 0), matching the
+reference output. The server remains a testing-only build, not for production
+or important data.

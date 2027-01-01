@@ -5134,16 +5134,17 @@ important data.
 ## Shelf semantics, @=N and refusal contracts (issue #744, 2027-01-01)
 
 The server refuses a second `shelve -c N` without `-f`, resolves shelved
-revisions in `files @=N` and `print @=N` through the client view with per-file
-permissions, mixed operands, `-m` and print output/attribute options, shows the
-pending/shelved header and shelved rows or reference diff modes in
-`describe -S`, orders and reports unshelve clobbers as the reference does, and
-matches reference text/exit codes for submit, change delete, mixed shelf delete
-and subset shelve warnings. The stored shelf format is unchanged. Every release
-tag remains a testing-only build not for production or important data.
+revisions in `files @=N` and `print @=N` with view-independent selector/depot
+operands, view-aware local operands, per-file permissions, mixed operands,
+`-m` and print output/attribute options, shows the pending/shelved header and
+shelved rows or reference diff modes in `describe -S`, orders and reports
+unshelve clobbers as the reference does, and matches reference text/exit codes
+for submit, change delete, mixed shelf delete and subset shelve warnings. The
+stored shelf format is unchanged. Every release tag remains a testing-only
+build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1852-shelf-parity-behaviour.txt`](1852-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the shelf gaps and review follow-up: path/view/wildcard/mixed resolution, per-file permissions, `-m`/`-o`/`-T`, submitted and non-short `describe -S`, mixed delete and subset warnings, live probes and boundaries. |
-| [`1853-shelf-parity-tests.txt`](1853-shelf-parity-tests.txt) | #744 | Focused shelf/unshelve tests, merged full server suite 961 passed, 1 ignored, live probes and checks. |
-| [`1854-shelf-parity-parity.txt`](1854-shelf-parity-parity.txt) | #744 | Merged parity run 340 passed, 0 failed, 15 known, with shelf and move labels removed, normalization note and active label list. |
+| [`1852-shelf-parity-behaviour.txt`](1852-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the shelf gaps and review follow-up: view-independent depot/selector and view-aware local resolution, per-file permissions and protected explicit-path refusals, `-m`/`-o`/`-T`, submitted and non-short `describe -S`, mixed delete, subset warnings, one-release charset refusal, live probes and boundaries. |
+| [`1853-shelf-parity-tests.txt`](1853-shelf-parity-tests.txt) | #744 | Focused shelf 22 passed, unshelve 6 passed, merged full server suite 963 passed, 1 ignored, live probes and checks. |
+| [`1854-shelf-parity-parity.txt`](1854-shelf-parity-parity.txt) | #744 | Final review-fix parity 340 passed, 0 failed, 15 known; shelf and move labels removed, normalization note and active label list. |

@@ -30,6 +30,13 @@ Merged with master (#742/#750) rerun:
   inherited those removals), while this issue removed the nine shelf labels,
   leaving 15 active labels.
 
+Final review-fix parity rerun:
+  340 passed, 0 failed, 15 known differences, 355 total
+  Exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.0sZJ8m
+  The view/permission/release follow-up left the parity totals and active
+  label list unchanged.
+
 Known-list lines removed from scripts/parity-server.known (9 shelf labels):
   shelf: shelve again
   shelf: describe -S
@@ -66,4 +73,6 @@ After merging current master the same normalization was present and the
 independent run reported 340 passed, 0 failed, 15 known differences, 355 total
 (exit 0; kept sandbox /tmp/forcecraft-parity-server.FMfSKV). The full server
 suite on the merged branch reported 961 passed, 0 failed, 1 ignored
-(260 library, 673 binary, 23 replication_forward, 5 server_cli).
+(260 library, 673 binary, 23 replication_forward, 5 server_cli). After the
+final review fixes it reported 963 passed, 0 failed, 1 ignored (260 library,
+675 binary, 23 replication_forward, 5 server_cli).
