@@ -11,17 +11,6 @@ change: files
 change: delete twice
 change: submit empty
 
-# Shelves: wording, no `@=N`, and shelving again replaces without -f.
-shelf: shelve again
-shelf: describe -S
-shelf: files
-shelf: print
-shelf: submit refused
-shelf: change -d refused
-shelf: unshelve
-shelf: delete all
-shelf: delete none
-
 # Undo of a first revision, and what differs at the end because of it.
 end: changes
 end: verify

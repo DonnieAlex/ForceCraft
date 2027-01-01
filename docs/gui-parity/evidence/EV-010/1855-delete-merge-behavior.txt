@@ -1,4 +1,4 @@
-EV-010 1852 — Deleted-file, revert/disk and merge/sync behavior (issue #746, 2027-01-01)
+EV-010 1855 — Deleted-file, revert/disk and merge/sync behavior (issue #746, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #746
