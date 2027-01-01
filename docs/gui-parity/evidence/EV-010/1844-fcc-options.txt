@@ -14,6 +14,9 @@ Protocol variables and rendering:
   and integer mark `i` for `level`, `severity`, `generic` and `codeN`.
 - `-Mg` and `-M g` write marshal dictionaries and request `specstring` without
   requesting `tag`; named fields are requested only when `-ztag` is also given.
+  A specification form returned as text without tagged fields is
+  `{code: info, level: 0, data: <form>}`; with `-ztag` the server answers with
+  fields and the form is `{code: stat, ...}`.
 - `-Mj` requests `specstring`; combined with `-ztag` it also requests `tag` and
   writes one sorted-key JSON object per field record with string values.
   Plain informational lines become `{"data":"...","level":N}`; raw output
@@ -31,6 +34,10 @@ Protocol variables and rendering:
 - Diff bodies (`diff`, `diff -du`) use the same structured data frame as
   other raw output: `{"data":"..."}` under `-Mj`, a `code: text` dictionary
   under `-G`, and raw body bytes after any tagged header.
+- Human `fstat` lines sanitize control characters through the human line path;
+  `-ztag fstat` keeps raw field values. Human/tagged multi-entry messages apply
+  one prefix from the first emitted entry, as in
+  `... ... line two\nline one\n`.
 
 Options accepted and forwarded after the command:
 
@@ -68,18 +75,21 @@ $ fcc -Mj diff
 {"data":"==== //depot/file.txt#4 - /workspace/file.txt ====","level":0}
 {"data":"5a6\n> zeta\n"}
 
-$ fcc -Mg files //depot/...
-{s...code...info...leveli...data...}
+$ fcc -Mg client -o
+{s...code...info...leveli...datas...Client:...}
+
+$ fcc -Mg -ztag client -o
+{s...code...stat...Clients...refws...}
 
 Comparison scope actually checked: two scratch comparison runs against the
 reference client on one reference server, comparing exit status, stdout and
 stderr byte for byte. One run covered 34 cases: files, fstat, changes,
 annotate, print, client -o, change -o, missing-file warnings, usage errors and
--ztag/-Mj/-G/-Mg combinations. A second run covered 25 cases: -ztag/-Mj/-G/-Mg
+-ztag/-Mj/-G/-Mg combinations. A second run covered 31 cases: -ztag/-Mj/-G/-Mg
 describe -s and describe, filelog, diff and diff -du, client -o, -Mj -ztag
-describe/filelog/diff and -Mg files/describe/filelog/diff. Both runs matched
-34/34 and 25/25; this is not a claim for commands or flags outside those
-listed.
+describe/filelog/diff, -Mg files/describe/filelog/diff, and -Mg/-Mg -ztag
+client/user/depot/label/job -o forms. Both runs matched 34/34 and 31/31; this
+is not a claim for commands or flags outside those listed.
 
 On the current ForceCraft server 31 of 35 earlier matrix cases matched; the
 four remaining cases (missing print under -ztag/-Mj/-G) expose server-side

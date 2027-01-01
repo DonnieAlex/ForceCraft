@@ -10,15 +10,22 @@ Results, separate test binaries:
 - library unit tests: 227 passed, 0 failed, 0 ignored
 - fcc binary unit tests: 76 passed, 0 failed, 0 ignored
 - fccload: 0 tests
-- cli_parity: 10 passed, 0 failed
+- cli_parity: 13 passed, 0 failed
 - output_golden: 11 passed, 0 failed
 - proxy_contract: 12 passed, 0 failed
 - session_contract: 14 passed, 0 failed
 - doc-tests: 0 tests
-Total: 350 passed, 0 failed, 0 ignored.
+Total: 353 passed, 0 failed, 0 ignored.
 
-Added or updated coverage from this review round:
+Added or updated coverage from the review rounds:
 
+- `-Mg client -o` emits an `info` record with integer level 0 and spec data;
+  `-Mg -ztag client -o` asks for tag and emits a `stat` field record;
+- human `fstat` sanitizes control characters in field values while `-ztag
+  fstat` keeps the raw value bytes;
+- human and tagged multi-entry messages join reversed lines and apply one
+  prefix from the first emitted entry; JSON and marshal carry the same order
+  and level;
 - partial field frames (`client-FstatPartial` followed by `client-FstatInfo`)
   join into one record for -ztag, -Mj -ztag and -G -ztag on describe and
   filelog;

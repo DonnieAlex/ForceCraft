@@ -312,6 +312,153 @@ fn send_partial_record(stream: &mut TcpStream) {
 }
 
 #[test]
+fn marshal_spec_forms_without_tag_are_info_records() {
+    let scratch = Scratch::new("mg-spec");
+    let spec = "Client:\ttest-client\n\nRoot:\t/work\n\n";
+    let peer = spawn_peer(move |stream| {
+        let mut message = Message::new();
+        message
+            .put("data", spec)
+            .put("func", "client-OutputData");
+        send(stream, &message);
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["-Mg", "client", "-o"]);
+    let hello = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(hello.get(b"tag").is_none());
+    assert!(hello.get(b"specstring").is_some());
+    assert_eq!(output.stdout, marshal_info(0, spec));
+    assert!(output.stderr.is_empty());
+
+    // With -ztag the server answers the form with fields; marshal stays stat.
+    let peer = spawn_peer(|stream| {
+        fields_reply(
+            stream,
+            &[("Client", "test-client"), ("View0", "//depot/... //test-client/...")],
+        );
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["-Mg", "-ztag", "client", "-o"]);
+    let hello = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(hello.get(b"tag").is_some());
+    assert!(hello.get(b"specstring").is_some());
+    let mut expected = vec![b'{'];
+    for (name, value) in [
+        ("code", "stat"),
+        ("Client", "test-client"),
+        ("View0", "//depot/... //test-client/..."),
+    ] {
+        marshal_string(&mut expected, name.as_bytes());
+        marshal_string(&mut expected, value.as_bytes());
+    }
+    expected.push(b'0');
+    assert_eq!(output.stdout, expected);
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn human_fstat_sanitizes_controls_while_tagged_keeps_raw_values() {
+    let scratch = Scratch::new("fstat-controls");
+    let value = "safe\x1b]0;owned\x07tail";
+    let peer = spawn_peer(move |stream| {
+        fields_reply(
+            stream,
+            &[("depotFile", "//depot/a.txt"), ("description", value)],
+        );
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["fstat", "//depot/a.txt"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let human = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.stdout.contains(&0x1b), "{output:?}");
+    assert!(!output.stdout.contains(&0x07), "{output:?}");
+    assert!(
+        human.contains("... description safe\\x1b]0;owned\\x07tail"),
+        "{human}"
+    );
+
+    let peer = spawn_peer(move |stream| {
+        fields_reply(
+            stream,
+            &[("depotFile", "//depot/a.txt"), ("description", value)],
+        );
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["-ztag", "fstat", "//depot/a.txt"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(b"... depotFile //depot/a.txt\n... description ");
+    expected.extend_from_slice(value.as_bytes());
+    expected.extend_from_slice(b"\n\n");
+    assert_eq!(output.stdout, expected);
+}
+
+#[test]
+fn human_and_tagged_multi_entry_messages_use_one_prefix() {
+    let scratch = Scratch::new("multi-prefix");
+    let peer_frames = || {
+        let mut message = Message::new();
+        message
+            .put("code0", "402725097")
+            .put("fmt0", "line one")
+            .put("code1", "335694874")
+            .put("fmt1", "line two")
+            .put("func", "client-Message");
+        message
+    };
+    // Human and tagged output share the first emitted entry's prefix once.
+    for args in [&["changes"][..], &["-ztag", "changes"][..]] {
+        let message = peer_frames();
+        let peer = spawn_peer(move |stream| {
+            send(stream, &message);
+            release(stream);
+        });
+        let output = run_cli(&scratch, peer.port, args);
+        let _ = peer.hello.recv().unwrap();
+        let _ = peer.command.recv().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "... ... line two\nline one\n",
+            "{args:?}"
+        );
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+    // Structured forms keep the same order and the first emitted level.
+    let message = peer_frames();
+    let peer = spawn_peer(move |stream| {
+        send(stream, &message);
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["-Mj", "changes"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"data\":\"line two\\nline one\",\"level\":2}\n"
+    );
+    let message = peer_frames();
+    let peer = spawn_peer(move |stream| {
+        send(stream, &message);
+        release(stream);
+    });
+    let output = run_cli(&scratch, peer.port, &["-Mg", "changes"]);
+    let _ = peer.hello.recv().unwrap();
+    let _ = peer.command.recv().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, marshal_info(2, "line two\nline one"));
+}
+
+#[test]
 fn partial_field_frames_join_into_one_record() {
     let scratch = Scratch::new("partial");
     let mut marshal_expected = vec![b'{'];

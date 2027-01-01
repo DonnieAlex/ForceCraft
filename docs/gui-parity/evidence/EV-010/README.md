@@ -5098,15 +5098,17 @@ the evidence gap map and requests the protocol fields needed by `-ztag`, `-G`
 and `-Mj` (with `-Mg` keeping marshal framing without requesting named fields),
 rendering the reference tagged, JSON and marshalled shapes while keeping
 ticket, charset and refusal behaviour. Partial field records are joined, diff
-bodies use the same structured data frames, and structured information records
-carry numeric levels. Release checks passed with 69 of 69 client parity cases
-and 350 focused client tests; the reference-server comparison covered the
-listed 34-case and 25-case matrices only. Server field additions (#741) and
+bodies use the same structured data frames, structured information records
+carry numeric levels, human/tagged multi-entry messages use one prefix, human
+fstat output is sanitized while tagged fields stay raw, and `-Mg` spec forms
+marshal as info level 0. Release checks passed with 69 of 69 client parity
+cases and 353 focused client tests; the reference-server comparison covered the
+listed 34-case and 31-case matrices only. Server field additions (#741) and
 revision forms (#748) remain separate.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1844-fcc-options.txt`](1844-fcc-options.txt) | #750 | Option forwarding matrix, protocol field requests, partial-record/diff/level handling and representative tagged, JSON and marshalled outputs. |
-| [`1845-fcc-tests.txt`](1845-fcc-tests.txt) | #750 | Focused client suites: 350 passed, 0 failed, 0 ignored; release build clean. |
-| [`1846-fcc-checks.txt`](1846-fcc-checks.txt) | #750 | 69/69 client parity, reference-server 34/34 and 25/25 matrices, prose, evidence index and diff checks. |
+| [`1844-fcc-options.txt`](1844-fcc-options.txt) | #750 | Option forwarding matrix, protocol field requests, partial-record/diff/level/spec-form handling and representative tagged, JSON and marshalled outputs. |
+| [`1845-fcc-tests.txt`](1845-fcc-tests.txt) | #750 | Focused client suites: 353 passed, 0 failed, 0 ignored; release build clean. |
+| [`1846-fcc-checks.txt`](1846-fcc-checks.txt) | #750 | 69/69 client parity, reference-server 34/34 and 31/31 matrices, prose, evidence index and diff checks. |
 | [`1847-fcc-summary.txt`](1847-fcc-summary.txt) | #750 | Delivered client surface, review-round fixes, residual server-side identity differences and dependencies on #741/#748. |

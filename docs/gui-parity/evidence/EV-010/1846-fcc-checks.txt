@@ -15,7 +15,8 @@ server (scratch scripts outside the repository):
 
 - 34-case command/flag matrix: 34 matched byte-for-byte in exit status, stdout
   and stderr;
-- 25-case describe/filelog/diff/-Mg matrix: 25 matched byte-for-byte.
+- 31-case describe/filelog/diff/-Mg and spec-form matrix (including
+  `-Mg client -o` and `-Mg -ztag client -o`): 31 matched byte-for-byte.
 
 The compared commands and flags are listed in 1844; this is not a claim for
 other commands.

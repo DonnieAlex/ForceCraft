@@ -1090,7 +1090,13 @@ fn write_outcome(
                     output::reference_json_data(data.as_bytes())
                 }
             }
-            Format::Marshalled => output::reference_marshal_text(data.as_bytes()),
+            Format::Marshalled => {
+                if emits_spec(func) && !output.tag {
+                    output::reference_marshal_info(data, 0)
+                } else {
+                    output::reference_marshal_text(data.as_bytes())
+                }
+            }
             _ => {
                 write_output(out, func, data);
                 Vec::new()

@@ -405,11 +405,6 @@ fn message_level(code: &str) -> u32 {
     }
 }
 
-/// Human and tagged text prefix for a continuation record.
-fn message_indent(code: &str) -> String {
-    "... ".repeat(message_level(code) as usize)
-}
-
 /// The numbered `codeN`/`fmtN` pairs of one server message record, in index
 /// order. A reply can carry several messages in a single frame.
 fn message_entries(msg: &Message) -> Vec<(u32, String, String)> {
@@ -1255,16 +1250,28 @@ impl<'a> Session<'a> {
             }
             return;
         }
+        let mut lines = Vec::new();
+        let mut level = 0;
         for (_, code, fmt) in entries.iter().rev() {
             if fmt.is_empty() {
                 continue;
             }
-            let line = format!("{}{}", message_indent(code), render(fmt, msg));
-            if code.starts_with('5') {
-                self.ui.warning(&line);
-            } else {
-                self.ui.line(&line, is_warning_or_error(code));
+            if lines.is_empty() {
+                level = message_level(code);
             }
+            lines.push(render(fmt, msg));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let prefix = "... ".repeat(level as usize);
+        let line = format!("{prefix}{}", lines.join("\n"));
+        if codes.iter().any(|code| code.starts_with('8')) {
+            self.ui.line(&line, true);
+        } else if codes.iter().any(|code| code.starts_with('5')) {
+            self.ui.warning(&line);
+        } else {
+            self.ui.line(&line, false);
         }
     }
 
@@ -1353,23 +1360,22 @@ impl<'a> Session<'a> {
             })
             .collect();
         match self.output.format {
+            Format::Tagged if !self.output.message_tags => {
+                self.ui.text(&output::reference_tagged_fields(&fields));
+            }
             Format::Human | Format::Tagged => {
-                if !self.output.message_tags {
-                    self.ui.text(&output::reference_tagged_fields(&fields));
-                } else {
-                    for (name, value) in &fields {
-                        if !output::field_visible(name) {
-                            continue;
-                        }
-                        let prefix = if name.starts_with("other") {
-                            "... ... "
-                        } else {
-                            "... "
-                        };
-                        self.ui.line(&format!("{prefix}{name} {value}"), false);
+                for (name, value) in &fields {
+                    if !output::field_visible(name) {
+                        continue;
                     }
-                    self.ui.line("", false);
+                    let prefix = if name.starts_with("other") {
+                        "... ... "
+                    } else {
+                        "... "
+                    };
+                    self.ui.line(&format!("{prefix}{name} {value}"), false);
                 }
+                self.ui.line("", false);
             }
             Format::Json => self
                 .ui

@@ -105,9 +105,11 @@ raw, including embedded newlines; protocol markers `func`, `specFormatted` and
 ```
 
 Ordinary messages and warnings stay plain sentences on stdout and stderr, with
-continuation prefixes `... ` or `... ... ` in human text. Raw output frames are
-written verbatim after any field header. Warning and error sentences go to
-stderr; `-ztag` does not turn them into field records.
+continuation prefixes `... ` or `... ... ` in human text. A frame carrying
+several message entries joins them in reverse entry order and applies the
+single prefix of the first emitted entry, matching structured levels. Raw
+output frames are written verbatim after any field header. Warning and error
+sentences go to stderr; `-ztag` does not turn them into field records.
 
 ## 4. Marshalled output (`-G`, `-Mg`)
 
@@ -124,7 +126,10 @@ starts with `code`:
 
 `-G` sends `tag` and `specstring`, so servers answer with fields. `-Mg` sends
 only `specstring`; fields are requested only when `-ztag` is also present, and
-a server that sends fields anyway is still rendered with `code: stat`.
+a server that sends fields anyway is still rendered with `code: stat`. A
+specification form returned as plain text under `-Mg` (without tagged fields)
+is an `info` record with integer `level` 0 and the form text in `data`; with
+tagged fields the form is a `stat` field record.
 
 The byte stream is a concatenation of type-marked dictionaries, for example
 `{` followed by `s` `code`, `s` `stat`, the field pairs in order, and the `0`

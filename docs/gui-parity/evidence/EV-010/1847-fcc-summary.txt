@@ -15,13 +15,15 @@ Delivered in Client/ and docs/client-output.md:
 - `client-FstatPartial` chunks are joined until the record terminator, so
   structured describe and filelog return one record; diff bodies use the same
   data-frame path; structured information records carry numeric levels and
-  reference multi-entry order/generic rules.
+  reference multi-entry order/generic rules; human/tagged multi-entry messages
+  use one prefix; human fstat sanitizes control characters while tagged fields
+  stay raw; `-Mg` spec forms without tagged fields marshal as `info` level 0.
 - Ticket, charset, cancellation, proxy, query and local utility behaviour is
   preserved; the desktop query stream and local diagnostics keep their
   internal/self-described records, documented as distinct from server replies.
 
-Checks: focused client tests 350 passed (0 failed, 0 ignored); client parity
-suite 69/69; reference-server structured matrices 34/34 and 25/25 byte matches;
+Checks: focused client tests 353 passed (0 failed, 0 ignored); client parity
+suite 69/69; reference-server structured matrices 34/34 and 31/31 byte matches;
 original prose, diff check and evidence index checks pass.
 
 Boundaries and dependencies:
