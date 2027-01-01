@@ -16,12 +16,19 @@ After this work:
   /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.gfN0ud
   All 22 shelf cases pass, including the nine formerly known labels.
 
-Review follow-up parity rerun:
+Review follow-up parity rerun on the pre-merge branch:
   337 passed, 0 failed, 18 known differences, 355 total
   Exit status 0; kept sandbox
   /home/alessio/OpenCodeProjects/p4d/issue-744-work/forcecraft-parity-server.guzYl4
   The shelf path/view/mixed/permission/describe/delete fixes did not change
   the parity totals or the known list.
+
+Merged with master (#742/#750) rerun:
+  340 passed, 0 failed, 15 known differences, 355 total
+  Exit status 0; kept sandbox /tmp/forcecraft-parity-server.FMfSKV
+  Master had already removed the three move labels via #742 (#744 branch
+  inherited those removals), while this issue removed the nine shelf labels,
+  leaving 15 active labels.
 
 Known-list lines removed from scripts/parity-server.known (9 shelf labels):
   shelf: shelve again
@@ -34,8 +41,8 @@ Known-list lines removed from scripts/parity-server.known (9 shelf labels):
   shelf: delete all
   shelf: delete none
 
-The shelf comment block was removed with those lines. The known list now has
-18 active labels: move: fstat; move: revert; move: filelog; delete: files -e;
+The shelf comment block was removed with those lines. After merging master
+the combined known list has 15 active labels: delete: files -e;
 delete: edit old; disk: revert; merge: outdated submit; merge: sync;
 change: opened -c; change: reopen; change: retype; change: describe pending;
 change: submit again; change: files; change: delete twice; change: submit
@@ -55,8 +62,8 @@ normalization rule. After that change the independent rerun reported:
   337 passed, 0 failed, 18 known differences, 355 total
   exit status 0; kept sandbox /tmp/forcecraft-parity-server.nk6pvr
 
-The full server suite was also rerun on the merged branch: 943 passed,
-0 failed, 1 ignored (260 library, 655 binary, 23 replication_forward,
-5 server_cli). The review follow-up suite reported 947 passed, 0 failed,
-1 ignored (260 library, 659 binary and 1 ignored, 23 replication_forward,
-5 server_cli).
+After merging current master the same normalization was present and the
+independent run reported 340 passed, 0 failed, 15 known differences, 355 total
+(exit 0; kept sandbox /tmp/forcecraft-parity-server.FMfSKV). The full server
+suite on the merged branch reported 961 passed, 0 failed, 1 ignored
+(260 library, 673 binary, 23 replication_forward, 5 server_cli).

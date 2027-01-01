@@ -5145,5 +5145,5 @@ tag remains a testing-only build not for production or important data.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1852-shelf-parity-behaviour.txt`](1852-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the shelf gaps and review follow-up: path/view/wildcard/mixed resolution, per-file permissions, `-m`/`-o`/`-T`, submitted and non-short `describe -S`, mixed delete and subset warnings, live probes and boundaries. |
-| [`1853-shelf-parity-tests.txt`](1853-shelf-parity-tests.txt) | #744 | Focused shelf/unshelve tests, merged full server suite, live probes and checks. |
-| [`1854-shelf-parity-parity.txt`](1854-shelf-parity-parity.txt) | #744 | Merged parity run with shelf and move labels removed, normalization note and active label list. |
+| [`1853-shelf-parity-tests.txt`](1853-shelf-parity-tests.txt) | #744 | Focused shelf/unshelve tests, merged full server suite 961 passed, 1 ignored, live probes and checks. |
+| [`1854-shelf-parity-parity.txt`](1854-shelf-parity-parity.txt) | #744 | Merged parity run 340 passed, 0 failed, 15 known, with shelf and move labels removed, normalization note and active label list. |

@@ -35,13 +35,13 @@ unshelve_reports_failed_add_with_none_revision_and_sorted_entries checks sorted
 depot order, the `#none` add line and the failed-add message while leaving the
 shelf and unopened file unchanged.
 
-Full server suite after review fixes:
+Full server suite after merging master (#742/#750):
   cargo test --locked -p forcecraft
   260 library tests passed
-  659 binary tests passed, 1 ignored (660 run)
+  673 binary tests passed, 1 ignored (674 run)
   23 replication_forward integration tests passed
   5 server_cli integration tests passed
-  total: 947 passed, 0 failed, 1 ignored
+  total: 961 passed, 0 failed, 1 ignored
 
 Release build:
   cargo build --locked --release -p forcecraft --bin forcecraft
