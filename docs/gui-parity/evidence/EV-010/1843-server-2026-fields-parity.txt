@@ -7,7 +7,9 @@ P4BIN supplied from the reference binaries.
 
 Final result after the focused normalization and known-list update:
   328 passed, 0 failed, 27 known differences, 355 total
-  Exit status 0; kept sandbox /tmp/forcecraft-parity-server.UtPhC4.
+  Exit status 0; kept sandbox /tmp/forcecraft-parity-server.A4oOtZ.
+  Revalidated after the review fixes (deleted-byte and store-mode aggregates,
+  single-counter/filter values, meta-authoritative dataset id).
 
 Resolution of the three 2026.2 baseline differences:
 - spec group: exact field-for-field match after adding MaxCost, CostThreshold

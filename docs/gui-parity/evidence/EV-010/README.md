@@ -5087,5 +5087,5 @@ records; `configure show` adds `security`, `dataset.id` and
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1841-server-2026-fields-design.txt`](1841-server-2026-fields-design.txt) | #740 | Design and emitted fields for counters, configure and group spec. |
-| [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Four focused tests pass; full server suite and checks recorded. |
+| [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Nine focused tests pass; full server suite 937 passed, 1 ignored; checks recorded. |
 | [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |
