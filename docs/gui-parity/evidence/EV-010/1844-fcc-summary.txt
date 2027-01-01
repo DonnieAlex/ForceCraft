@@ -1,0 +1,29 @@
+Issue #750 — client option and structured-output parity summary
+Date: 2027-01-01
+
+Delivered in Client/ only:
+
+- `fcc sync -m` accepts and forwards a file limit, including joined -mN.
+- annotate forwards the documented options including -I, -T, --tab=N and
+  joined -d flags; changes forwards -i, -E, --stream, --nostream and joined
+  value forms; existing refusal messages stay original prose.
+- -ztag/-G/-Mj request server fields in the opening handshake and render the
+  reference tagged, JSON and marshalled shapes, including forms, plain
+  messages, warnings/errors, output frames and UTF-8 replacement.
+- Ticket, charset, cancellation, proxy, query and local utility behaviour is
+  preserved; the desktop query stream keeps its internal record mode.
+
+Checks: focused client tests 344 passed (0 failed, 0 ignored); client parity
+suite 69/69; reference-server structured matrix 34/34 byte matches; original
+prose, diff check and evidence index checks pass.
+
+Boundaries and dependencies:
+
+- Server field additions (#741) and revision forms (#748) remain separate; the
+  client forwards them and renders whatever fields the server returns.
+- On the current server a missing print returns a different message code and
+  wording when the program is fcc, so four structured print-warning cases
+  differ in message JSON fields or exit status from the reference client while
+  field and format rendering is identical (server-side #740/#741).
+- This release tag remains a testing-only build, not for production or
+  important data.

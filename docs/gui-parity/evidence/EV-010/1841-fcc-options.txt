@@ -1,0 +1,69 @@
+Issue #750 — client option forwarding and structured output
+Date: 2027-01-01
+Linux x86_64. Reference client and server 2026.2, build 3151160, observed from
+the outside only.
+
+Global output options now request the server fields the server already knows:
+
+- -ztag (and -z, -z tag, --tagged, --tag) sends the tag protocol variable and
+  renders field records as "... name value", with "... ... " for names starting
+  with other, raw values, no escaping, func/specFormatted/specdef omitted, and
+  a blank line after each record;
+- -G sends tag and specstring and writes marshal dictionaries with the short
+  string mark, integer marks for numbers, and a leading code value: stat for
+  fields, text for output bytes, info for informational lines, error for
+  warning/error replies;
+- -Mj sends specstring, or tag and specstring together with -ztag; field
+  records become one sorted-key JSON object per record with string values,
+  plain messages become {"data":"...","level":0}, output frames become
+  {"data":"..."}, warning/error replies carry numeric code0/code1/generic/
+  severity with data, fmtN and severityformat, and non-UTF-8 output text is
+  replaced with U+FFFD;
+- combinations follow the observed behaviour: -ztag and -Mj together keep JSON
+  and request both variables, -G keeps marshalled output whichever order it is
+  given, -z tag and -M j / -M g forms are accepted.
+
+Options accepted and forwarded after the command:
+
+| Command | Forwarded forms |
+|---|---|
+| sync | -m MAX and joined -mN |
+| annotate | -I, -T, --tab=N, -i, -a, -c, -q, -t, -u, -d joined values such as -db/-dl/-dw |
+| changes | -i, -E, --stream, --nostream, --ignore-changeview, --me, joined values such as -m1 and -lm1 |
+
+changes -f remains refused locally with the existing original prose; the
+existing local refusal messages and exit status are unchanged.
+
+Representative outputs against the reference server:
+
+$ fcc -ztag files //depot/file.txt
+... depotFile //depot/file.txt
+... rev 1
+... change 1
+... action add
+... type text
+... time 1798812978
+
+$ fcc -Mj -ztag changes
+{"change":"2","changeType":"public","client":"refws","desc":"second change with a rather long description","path":"//depot/*","status":"submitted","time":"1798813001","user":"alessio"}
+
+$ fcc -G client -o
+{s^D^@^@^@codes^D^@^@^@stats^F^@^@^@Clients^E^@^@^@refwss...0
+
+$ fcc -ztag print //depot/missing
+(exit 0, stderr) //depot/missing - no such file(s).
+
+$ fcc -Mj print //depot/missing
+{"code0":554768759,"data":"//depot/missing - no such file(s).\n","fmt0":"[%argc% - no|No] such file(s).","generic":17,"severity":2,"severityformat":"warning"}
+
+Compared byte-for-byte (exit status, stdout, stderr) with the reference client
+on one reference server for 34 cases covering files, fstat, changes, annotate,
+print, client -o, change -o, missing-file warnings, usage errors and all
+-ztag/-Mj/-G combinations: 34 matched, 0 differed.
+
+On the current ForceCraft server 31 of 35 cases matched; the four remaining
+cases (plain tagged, JSON warning, tagged JSON warning and marshalled warning
+for a missing print) expose server-side message selection by program name on a
+missing print (code 554768759 warning wording versus 822220069 error wording
+and exit status), not client field or format rendering. The server
+wording/code surface is owned by #740/#741.
