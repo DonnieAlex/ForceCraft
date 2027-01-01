@@ -28,26 +28,29 @@ Targeted and full server tests (release test profile not required):
        exact held read-denied deletion step, and the -q open read-denied
        refusal)
   cargo test --locked -p forcecraft pick::tests
-    -> 4 passed, 0 failed (includes typed hidden/read-denied warning operands)
+    -> 6 passed, 0 failed (includes typed hidden/read-denied warning operands
+       and master's timezone-rendering pick tests)
   cargo test --locked -p forcecraft
-    -> lib 260 passed, 0 failed
-       bin 724 passed, 0 failed, 1 ignored
+    -> lib 265 passed, 0 failed
+       bin 734 passed, 0 failed, 1 ignored
        replication_forward 23 passed, 0 failed
        server_cli 5 passed, 0 failed
-       total 1012 passed, 0 failed, 1 ignored
-  (blind-review follow-up head on current master 0ccab7b, including #744
-   shelf, #741 structured-answer field completion and #743 changelist parity)
+       total 1027 passed, 0 failed, 1 ignored
+  (merged branch head on current master 0d6007f, including #744 shelf, #741
+   structured-answer field completion, #743 changelist parity and #747
+   timezone-aware date rendering)
 
-Server parity after merging current master (0ccab7b):
+Server parity after merging current master (0d6007f):
   P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
   P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
   SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/fc-wt-751/target/release/forcecraft \
   PARITY_TMPDIR=/home/alessio/OpenCodeProjects/p4d/issue-751-work \
   scripts/parity-server.sh --keep --timeout 20
     -> 349 passed, 0 failed, 6 known differences, 355 total (exit 0)
-       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.vHlc5G
-  The active known list matches master's 6 labels: 2 delete, 1 disk revert,
-  2 merge and 1 end label; #751 removes none.
+       kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-751-work/forcecraft-parity-server.3SDBNP
+  The active known list matches master's 6 labels (`delete: files -e`,
+  `delete: edit old`, `disk: revert`, `merge: outdated submit`,
+  `merge: sync`, `end: verify`); #751 removes none.
 
 Authorization parity (local reference client and our client against our
 server, shadowing the reference server behaviour):
@@ -58,7 +61,7 @@ server, shadowing the reference server behaviour):
   The script's three hidden-path print cases now expect the reference wording
   "protected namespace - access denied", action polarity treats a file-level
   permission warning (exit 0) as denied, and the unopened open-only lock case
-  is allowed after the permission-ordering fix; see 1864 for the owner note
+  is allowed after the permission-ordering fix; see 1867 for the owner note
   on those script changes.
 
 Release build:
@@ -71,5 +74,5 @@ Documentation and hygiene checks:
   git diff --check -> clean (no output)
   bash -n scripts/parity-authz.sh -> clean
   ./scripts/check-evidence-index.sh
-    -> evidence-index: ok: 1864 numbered files, contiguous 1..1864, all indexed
-  (protection records renumbered 1861-1864 after merging master)
+    -> evidence-index: ok: 1867 numbered files, contiguous 1..1867, all indexed
+  (protection records renumbered 1864-1867 after merging master 0d6007f)

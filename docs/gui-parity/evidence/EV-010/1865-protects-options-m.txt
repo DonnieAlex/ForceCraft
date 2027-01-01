@@ -60,7 +60,7 @@ validate through the filespec parser.
 - with a spec depot configured: a path whose first component names that
   spec depot and lies under its map gives warning 554768782
   `[%argc% - no|No] file(s) at that revision.` (`//spec/1#1` and
-  `//spec/a/b#1`; historical snapshots are not stored; see 1864), while a
+  `//spec/a/b#1`; historical snapshots are not stored; see 1867), while a
   path in another depot (`//depot/1#1`, `//other/1#1`) reports 822155366
   unintelligible revision specification with the path before #;
 - wildcard path components in a validated spec report 822155275 before depot
@@ -83,4 +83,4 @@ cases above, the multi-path wildcard cases, overlapping-wildcard bounded
 performance, row filtering, spec validation including wildcard/dot and
 non-spec depot forms, numbered wildcard matching, and canonical quoted table
 saving with trailing spaces on kept comments. The full server suite and
-scripts/parity-authz.sh (70/70) passed as recorded in 1863.
+scripts/parity-authz.sh (70/70) passed as recorded in 1866.
