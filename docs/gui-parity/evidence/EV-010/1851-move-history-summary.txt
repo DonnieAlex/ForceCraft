@@ -1,4 +1,4 @@
-EV-010 1847 — Move metadata and history continuity summary (issue #742, 2027-01-01)
+EV-010 1851 — Move metadata and history continuity summary (issue #742, 2027-01-01)
 
 Implemented on branch issue/742-move-history against 1c21c9c.
 
@@ -22,7 +22,7 @@ Changed files
 - docs/gui-parity/evidence/EV-010/1844-move-history-behavior.txt
 - docs/gui-parity/evidence/EV-010/1845-move-history-parity-run.txt
 - docs/gui-parity/evidence/EV-010/1846-move-history-tests-and-checks.txt
-- docs/gui-parity/evidence/EV-010/1847-move-history-summary.txt
+- docs/gui-parity/evidence/EV-010/1851-move-history-summary.txt
 - Orchestrator-owned integration edits in this PR: PARITY.md,
   Server/PARITY.md and scripts/parity-server.known (parity counts and removal
   of the three now-matching move entries).

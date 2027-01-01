@@ -1,4 +1,4 @@
-EV-010 1846 — Move history tests and checks (issue #742, 2027-01-01)
+EV-010 1850 — Move history tests and checks (issue #742, 2027-01-01)
 
 Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-742
 Branch:   issue/742-move-history
@@ -46,7 +46,7 @@ Checks
 - git diff --check
   -> clean (no output)
 - ./scripts/check-evidence-index.sh
-  -> evidence-index: ok: 1847 numbered files, contiguous 1..1847, all indexed
+  -> evidence-index: ok: 1851 numbered files, contiguous 1..1851, all indexed
 
 Every release tag remains a testing-only build not for production or important
 data.
