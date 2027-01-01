@@ -493,6 +493,7 @@ const SERVER_IDENTITY_KEY: &str = "server-identity";
 const TOPOLOGY_REGISTRY_KEY: &str = "topology-registry";
 const FAILOVER_CATCHUP_KEY: &str = "failover-catchup";
 const FAILOVER_TRANSFER_KEY: &str = "failover-transfer";
+const DATASET_ID_KEY: &str = "dataset-id";
 
 fn read_meta_text(conn: &Connection, key: &str) -> io::Result<Option<String>> {
     conn.query_row(
@@ -502,6 +503,34 @@ fn read_meta_text(conn: &Connection, key: &str) -> io::Result<Option<String>> {
     )
     .optional()
     .map_err(io_err)
+}
+
+/// Read the server-wide dataset identifier, if one has been persisted.
+pub fn load_dataset_id(root: &str) -> io::Result<Option<String>> {
+    if !exists(root) {
+        return Ok(None);
+    }
+    let conn = open(root)?;
+    let Some(text) = read_meta_text(&conn, DATASET_ID_KEY)? else {
+        return Ok(None);
+    };
+    let id = text.trim().to_string();
+    if id.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(id))
+    }
+}
+
+/// Store the server-wide dataset identifier in the local metadata table.
+pub fn store_dataset_id(root: &str, id: &str) -> io::Result<()> {
+    let conn = open(root)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, body) VALUES(?1, ?2)",
+        params![DATASET_ID_KEY, id],
+    )
+    .map_err(io_err)?;
+    Ok(())
 }
 
 fn parse_stored_identity(text: &str) -> io::Result<ServerIdentity> {

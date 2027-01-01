@@ -3439,6 +3439,10 @@ struct State {
     protects_seeded: bool,
     #[serde(default)]
     config: DirtyMap<String, String>,
+    /// Identifier for this server database, stable across restarts and
+    /// reported by `configure show`.
+    #[serde(default)]
+    dataset_id: String,
     #[serde(default)]
     tickets: DirtyMap<String, String>,
     // Retained only for on-disk state compatibility. Authentication derives the
@@ -4780,6 +4784,22 @@ fn hex_bytes(data: &[u8]) -> String {
 
 fn random_hex(len: usize) -> Result<String, RandomError> {
     Ok(hex_bytes(&random_bytes(len)?))
+}
+
+/// A random identifier for this server database, in the reference layout.
+fn new_dataset_id() -> String {
+    let mut bytes = random_bytes(16).unwrap_or_else(|_| vec![0u8; 16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = hex_bytes(&bytes).to_ascii_uppercase();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 const PASSWORD_ITERATIONS: u32 = 120_000;
@@ -7107,7 +7127,7 @@ fn default_state() -> State {
     counters.insert("maxCommitChange".to_string(), "0".to_string());
     // Server-internal counters exposed by the reference server.
     counters.insert("graphDepotRefcountState".to_string(), "0".to_string());
-    counters.insert("upgrade".to_string(), "58".to_string());
+    counters.insert("upgrade".to_string(), "61".to_string());
     State {
         clients: DirtyMap::new(),
         files: DirtyMap::new(),
@@ -7133,6 +7153,7 @@ fn default_state() -> State {
         protects: String::new(),
         protects_seeded: false,
         config: DirtyMap::new(),
+        dataset_id: new_dataset_id(),
         tickets: DirtyMap::new(),
         ticket_checks: DirtyMap::new(),
         ticket_expiry: DirtyMap::new(),
@@ -9228,6 +9249,30 @@ fn normalize_legacy_opens(st: &mut State) -> usize {
 }
 
 fn load_state(root: &str) -> State {
+    let mut state = load_state_inner(root);
+    let stored = metadata::load_dataset_id(root).ok().flatten();
+    if let Some(id) = stored.as_ref().filter(|id| !id.is_empty()) {
+        state.dataset_id = id.clone();
+    } else if state.dataset_id.is_empty() {
+        state.dataset_id = new_dataset_id();
+    }
+    if stored.as_deref() != Some(state.dataset_id.as_str()) {
+        // Keep the identifier with the other local metadata so a fresh root
+        // that only served reads still returns the same value after restart.
+        let _ = metadata::store_dataset_id(root, &state.dataset_id);
+    }
+    if state
+        .counters
+        .get("upgrade")
+        .map(|value| value == "58")
+        .unwrap_or(true)
+    {
+        state.counters.insert("upgrade".to_string(), "61".to_string());
+    }
+    state
+}
+
+fn load_state_inner(root: &str) -> State {
     let metadata_present = metadata::exists(root);
     // An existing SQLite store is authoritative. Falling back to a stale JSON
     // snapshot after a transient read failure can roll back authenticated
@@ -24372,10 +24417,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             Some(v) => {
                                 let val = {
                                     let st = state.read_ok();
-                                    st.config.get(v).cloned()
+                                    configure_setting_value(&st, v)
                                 };
                                 if let Some(val) = val {
-                                    lines.push(format!("{}={}", v, val));
+                                    lines.push(configure_setting_line(v, &val, false));
                                 }
                             }
                             None => {
@@ -24402,6 +24447,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     .filter(|value| !value.is_empty())
                                     .unwrap_or_else(|| format!("{}/log", root));
                                 lines.push(format!("P4LOG={} (-L)", log));
+                                let st = state.read_ok();
+                                let security = configure_setting_value(&st, "security")
+                                    .unwrap_or_else(|| "0".to_string());
+                                lines.push(configure_setting_line("security", &security, true));
+                                lines.push(configure_setting_line(
+                                    "dataset.id",
+                                    &st.dataset_id,
+                                    true,
+                                ));
                                 if debug_value.trim().is_empty() {
                                     lines.push("server: 1 (P4DEBUG)".to_string());
                                 } else {
@@ -24411,11 +24465,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         }
                                     }
                                 }
-                                let cfg = { state.read_ok().config.clone() };
-                                let mut keys: Vec<_> = cfg.keys().cloned().collect();
-                                keys.sort();
+                                let mut keys: BTreeSet<String> = st.config.keys().cloned().collect();
+                                keys.remove("security");
+                                keys.remove("dataset.id");
+                                keys.insert("dm.user.noautocreate".to_string());
                                 for k in keys {
-                                    lines.push(format!("{}={} (configure)", k, cfg[&k]));
+                                    if let Some(value) = configure_setting_value(&st, &k) {
+                                        lines.push(configure_setting_line(&k, &value, true));
+                                    }
                                 }
                             }
                         }
@@ -39196,6 +39253,12 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &s
          \n\
          MaxMemory:\tunset\n\
          \n\
+         MaxCost:\tunset\n\
+         \n\
+         CostThreshold:\tunset\n\
+         \n\
+         MaxCommands:\tunset\n\
+         \n\
          Timeout:\t43200\n\
          \n\
          IdleTimeout:\tunset\n\
@@ -39215,18 +39278,111 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &s
     send_spec(stream, &data)
 }
 
+/// Format one configured value the way `configure show` renders it. Dynamic
+/// server settings use colon syntax in the full listing; ordinary configured
+/// variables use `name=value`.
+fn configure_setting_line(key: &str, value: &str, full_listing: bool) -> String {
+    if key.starts_with("dm.") {
+        if full_listing {
+            format!("{}: {} (configure)", key, value)
+        } else {
+            format!("{}:{} (configure)", key, value)
+        }
+    } else {
+        format!("{}={} (configure)", key, value)
+    }
+}
+
+/// Value shown for one configured setting, including the built-in defaults
+/// the current server exposes.
+fn configure_setting_value(st: &State, key: &str) -> Option<String> {
+    match key {
+        "security" => Some(
+            st.config
+                .get("security")
+                .cloned()
+                .unwrap_or_else(|| "0".to_string()),
+        ),
+        "dataset.id" => Some(st.dataset_id.clone()),
+        "dm.user.noautocreate" => Some(
+            st.config
+                .get("dm.user.noautocreate")
+                .cloned()
+                .unwrap_or_else(|| "0".to_string()),
+        ),
+        _ => st.config.get(key).cloned(),
+    }
+}
+
+/// The server's current depot statistics counter value.
+fn depot_stats_value(st: &State) -> String {
+    let mut revisions: u64 = 0;
+    let mut files: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut deleted: u64 = 0;
+    for record in st.files.values() {
+        files += 1;
+        if record.head_action == "delete" {
+            deleted += 1;
+        }
+        if record.revisions.is_empty() {
+            revisions += record.head_rev as u64;
+            bytes += if record.content_size > 0 {
+                record.content_size
+            } else {
+                record.content.len() as u64
+            };
+        } else {
+            for revision in &record.revisions {
+                revisions += 1;
+                bytes += if revision.content_size > 0 {
+                    revision.content_size
+                } else {
+                    revision.content.len() as u64
+                };
+            }
+        }
+    }
+    let total_changes = st.changes.len() as u64;
+    let submitted = st
+        .changes
+        .values()
+        .filter(|change| change.status.is_empty() || change.status == "submitted")
+        .count() as u64;
+    let mut times: Vec<(u32, i64)> = st
+        .changes
+        .iter()
+        .map(|(number, change)| (*number, change.time))
+        .collect();
+    times.sort();
+    let (first_number, first_time) = times.first().copied().unwrap_or((0, 0));
+    let (last_number, last_time) = times.last().copied().unwrap_or((0, 0));
+    let users = st.users.len() as u64;
+    let head = format!(
+        "revs({revisions}R/{files}F/{bytes}B/{deleted}D/0C/0U); \
+         changes({total_changes}T/{submitted}C/{last_number}:{last_time}L/\
+         {last_number}:{last_time}LC/{first_number}:{first_time}F/0:0FC); \
+         users({users}); lastCalculated({})",
+        unix_now()
+    );
+    let digest = sha256_hex(head.as_bytes());
+    format!("{head};#{digest}")
+}
+
 fn send_counters(stream: &mut impl Write, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
-    let mut counters: Vec<(String, String)> = {
-        state
-            .read()
-            .unwrap()
+    let mut counters: BTreeMap<String, String> = {
+        let st = state.read_ok();
+        let mut counters: BTreeMap<String, String> = st
             .counters
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+            .collect();
+        counters.insert("security".to_string(), configured_security(&st).to_string());
+        counters.insert("depotStats".to_string(), depot_stats_value(&st));
+        counters.insert("upgrade".to_string(), "61".to_string());
+        counters
     };
-    counters.sort();
-    for (name, value) in counters {
+    for (name, value) in std::mem::take(&mut counters) {
         send_message_line(
             stream,
             "301996240",
@@ -53464,6 +53620,338 @@ mod parity_tests {
         let report = opened_report(&opened, &clients, "ws2", "bob", "//depot/a.txt");
         assert!(!report.our_lock);
         assert_eq!(report.other_open, 0);
+    }
+}
+
+#[cfg(test)]
+mod server_2026_surface_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-2026-surface-{tag}-{}",
+            random_hex(8).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message.put("func", func).put("user", user).put("client", client);
+        message
+    }
+
+    fn with_args(func: &str, args: &[&str]) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn run(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            None,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn text_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-OutputText"))
+            .filter_map(|frame| frame.get_str("data"))
+            .collect()
+    }
+
+    fn spec_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OutputData"))
+            .and_then(|frame| frame.get_str("data"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn rendered_messages(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter(|frame| frame.func() == Some("client-Message"))
+            .filter_map(|frame| {
+                let mut text = frame.get_str("fmt0")?.to_string();
+                for (key, value) in &frame.fields {
+                    if key.is_empty() || key.starts_with(b"+") {
+                        continue;
+                    }
+                    let name = String::from_utf8_lossy(key);
+                    let value = String::from_utf8_lossy(value);
+                    text = text.replace(&format!("%{name}%"), &value);
+                }
+                Some(text)
+            })
+            .collect()
+    }
+
+    fn seed_file(state: &Arc<RwLock<State>>, depot: &str, body: &[u8], revs: u32) {
+        let now = unix_now();
+        let revisions = (1..=revs)
+            .map(|rev| Revision {
+                rev,
+                action: if rev == 1 { "add" } else { "edit" }.to_string(),
+                change: rev,
+                time: now,
+                content: body.to_vec(),
+                content_id: String::new(),
+                content_size: body.len() as u64,
+                content_digest: md5_hex(body),
+            })
+            .collect();
+        state.write_ok().files.insert(
+            depot.to_string(),
+            FileRecord {
+                head_rev: revs,
+                head_action: if revs == 1 { "add" } else { "edit" }.to_string(),
+                head_type: "text".to_string(),
+                head_time: now,
+                head_change: revs,
+                head_mod_time: now,
+                client_file: String::new(),
+                content: body.to_vec(),
+                content_id: String::new(),
+                content_size: body.len() as u64,
+                content_digest: md5_hex(body),
+                revisions,
+                history_lazy: false,
+            },
+        );
+    }
+
+    fn add_change(state: &Arc<RwLock<State>>, number: u32, time: i64) {
+        state.write_ok().changes.insert(
+            number,
+            ChangeRecord {
+                number,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time,
+                description: format!("change {number}"),
+                files: vec!["//depot/a.txt".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+    }
+
+    #[test]
+    fn counters_emit_the_2026_records_in_reference_order() {
+        let root = scratch("counters");
+        let state = Arc::new(RwLock::new(default_state()));
+        seed_file(&state, "//depot/a.txt", b"one\n", 2);
+        seed_file(&state, "//depot/b.txt", b"two\n", 1);
+        add_change(&state, 1, 1700000000);
+        add_change(&state, 2, 1700000001);
+        {
+            let mut st = state.write_ok();
+            st.counters.insert("change".to_string(), "2".to_string());
+            st.counters.insert("maxCommitChange".to_string(), "2".to_string());
+            st.users.insert("alice".to_string(), "alice@example.invalid".to_string());
+        }
+
+        let frames = run(&root, &state, &[with_args("user-counters", &[])]);
+        let lines = rendered_messages(&frames);
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line.split(" = ").next().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "change",
+                "depotStats",
+                "graphDepotRefcountState",
+                "maxCommitChange",
+                "security",
+                "upgrade",
+            ],
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|line| line == "security = 0"), "{lines:#?}");
+        assert!(lines.iter().any(|line| line == "upgrade = 61"), "{lines:#?}");
+        let stats = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("depotStats = "))
+            .unwrap_or_else(|| panic!("no depotStats line: {lines:#?}"));
+        assert!(stats.starts_with("revs(3R/2F/12B/"), "{stats}");
+        assert!(stats.contains("; changes(2T/2C/"), "{stats}");
+        assert!(stats.contains("; users(1); lastCalculated("), "{stats}");
+        assert!(stats.contains(";#"), "digest record missing: {stats}");
+        assert!(!stats.contains("alice@example.invalid"), "{stats}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configure_show_emits_the_2026_keys_in_reference_layout() {
+        let root = scratch("configure");
+        let state = Arc::new(RwLock::new(default_state()));
+
+        let frames = run(&root, &state, &[with_args("user-configure", &["show"])]);
+        let output = text_output(&frames);
+        let lines: Vec<&str> = output.lines().collect();
+
+        assert_eq!(lines.len() >= 7, true, "{output}");
+        assert!(lines[0].starts_with("P4ROOT=") && lines[0].ends_with(" (-r)"), "{output}");
+        assert!(lines[1].starts_with("P4PORT=") && lines[1].ends_with(" (-p)"), "{output}");
+        assert!(lines[2].starts_with("P4JOURNAL=") && lines[2].ends_with(" (-J)"), "{output}");
+        assert!(lines[3].starts_with("P4LOG=") && lines[3].ends_with(" (-L)"), "{output}");
+
+        let position = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| *line == needle)
+                .unwrap_or_else(|| panic!("missing {needle:?}: {output}"))
+        };
+        let security = position("security=0 (configure)");
+        let dataset_index = lines
+            .iter()
+            .position(|line| line.starts_with("dataset.id=") && line.ends_with(" (configure)"))
+            .unwrap_or_else(|| panic!("missing dataset.id: {output}"));
+        let dataset = lines[dataset_index]
+            .strip_prefix("dataset.id=")
+            .and_then(|rest| rest.strip_suffix(" (configure)"))
+            .unwrap();
+        assert_eq!(dataset.len(), 36, "{dataset}");
+        assert!(dataset.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "{dataset}");
+        assert_eq!(dataset.matches('-').count(), 4, "{dataset}");
+        let debug = position("server: 1 (P4DEBUG)");
+        let noautocreate = position("dm.user.noautocreate: 0 (configure)");
+        assert!(
+            security < dataset_index && dataset_index < debug && debug < noautocreate,
+            "{output}"
+        );
+
+        // The identifier is stable for the state and survives a reload.
+        let again = text_output(&run(&root, &state, &[with_args("user-configure", &["show"])]));
+        assert!(again.contains(&format!("dataset.id={dataset} (configure)")), "{again}");
+        let root_s = root.to_string_lossy().into_owned();
+        {
+            let mut st = state.write_ok();
+            metadata::save(&root_s, &mut st).unwrap();
+        }
+        let loaded = load_state(&root_s);
+        assert_eq!(loaded.dataset_id, dataset);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dataset_id_survives_a_restart_without_a_saved_state_row() {
+        let root = scratch("dataset-id");
+        let root_s = root.to_string_lossy().into_owned();
+        let first = load_state(&root_s);
+        let second = load_state(&root_s);
+        assert!(!first.dataset_id.is_empty());
+        assert_eq!(first.dataset_id, second.dataset_id);
+        assert_eq!(
+            metadata::load_dataset_id(&root_s).unwrap().as_deref(),
+            Some(first.dataset_id.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_spec_includes_the_2026_limit_fields_before_timeout() {
+        let root = scratch("group");
+        let state = Arc::new(RwLock::new(default_state()));
+        let frames = run(&root, &state, &[with_args("user-group", &["-o", "parity-group"])]);
+        let spec = spec_output(&frames);
+        assert!(
+            spec.contains(
+                "MaxMemory:\tunset\n\nMaxCost:\tunset\n\nCostThreshold:\tunset\n\nMaxCommands:\tunset\n\nTimeout:\t43200\n"
+            ),
+            "{spec}"
+        );
+        let cost = spec.find("MaxCost:\tunset").unwrap();
+        let threshold = spec.find("CostThreshold:\tunset").unwrap();
+        let commands = spec.find("MaxCommands:\tunset").unwrap();
+        let timeout = spec.find("Timeout:\t43200").unwrap();
+        assert!(cost < threshold && threshold < commands && commands < timeout, "{spec}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
