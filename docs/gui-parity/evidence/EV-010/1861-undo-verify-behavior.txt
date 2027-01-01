@@ -1,0 +1,103 @@
+EV-010 1861 — Undo first revision and verification behaviour (issue #745, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #745
+Type:         behavior
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160, observed from the outside only; ForceCraft working
+              build of branch issue/745-undo-verify based on master 0ccab7b.
+
+Undo of a first revision with a newer head
+-------------------------------------------
+Reference probe: a file with #1 add and #2 edit is opened for delete at #1
+by `undo path#1`: the workspace copy is removed, `have` reports #1, `fstat`
+shows headRev 2 / haveRev 1 / action delete, and a plain `submit` appends
+`delete path#3` without asking for a resolve. `changes` reports only the old
+and the new submitted changes; `resolve -n` reports no files, `have` drops
+the path after submit, and `verify -q` stays silent with exit 0.
+
+Before: submit treated an open delete whose workspace had an older revision
+as outdated, so it printed `must resolve path#2`, created a resolve record,
+moved the open delete into a new pending change and left that state behind
+after the refused submit. Undo of a first revision with newer history could
+therefore not be submitted without an unrelated resolve step.
+
+After: an open delete is not checked for newer content when submitting; only
+edit, integrate and move/delete opens require a resolve. Undo of a first
+revision (and of a first change containing still-live files, including files
+edited later) opens the deletes at the undone revision, removes the workspace
+copies as a client would, submits cleanly with a plain `submit`, and leaves
+no resolve, credit, have, open or pending-change state. Existing integration
+credits (for example a file branched in the first change) are preserved
+unchanged, matching the reference, and `changes` shows the new submitted
+change followed by the earlier changes with no pending marker.
+
+Undo changelist state and workspace
+-----------------------------------
+Reference probes observed that undoing a whole first change (`@=1`) opens
+every still-live file at its #1 revision for delete, reports each revision
+in the workspace have row, removes the workspace copies, submits the delete
+revisions, and keeps the change listing consistent. The server state after
+that sequence contains no open records, no resolve records, no new credits
+and no have rows for the deleted files.
+
+Before: the same sequence with a file edited after the first change refused
+the submit with a merge demand and left a resolve record plus a pending
+change behind. The first revision of a file open for delete also retained
+the outdated-revision path in `outdated_for_submit`.
+
+After: first-change undo and submit complete without dangling resolve,
+integration, have or open state; `changes -s pending` is empty after submit
+and `resolve -n` reports no files. The documented #172 residual remains:
+an addition that is already gone again still counts as up-to-date rather
+than opening another delete revision; the reference opens a redundant
+delete there.
+
+Verify command surface
+----------------------
+Reference probes for `verify` observed:
+- `verify //...` lists every non-delete revision newest first in depot path
+  order: `//depot/file#rev - action change N (type) MD5`. Delete revisions
+  are skipped. Client paths resolve through the workspace view.
+- `verify -q //...` prints nothing and exits 0; missing paths still print
+  `path - no such file(s).` on stderr and exit 0. A file selection containing
+  only delete revisions prints `path - file(s) already have digests.` on
+  stderr and exits 0.
+- `-m N` limits revisions per operand (0 is unlimited), `-s`, `-v`, `-z` and
+  `-R` print the normal rows, `-u` prints
+  `path - file(s) already have digests.` on stderr, `--only BAD` and
+  `--only MISSING` filter to error rows, and `-X` skips +X types.
+- Revision selectors follow the existing filespec rules: `#2` means up to
+  #2, `@=change` selects that change, `#1,#2` selects the range, `#none` and
+  `#0` report `path - no revision(s) below that revision.`. Invalid revision
+  or changelist/date tokens use the existing invalid-spec errors and exit 1.
+- Usage errors print the reference usage line followed by
+  `Missing/wrong number of arguments.`, `Invalid option: -Q.`,
+  `Option: -m needs a non-negative integer argument.`,
+  `Option: --only needs argument.`, or the usage alone for conflicting flag
+  combinations, all on stderr with exit 1. `-t` on a commit server prints
+  `Verify -t only allowed on replica servers.` and exits 1.
+
+Before: the handler took its first argument as a single depot path, so
+`-q` and every option were reported as missing paths (`//depot/-q - no such
+file(s).`, exit 1), `//...` was not expanded, only the head revision was
+reported, missing paths exited 1 instead of 0, and usage had no reference
+form.
+
+After: options are parsed before operands; patterns and revision selections
+use the shared filespec matcher; all non-delete revisions are checked and
+reported with uppercase MD5 digests; quiet and error-only filters hide good
+rows while warnings and usage errors keep the reference stream and exit
+status. Missing bodies or digest mismatches end the row with `MISSING!` or
+`BAD!`. `verify` is classified read-only so the handler does not rewrite the
+state snapshot.
+
+Remaining verification depth outside this issue: `-Z` accepts the flag and
+prints the normal revision rows rather than the reference storage-table
+format; `-S` verifies a selected shelf's stored entries in the normal row
+shape, and `-A`/`-U` report the no-archive/no-unloaded summary without a
+separate archive or unload verification pass. These depths were not needed
+by the parity case and are recorded here as residual boundaries.
+
+Every release tag remains a testing-only build not for production or
+important data.

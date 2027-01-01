@@ -24736,47 +24736,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
-                let arg = first_arg(&msg);
-                let depot = depot_path(&arg);
-                let readable = {
-                    let st = state.write_ok();
-                    has_read_access(&st, &user, &depot)
-                };
-                if !readable {
-                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
-                let rec = { state.write_ok().files.get(&depot).cloned() };
-                if let Some(rec) = rec {
-                    let rev = format!("#{}", rec.head_rev);
-                    let change = format!("change {}", rec.head_change);
-                    let (size, digest) = stored_size_digest(
-                        &rec.content,
-                        rec.content_size,
-                        &rec.content_digest,
-                    );
-                    let size = size.to_string();
-                    send_message_line(
-                        &mut stream,
-                        "385882474",
-                        "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
-                        &[
-                            ("depotFile", &depot),
-                            ("depotRev", &rev),
-                            ("action", &rec.head_action),
-                            ("change", &change),
-                            ("type", &rec.head_type),
-                            ("digest", &digest),
-                            ("fileSize", &size),
-                            ("expectedDigest", &digest),
-                            ("expectedFileSize", &size),
-                            ("status", ""),
-                        ],
-                    )?;
-                } else {
-                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
-                }
+                let args: Vec<String> =
+                    msg.args().iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+                verify_command(&mut stream, state, root, (&client, &user, &cwd), &args)?;
                 send_release(&mut stream)?;
             }
 
@@ -30394,7 +30356,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "dm-TookFile" => true,
         "user-info" | "user-discover" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
         | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
-        | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes"
+        | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes" | "user-verify"
         | "user-changelists" | "user-describe" | "user-diff" | "user-diff2"
         | "user-clients" | "user-depots" | "user-labels" | "user-branches"
         | "user-streams" | "user-jobs" | "user-fixes" | "user-users" | "user-groups"
@@ -32053,7 +32015,10 @@ fn outdated_for_submit(
             let head = stored_get(&st.files, depot)?;
             let had = st.have_rev.get(&have_key(client, depot)).copied();
             let adds = matches!(file.action.as_str(), "add" | "branch" | "move/add");
-            let changes = matches!(file.action.as_str(), "edit" | "integrate" | "delete" | "move/delete");
+            // A deletion needs no merge with newer revisions: the workspace
+            // content is never read, and the reference submits it directly.
+            // A move/delete still checks its source against the newer head.
+            let changes = matches!(file.action.as_str(), "edit" | "integrate" | "move/delete");
             let old = match had {
                 Some(had) => (adds || changes) && had < head.head_rev,
                 None => adds,
@@ -34657,6 +34622,479 @@ fn send_depots(
         )?;
     }
     send_release(stream)
+}
+
+const VERIFY_USAGE: &str = "Usage: verify [ -m maxRevs ] [ -q -s --compressed 0|1 ] [ [ -q -Z ] | [ -t --only BAD|MISSING -r -z ] | [ -u | -v | -z | --only BAD|MISSING ] ] | [ -R ] [ -X ] [ -U | -S | -A ] [ -b batch ] files...";
+
+#[derive(Default)]
+struct VerifyOptions {
+    /// `-m`: 0 means no limit, as with the reference.
+    max: usize,
+    quiet: bool,
+    size: bool,
+    compressed: u32,
+    storage: bool,
+    replica: bool,
+    only: Option<String>,
+    repair: bool,
+    skip_exclusive: bool,
+    unload: bool,
+    shelf: bool,
+    archive: bool,
+    update_missing: bool,
+    update_all: bool,
+    avoid_duplicate: bool,
+    batch: usize,
+}
+
+enum VerifyArgError {
+    UsageOnly,
+    UsageThenMissing,
+    InvalidOption(String),
+    OptionNeedsInteger(&'static str),
+    OptionNeedsArgument(&'static str),
+}
+
+fn verify_parse_integer(value: Option<&str>) -> Option<usize> {
+    let text = value?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn verify_options(args: &[String]) -> Result<(VerifyOptions, Vec<String>), VerifyArgError> {
+    let mut options = VerifyOptions::default();
+    let mut operands = Vec::new();
+    let mut at = 0;
+    while at < args.len() {
+        let arg = &args[at];
+        at += 1;
+        if arg == "--" {
+            operands.extend(args[at..].iter().cloned());
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            let mut take_value = |inline: Option<String>| -> Option<String> {
+                if inline.is_some() {
+                    return inline;
+                }
+                if at < args.len() {
+                    let value = args[at].clone();
+                    at += 1;
+                    Some(value)
+                } else {
+                    None
+                }
+            };
+            match name {
+                "compressed" => {
+                    let value = take_value(inline);
+                    let Some(number) = verify_parse_integer(value.as_deref()) else {
+                        return Err(VerifyArgError::OptionNeedsInteger("--compressed"));
+                    };
+                    options.compressed = number as u32;
+                }
+                "only" => {
+                    let value = take_value(inline);
+                    match value.as_deref() {
+                        Some("BAD") => options.only = Some("BAD!".to_string()),
+                        Some("MISSING") => options.only = Some("MISSING!".to_string()),
+                        None => return Err(VerifyArgError::OptionNeedsArgument("--only")),
+                        Some(_) => {
+                            return Err(if at >= args.len() {
+                                VerifyArgError::UsageThenMissing
+                            } else {
+                                VerifyArgError::UsageOnly
+                            });
+                        }
+                    }
+                }
+                _ => return Err(VerifyArgError::InvalidOption(format!("--{name}"))),
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                let flag = chars[index];
+                index += 1;
+                match flag {
+                    'm' | 'b' => {
+                        let attached: String = chars[index..].iter().collect();
+                        index = chars.len();
+                        let value = if !attached.is_empty() {
+                            Some(attached)
+                        } else if at < args.len() {
+                            let value = args[at].clone();
+                            at += 1;
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        let Some(number) = verify_parse_integer(value.as_deref()) else {
+                            return Err(VerifyArgError::OptionNeedsInteger(if flag == 'm' { "-m" } else { "-b" }));
+                        };
+                        if flag == 'm' {
+                            options.max = number;
+                        } else {
+                            options.batch = number;
+                        }
+                    }
+                    'q' => options.quiet = true,
+                    's' => options.size = true,
+                    'z' => options.avoid_duplicate = true,
+                    'r' => {}
+                    'u' => options.update_missing = true,
+                    'v' => options.update_all = true,
+                    't' => options.replica = true,
+                    'R' => options.repair = true,
+                    'X' => options.skip_exclusive = true,
+                    'U' => options.unload = true,
+                    'S' => options.shelf = true,
+                    'A' => options.archive = true,
+                    'Z' => options.storage = true,
+                    other => return Err(VerifyArgError::InvalidOption(format!("-{other}"))),
+                }
+            }
+            continue;
+        }
+        operands.push(arg.clone());
+    }
+    let conflict = (options.update_missing && options.update_all)
+        || (options.avoid_duplicate && (options.update_missing || options.update_all))
+        || (options.replica && (options.update_all || options.storage || options.update_missing))
+        || (options.storage
+            && (options.update_missing
+                || options.update_all
+                || options.replica
+                || options.avoid_duplicate
+                || options.size
+                || options.repair
+                || options.skip_exclusive
+                || options.unload
+                || options.shelf
+                || options.archive
+                || options.only.is_some()))
+        || (options.only.is_some() && (options.update_missing || options.update_all || options.storage));
+    if conflict {
+        return Err(VerifyArgError::UsageOnly);
+    }
+    Ok((options, operands))
+}
+
+fn verify_send_error(stream: &mut impl Write, error: VerifyArgError) -> std::io::Result<()> {
+    match error {
+        VerifyArgError::UsageOnly => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])
+        }
+        VerifyArgError::UsageThenMissing => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(stream, "805372935", "Missing/wrong number of arguments.", &[])
+        }
+        VerifyArgError::InvalidOption(option) => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(
+                stream,
+                "822150148",
+                "Invalid option: %option%.",
+                &[("option", &option)],
+            )
+        }
+        VerifyArgError::OptionNeedsInteger(option) => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(
+                stream,
+                "822150149",
+                "Option: %option% needs a non-negative integer argument.",
+                &[("option", option)],
+            )
+        }
+        VerifyArgError::OptionNeedsArgument(option) => {
+            send_message_line(stream, "805379416", VERIFY_USAGE, &[])?;
+            send_message_line(
+                stream,
+                "822150149",
+                "Option: %option% needs argument.",
+                &[("option", option)],
+            )
+        }
+    }
+}
+
+/// The digest, size and status (`""`, `BAD!` or `MISSING!`) of one revision.
+fn verify_revision_digest(root: &str, file: &FileRecord, rev: u32) -> (String, u64, &'static str) {
+    let expected = content_digest_at_revision(file, rev).unwrap_or_default().to_string();
+    let Some(body) = content_ref_at_revision(file, rev) else {
+        return (expected, 0, "MISSING!");
+    };
+    let size = if !body.content.is_empty() {
+        body.content.len() as u64
+    } else {
+        body.content_size
+    };
+    let computed = if !body.content.is_empty() {
+        Some(md5_hex(&body.content))
+    } else if !body.content_id.is_empty() {
+        read_blob(root, &body.content_id).ok().map(|data| md5_hex(&data))
+    } else if body.content_size == 0 {
+        Some(md5_hex(b""))
+    } else {
+        None
+    };
+    match computed {
+        None => (expected, size, "MISSING!"),
+        Some(digest) => {
+            let bad = !expected.is_empty() && !expected.eq_ignore_ascii_case(&digest);
+            let shown = if expected.is_empty() { digest } else { expected };
+            (shown, size, if bad { "BAD!" } else { "" })
+        }
+    }
+}
+
+struct VerifyRow {
+    depot: String,
+    rev: u32,
+    action: String,
+    change: u32,
+    kind: String,
+    digest: String,
+    size: u64,
+    status: &'static str,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    options: &VerifyOptions,
+    typed: &str,
+) -> std::io::Result<()> {
+    let pick = match pick::Pick::parse(&state.read_ok(), client, cwd, typed) {
+        Ok(pick) => pick,
+        Err(refusal) => return pick::refuse(stream, &refusal),
+    };
+    if options.unload {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no such unloaded client(s), label(s), or task stream(s).",
+            &[("pattern", typed)],
+        );
+    }
+    if options.archive {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
+    }
+    if options.shelf {
+        return verify_shelf_operand(stream, state, root, user, cwd, options, typed);
+    }
+    pick.load(state, root, true);
+    let (rows, matched_files, had_revisions, live_revisions) = {
+        let st = state.read_ok();
+        let files = pick.files(&st);
+        let mut matched_files = false;
+        let mut had_revisions = false;
+        let mut live_revisions = false;
+        let mut rows = Vec::new();
+        let mut left = if options.max == 0 { usize::MAX } else { options.max };
+        for (depot, file) in files {
+            if !has_read_access(&st, user, depot) {
+                continue;
+            }
+            matched_files = true;
+            let revisions = pick.revisions(&st, depot, file, true);
+            if !revisions.is_empty() {
+                had_revisions = true;
+            }
+            let kind = if file.head_type.is_empty() { "text".to_string() } else { file.head_type.clone() };
+            for (rev, action, change) in revisions {
+                if deletes_file(action) {
+                    continue;
+                }
+                live_revisions = true;
+                if options.skip_exclusive && kind.contains("+X") {
+                    continue;
+                }
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                let (digest, size, status) = verify_revision_digest(root, file, rev);
+                let keep = match &options.only {
+                    Some(only) => status == only,
+                    None => !options.quiet || !status.is_empty(),
+                };
+                if keep {
+                    rows.push(VerifyRow {
+                        depot: depot.clone(),
+                        rev,
+                        action: action.to_string(),
+                        change,
+                        kind: kind.clone(),
+                        digest,
+                        size,
+                        status,
+                    });
+                }
+            }
+        }
+        (rows, matched_files, had_revisions, live_revisions)
+    };
+    if !matched_files || !had_revisions {
+        let text = if pick.none() {
+            "%path% - no revision(s) below that revision."
+        } else {
+            "%path% - no such file(s)."
+        };
+        return send_message_line(stream, "554768759", text, &[("path", typed)]);
+    }
+    if !live_revisions {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
+    }
+    if options.update_missing {
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
+    }
+    for row in rows {
+        let rev = format!("#{}", row.rev);
+        let change = format!("change {}", row.change);
+        let size = row.size.to_string();
+        send_message_line(
+            stream,
+            "385882474",
+            "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
+            &[
+                ("depotFile", &row.depot),
+                ("depotRev", &rev),
+                ("action", &row.action),
+                ("change", &change),
+                ("type", &row.kind),
+                ("digest", &row.digest),
+                ("fileSize", &size),
+                ("expectedDigest", &row.digest),
+                ("expectedFileSize", &size),
+                ("status", row.status),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Verify shelved revisions named by `@=change` selectors.
+fn verify_shelf_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    cwd: &str,
+    options: &VerifyOptions,
+    typed: &str,
+) -> std::io::Result<()> {
+    let selection = select_shelf(state, user, cwd, typed);
+    let ShelfSelection::Matched(change, files) = selection else {
+        let text = match selection {
+            ShelfSelection::NotInView => "%path% - file(s) not in client view.",
+            ShelfSelection::EmptyShelf => "%path% - no file(s) at that changelist number.",
+            _ => "%path% - no such file(s).",
+        };
+        return send_message_line(stream, "554768759", text, &[("path", typed)]);
+    };
+    let mut left = if options.max == 0 { usize::MAX } else { options.max };
+    for file in files {
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        let kind = if file.file_type.is_empty() { "text".to_string() } else { file.file_type.clone() };
+        let (digest, size, status) = {
+            let digest = if !file.content.is_empty() {
+                md5_hex(&file.content)
+            } else if !file.content_id.is_empty() {
+                read_blob(root, &file.content_id).map(|data| md5_hex(&data)).unwrap_or_else(|_| file.content_digest.clone())
+            } else if file.content_size == 0 {
+                md5_hex(b"")
+            } else {
+                file.content_digest.clone()
+            };
+            let expected = file.content_digest.clone();
+            let bad = !expected.is_empty() && !expected.eq_ignore_ascii_case(&digest);
+            let size = if !file.content.is_empty() { file.content.len() as u64 } else { file.content_size };
+            (if expected.is_empty() { digest } else { expected }, size, if bad { "BAD!" } else { "" })
+        };
+        if let Some(only) = &options.only {
+            if status != only {
+                continue;
+            }
+        } else if options.quiet && status.is_empty() {
+            continue;
+        }
+        let rev = format!("#{}", file.base_rev + 1);
+        let change_text = format!("change {}", change);
+        let size = size.to_string();
+        send_message_line(
+            stream,
+            "385882474",
+            "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
+            &[
+                ("depotFile", &file.depot_file),
+                ("depotRev", &rev),
+                ("action", &file.action),
+                ("change", &change_text),
+                ("type", &kind),
+                ("digest", &digest),
+                ("fileSize", &size),
+                ("expectedDigest", &digest),
+                ("expectedFileSize", &size),
+                ("status", status),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_command(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    (client, user, cwd): (&str, &str, &str),
+    args: &[String],
+) -> std::io::Result<()> {
+    let (options, operands) = match verify_options(args) {
+        Ok(value) => value,
+        Err(error) => return verify_send_error(stream, error),
+    };
+    if operands.is_empty() {
+        return verify_send_error(stream, VerifyArgError::UsageThenMissing);
+    }
+    if options.replica {
+        return send_message_line(stream, "805379477", "Verify -t only allowed on replica servers.", &[]);
+    }
+    ensure_snapshot_files(state, root);
+    for typed in operands {
+        verify_operand(stream, state, root, (client, user, cwd), &options, &typed)?;
+    }
+    Ok(())
 }
 
 /// The first positional argument of a command, as text.
@@ -40498,15 +40936,6 @@ fn local_for(cwd: &str, arg: &str) -> String {
     plain.unwrap_or(path)
 }
 
-/// Normalize a file argument to a depot path.
-fn depot_path(file: &str) -> String {
-    if file.starts_with("//") {
-        file.to_string()
-    } else {
-        format!("//depot/{}", basename(file))
-    }
-}
-
 /// Apply the group attribute returned by a successful directory bind.
 ///
 /// The existing group model stores members as a flat user list, so a mapped
@@ -44448,7 +44877,7 @@ mod stream_creation_tests {
         for (action, had, head, head_action, goes) in [
             ("edit", Some(1), 1, "add", true),
             ("edit", Some(1), 2, "edit", false),
-            ("delete", Some(1), 2, "edit", false),
+            ("delete", Some(1), 2, "edit", true),
             ("add", None, 1, "add", false),
             ("add", None, 2, "delete", true),
             ("add", Some(1), 2, "delete", true),
@@ -45301,6 +45730,509 @@ mod stream_creation_tests {
         assert_eq!(record.get_str("fileSize"), Some("4"));
         assert_eq!(record.get_str("expectedDigest"), Some(digest.as_str()));
         assert_eq!(record.get_str("expectedFileSize"), Some("4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_reports_revisions_options_and_refusals_like_the_reference() {
+        let (root, state, ws) = case_workspace("verify-reference");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/a.txt".into(),
+                move_history_record("text", &[(1, 1, "add", b"a1\n".to_vec())]),
+            );
+            st.files.insert(
+                "//depot/b.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"b1\n".to_vec()),
+                        (2, 2, "edit", b"b2\n".to_vec()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/d.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"d1\n".to_vec()),
+                        (2, 3, "delete", Vec::new()),
+                    ],
+                ),
+            );
+        }
+        let lines = |args: &[&str]| {
+            message_lines(&run(&root, &state, &[cwd_args("user-verify", &ws, args)]))
+        };
+        let rendered = |args: &[&str]| {
+            rendered_messages(&run(&root, &state, &[cwd_args("user-verify", &ws, args)]))
+        };
+        let raw = |args: &[&str]| {
+            let frames = run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+            frames
+                .iter()
+                .filter_map(|frame| {
+                    let mut line = frame.get_str("fmt0")?.to_string();
+                    for (key, value) in &frame.fields {
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let key = String::from_utf8_lossy(key);
+                        let value = String::from_utf8_lossy(value);
+                        line = line.replace(&format!("%{key}%"), &value);
+                    }
+                    Some(line)
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = format!("//depot/a.txt#1 - add change 1 (text) {}", md5_hex(b"a1\n"));
+        let b2 = format!("//depot/b.txt#2 - edit change 2 (text) {}", md5_hex(b"b2\n"));
+        let b1 = format!("//depot/b.txt#1 - add change 1 (text) {}", md5_hex(b"b1\n"));
+        let d1 = format!("//depot/d.txt#1 - add change 1 (text) {}", md5_hex(b"d1\n"));
+        assert_eq!(lines(&["//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert!(lines(&["-q", "//..."]).is_empty());
+        assert_eq!(lines(&["-m", "1", "//..."]), [a.clone()]);
+        assert_eq!(lines(&["-m", "0", "//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert_eq!(lines(&["-s", "//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert_eq!(lines(&["-v", "//..."]), [a.clone(), b2.clone(), b1.clone(), d1.clone()]);
+        assert_eq!(lines(&["-m", "1", "//depot/b.txt", "//depot/b.txt"]), [b2.clone(), b2.clone()]);
+        assert_eq!(lines(&["//depot/b.txt#1"]), [b1.clone()]);
+        assert_eq!(lines(&["//depot/b.txt#2"]), [b2.clone(), b1.clone()]);
+        assert_eq!(lines(&["//depot/b.txt@=2"]), [b2.clone()]);
+        assert_eq!(
+            lines(&["//depot/b.txt#none"]),
+            ["//depot/b.txt#none - no revision(s) below that revision.".to_string()]
+        );
+        assert_eq!(
+            lines(&["//depot/d.txt#2,#2"]),
+            ["//depot/d.txt#2,#2 - file(s) already have digests.".to_string()]
+        );
+        assert_eq!(lines(&["//depot/nope"]), ["//depot/nope - no such file(s).".to_string()]);
+        assert_eq!(
+            lines(&["-u", "//depot/b.txt"]),
+            ["//depot/b.txt - file(s) already have digests.".to_string()]
+        );
+        assert!(lines(&["--only", "BAD", "//..."]).is_empty());
+        assert_eq!(
+            raw(&[]),
+            [VERIFY_USAGE.to_string(), "Missing/wrong number of arguments.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-Q", "//..."]),
+            [VERIFY_USAGE.to_string(), "Invalid option: -Q.".to_string()]
+        );
+        assert_eq!(
+            raw(&["-m", "abc", "//..."]),
+            [
+                VERIFY_USAGE.to_string(),
+                "Option: -m needs a non-negative integer argument.".to_string(),
+            ]
+        );
+        assert_eq!(raw(&["-u", "-v", "//..."]), [VERIFY_USAGE.to_string()]);
+        assert_eq!(
+            raw(&["-t", "//..."]),
+            ["Verify -t only allowed on replica servers.".to_string()]
+        );
+        assert_eq!(
+            raw(&["--only"]),
+            [VERIFY_USAGE.to_string(), "Option: --only needs argument.".to_string()]
+        );
+        // A changed saved digest is reported and survives both filters.
+        {
+            let key = "//depot/b.txt".to_string();
+            state.write_ok().files.get_mut(&key).unwrap().content_digest =
+                "00000000000000000000000000000000".into();
+        }
+        let bad = format!(
+            "//depot/b.txt#2 - edit change 2 (text) 00000000000000000000000000000000 BAD!"
+        );
+        assert_eq!(rendered(&["-q", "//depot/b.txt"]), bad);
+        assert_eq!(rendered(&["--only", "BAD", "//depot/b.txt"]), bad);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_first_revision_submit_leaves_no_dangling_state() {
+        let (root, state, ws) = case_workspace("undo-first-state");
+        state.write_ok().case_insensitive = false;
+        let depot = "//depot/x.txt".to_string();
+        let local = format!("{ws}/x.txt");
+        std::fs::write(&local, b"two\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                depot.clone(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, description, time) in [(1, "first", 1_700_000_001i64), (2, "second", 1_700_000_002)] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time,
+                        description: description.into(),
+                        files: vec![depot.clone()],
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            st.next_change = 3;
+            let key = have_key("wsa", &depot);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key.clone(), 2);
+            st.have_time.insert(key, 1_700_000_002);
+        }
+        let preview = run(&root, &state, &[cwd_args("user-undo", &ws, &["-n", "//depot/x.txt#1"])]);
+        assert_eq!(
+            message_lines(&preview),
+            [format!("{depot}#1 - opened for delete")]
+        );
+        assert!(state.read_ok().opened.is_empty(), "preview opened files");
+        assert_eq!(state.read_ok().have_rev.get(&have_key("wsa", &depot)), Some(&2));
+
+        let mut taken = Message::new();
+        taken.put("func", "dm-IntegFile");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-undo", &ws, &["//depot/x.txt#1"]), taken],
+        );
+        assert_eq!(message_lines(&frames), [format!("{depot}#1 - opened for delete")]);
+        assert!(frames.iter().any(|frame| {
+            frame.func() == Some("client-DeleteFile") && frame.get_str("path") == Some(local.as_str())
+        }));
+        std::fs::remove_file(&local).unwrap();
+        {
+            let st = state.read_ok();
+            let opened = st
+                .opened
+                .values()
+                .find(|open| open.depot_file == depot)
+                .expect("undo opened the file");
+            assert_eq!(opened.action, "delete");
+            assert_eq!(opened.change, 0);
+            let key = have_key("wsa", &depot);
+            assert_eq!(st.have_rev.get(&key), Some(&1), "workspace has the undone revision");
+            assert!(st.resolves.is_empty(), "undo delete created a resolve record");
+            assert!(st.credits.is_empty(), "undo delete created a credit record");
+            assert_eq!(st.changes.len(), 2);
+            assert_eq!(st.next_change, 3);
+        }
+        let open_text = rendered_messages(&run(&root, &state, &[cwd_args("user-opened", &ws, &["-a"])]));
+        assert!(
+            open_text.contains(&format!("{depot}#1 - delete default change (text)")),
+            "{open_text}"
+        );
+
+        let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+        answer.put("path", local.as_str()).put("status", "missing");
+        let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+        sent.put("handle", "submit");
+        let commit = cwd_args("dm-CommitSubmit", &ws, &[]);
+        let submit = cwd_args("user-submit", &ws, &["-d", "undo first"]);
+        let frames = run(&root, &state, &[submit, answer, sent, commit]);
+        let said = rendered_messages(&frames);
+        assert!(said.contains("delete //depot/x.txt#3"), "{said}");
+        assert!(said.contains("Change 3 submitted."), "{said}");
+        {
+            let st = state.read_ok();
+            let record = st.files.get(&depot).expect("history remains");
+            assert_eq!((record.head_rev, record.head_action.as_str()), (3, "delete"));
+            assert_eq!(
+                record
+                    .revisions
+                    .iter()
+                    .map(|rev| (rev.rev, rev.action.as_str(), rev.change))
+                    .collect::<Vec<_>>(),
+                vec![(1, "add", 1), (2, "edit", 2), (3, "delete", 3)]
+            );
+            assert!(st.opened.is_empty(), "submit left open state");
+            assert!(st.resolves.is_empty(), "submit left resolve state");
+            assert!(st.credits.is_empty(), "submit left credit state");
+            assert!(
+                st.have.is_empty() && st.have_rev.is_empty() && st.have_time.is_empty(),
+                "submit left have state"
+            );
+            assert!(!st.changes.contains_key(&4), "a pending change was left behind");
+        }
+        let changes = rendered_messages(&run(&root, &state, &[cwd_args("user-changes", &ws, &[])]));
+        assert!(changes.contains("Change 3 on "), "{changes}");
+        assert!(changes.contains("'undo first'"), "{changes}");
+        assert!(changes.contains("Change 2 on "), "{changes}");
+        assert!(changes.contains("Change 1 on "), "{changes}");
+        assert!(!changes.contains("pending"), "{changes}");
+        let pending = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-changes", &ws, &["-s", "pending"])],
+        ));
+        assert!(pending.trim().is_empty(), "{pending}");
+        let resolve = rendered_messages(&run(&root, &state, &[cwd_args("user-resolve", &ws, &["-n"])]));
+        assert!(resolve.contains("file(s) to resolve."), "{resolve}");
+        let verified = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-verify", &ws, &["-q", "//..."])],
+        ));
+        assert!(verified.trim().is_empty(), "{verified}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_first_change_opens_its_files_and_clears_state_after_submit() {
+        let (root, state, ws) = case_workspace("undo-first-change-state");
+        state.write_ok().case_insensitive = false;
+        let a = "//depot/a.txt".to_string();
+        let b = "//depot/b.txt".to_string();
+        let (la, lb) = (format!("{ws}/a.txt"), format!("{ws}/b.txt"));
+        std::fs::write(&la, b"a1\n").unwrap();
+        std::fs::write(&lb, b"b2\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                a.clone(),
+                move_history_record("text", &[(1, 1, "add", b"a1\n".to_vec())]),
+            );
+            st.files.insert(
+                b.clone(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"b1\n".to_vec()),
+                        (2, 2, "edit", b"b2\n".to_vec()),
+                    ],
+                ),
+            );
+            for (number, description, time) in [(1, "first", 1_700_000_001i64), (2, "second", 1_700_000_002)] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time,
+                        description: description.into(),
+                        files: vec![a.clone(), b.clone()],
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            st.next_change = 3;
+            for (depot, local, rev) in [(&a, &la, 1u32), (&b, &lb, 2u32)] {
+                let key = have_key("wsa", depot);
+                st.have.insert(key.clone(), local.clone());
+                st.have_rev.insert(key.clone(), rev);
+                st.have_time.insert(key, 1_700_000_002);
+            }
+        }
+        let mut acks: Vec<Message> = (0..2)
+            .map(|_| {
+                let mut ack = Message::new();
+                ack.put("func", "dm-IntegFile");
+                ack
+            })
+            .collect();
+        let mut talk = vec![cwd_args("user-undo", &ws, &["//depot/...@=1"])];
+        talk.append(&mut acks);
+        let frames = run(&root, &state, &talk);
+        assert_eq!(
+            message_lines(&frames),
+            [
+                format!("{a}#1 - opened for delete"),
+                format!("{b}#1 - opened for delete"),
+            ]
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.func() == Some("client-DeleteFile"))
+                .count(),
+            2,
+            "undo asks the client to remove both open copies"
+        );
+        std::fs::remove_file(&la).unwrap();
+        std::fs::remove_file(&lb).unwrap();
+        {
+            let st = state.read_ok();
+            assert_eq!(st.opened.len(), 2);
+            assert!(st.opened.values().all(|open| open.action == "delete" && open.change == 0));
+            assert_eq!(st.have_rev.get(&have_key("wsa", &a)), Some(&1));
+            assert_eq!(st.have_rev.get(&have_key("wsa", &b)), Some(&1));
+            assert!(st.resolves.is_empty(), "undo first change left a resolve record");
+            assert!(st.credits.is_empty(), "undo first change left a credit record");
+        }
+        let mut talk = vec![cwd_args("user-submit", &ws, &["-d", "undo first change"])];
+        for local in [&la, &lb] {
+            let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+            answer.put("path", local.as_str()).put("status", "missing");
+            talk.push(answer);
+            let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+            sent.put("handle", "submit");
+            talk.push(sent);
+        }
+        talk.push(cwd_args("dm-CommitSubmit", &ws, &[]));
+        let frames = run(&root, &state, &talk);
+        let said = rendered_messages(&frames);
+        assert!(said.contains("delete //depot/a.txt#2"), "{said}");
+        assert!(said.contains("delete //depot/b.txt#3"), "{said}");
+        assert!(said.contains("Change 3 submitted."), "{said}");
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                (st.files[&a].head_rev, st.files[&a].head_action.as_str()),
+                (2, "delete")
+            );
+            assert_eq!(
+                (st.files[&b].head_rev, st.files[&b].head_action.as_str()),
+                (3, "delete")
+            );
+            assert!(st.opened.is_empty(), "submit left open state");
+            assert!(st.resolves.is_empty(), "submit left resolve state");
+            assert!(st.credits.is_empty(), "submit left credit state");
+            assert!(st.have.is_empty() && st.have_rev.is_empty(), "submit left have state");
+            assert!(!st.changes.contains_key(&4), "a pending change was left behind");
+            assert_eq!(st.changes[&3].description, "undo first change");
+        }
+        let changes = rendered_messages(&run(&root, &state, &[cwd_args("user-changes", &ws, &[])]));
+        assert!(changes.contains("Change 3 on "), "{changes}");
+        assert!(changes.contains("'undo first change'"), "{changes}");
+        assert!(!changes.contains("pending"), "{changes}");
+        let resolve = rendered_messages(&run(&root, &state, &[cwd_args("user-resolve", &ws, &["-n"])]));
+        assert!(resolve.contains("file(s) to resolve."), "{resolve}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undo_first_revision_keeps_integration_history_without_dangling_state() {
+        let (root, state, ws) = case_workspace("undo-first-credit");
+        state.write_ok().case_insensitive = false;
+        let src = "//depot/src.txt".to_string();
+        let dst = "//depot/dst.txt".to_string();
+        let local = format!("{ws}/dst.txt");
+        std::fs::write(&local, b"s\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                src.clone(),
+                move_history_record("text", &[(1, 1, "add", b"s\n".to_vec())]),
+            );
+            st.files.insert(
+                dst.clone(),
+                move_history_record("text", &[(1, 1, "branch", b"s\n".to_vec())]),
+            );
+            integrate::record(
+                &mut st,
+                &dst,
+                1,
+                integrate::Credit {
+                    how: "branch".into(),
+                    file: src.clone(),
+                    file_start: 1,
+                    file_end: 1,
+                    ..Default::default()
+                },
+            );
+            st.changes.insert(
+                1,
+                ChangeRecord {
+                    number: 1,
+                    user: "alice".into(),
+                    client: "wsa".into(),
+                    time: 1_700_000_001,
+                    description: "seed".into(),
+                    files: vec![src.clone(), dst.clone()],
+                    status: "submitted".into(),
+                    shelved: Vec::new(),
+                    shelf_specs: Vec::new(),
+                    global: false,
+                    unsubmitted: false,
+                },
+            );
+            st.next_change = 2;
+            let key = have_key("wsa", &dst);
+            st.have.insert(key.clone(), local.clone());
+            st.have_rev.insert(key.clone(), 1);
+            st.have_time.insert(key, 1_700_000_001);
+        }
+        let before = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-integrated", &ws, &["//depot/dst.txt"])],
+        ));
+        assert!(
+            before.contains("//depot/dst.txt#1 - branch from //depot/src.txt#1"),
+            "{before}"
+        );
+        let mut taken = Message::new();
+        taken.put("func", "dm-IntegFile");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-undo", &ws, &["//depot/dst.txt#1"]), taken],
+        );
+        assert_eq!(message_lines(&frames), [format!("{dst}#1 - opened for delete")]);
+        std::fs::remove_file(&local).unwrap();
+        {
+            let st = state.read_ok();
+            assert!(st.opened.values().all(|open| open.depot_file == dst && open.action == "delete"));
+            assert_eq!(st.opened.len(), 1);
+            assert!(st.resolves.is_empty(), "undo created a resolve record");
+            assert_eq!(st.credits.len(), 2, "undo added or removed integration credits");
+        }
+        let mut answer = cwd_args("server-ReleaseFile", &ws, &[]);
+        answer.put("path", local.as_str()).put("status", "missing");
+        let mut sent = cwd_args("dm-SubmitFile", &ws, &[]);
+        sent.put("handle", "submit");
+        let commit = cwd_args("dm-CommitSubmit", &ws, &[]);
+        let submit = cwd_args("user-submit", &ws, &["-d", "undo branch"]);
+        let frames = run(&root, &state, &[submit, answer, sent, commit]);
+        assert!(rendered_messages(&frames).contains("delete //depot/dst.txt#2"));
+        {
+            let st = state.read_ok();
+            assert_eq!(
+                (st.files[&dst].head_rev, st.files[&dst].head_action.as_str()),
+                (2, "delete")
+            );
+            assert!(st.opened.is_empty(), "submit left open state");
+            assert!(st.resolves.is_empty(), "submit left resolve state");
+            assert!(st.have.is_empty() && st.have_rev.is_empty(), "submit left have state");
+            assert_eq!(st.credits.len(), 2, "submit changed the integration history");
+            let dst_credits = &st.credits[&dst];
+            assert_eq!(dst_credits.len(), 1);
+            assert_eq!(
+                (dst_credits[0].how.as_str(), dst_credits[0].file.as_str()),
+                ("branch", src.as_str())
+            );
+        }
+        let after = rendered_messages(&run(
+            &root,
+            &state,
+            &[cwd_args("user-integrated", &ws, &["//depot/dst.txt"])],
+        ));
+        assert!(
+            after.contains("//depot/dst.txt#1 - branch from //depot/src.txt#1"),
+            "{after}"
+        );
+        assert!(!after.contains("undid"), "{after}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

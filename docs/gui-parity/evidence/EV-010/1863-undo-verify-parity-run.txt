@@ -1,0 +1,53 @@
+EV-010 1863 — Undo and verify server parity run (issue #745, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #745
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from branch
+              issue/745-undo-verify based on master 0ccab7b; fresh temporary
+              roots, homes, tickets, workspaces and loopback ports.
+
+Result
+------
+  parity-server: 350 passed, 0 failed, 5 known differences, 355 total
+  exit status 0; kept sandbox
+  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.CK0qzh
+
+The baseline on master 0ccab7b was:
+  349 passed, 0 failed, 6 known differences, 355 total
+with the known labels: delete: files -e, delete: edit old, disk: revert,
+merge: outdated submit, merge: sync, end: verify. After removing only the
+`end: verify` known line, the harness reports 350 matching cases and the five
+remaining known labels:
+  delete: files -e
+  delete: edit old
+  disk: revert
+  merge: outdated submit
+  merge: sync
+`end: changes` was already matching from #743 and remained passing. No
+previously passing case regressed; the per-case `undo: undo`, `undo: opened`,
+`undo: submit`, `undo: print`, `end: changes`, `end: opened`, `end: have` and
+`end: verify` captures all pass.
+
+Known-list line removed
+-----------------------
+Exact line removed from scripts/parity-server.known:
+  end: verify
+The preceding comment line
+`# Undo of a first revision, and what differs at the end because of it.`
+was left unchanged per the allowed edit; the active known list has five
+labels.
+
+Verify and undo acceptance
+--------------------------
+- `end: verify` now matches reference stdout (empty), stderr (empty) and exit
+  status 0 for `verify -q //...`.
+- The verify differential matrix (66/66 command lines) and the undo first-
+  revision/first-change probes match reference output, exit status and
+  workspace/state transitions apart from the documented #172 addition-gone
+  residual. Full details and boundaries are in records 1861 and 1862.
+
+Every release tag remains a testing-only build not for production or
+important data.

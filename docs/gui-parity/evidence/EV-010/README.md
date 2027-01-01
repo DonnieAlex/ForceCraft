@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1860 numbered records, contiguous 1-1860, and every
+Index status (2027-01-01): 1863 numbered records, contiguous 1-1863, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -34,8 +34,9 @@ consolidation (PR #735), 1768-1770 the end-user guide and state audit
 fields (#740), 1844-1847 the fcc option and structured-output parity slice
 (#750), 1848-1851 move metadata and history continuity (#742), 1852-1854 shelf
 semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
-structured-answer field completion (#741), and 1858-1860 changelist lifecycle
-wording and pending describe (#743).
+structured-answer field completion (#741), 1858-1860 changelist lifecycle
+wording and pending describe (#743), and 1861-1863 undo first revision, verify
+`-q` and end-state parity (#745).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5181,3 +5182,20 @@ tag remains a testing-only build not for production or important data.
 | [`1858-changelist-behavior.txt`](1858-changelist-behavior.txt) | #743 | Per-command before/after behavior and reference probes for opened -c attribution and -m/-u/-C, reopen default/type and canonical modifier order, retype, pending describe including -m, submit/delete errors, description line ends and 31-byte changes/filelog short forms. |
 | [`1859-changelist-parity-run.txt`](1859-changelist-parity-run.txt) | #743 | Merged server parity run 349 passed, 0 failed, 6 known of 355; nine #743 labels removed from the merged 15 (base 24 minus #744 shelf nine), with shelf, move and #741 structured cases retained. |
 | [`1860-changelist-tests-and-checks.txt`](1860-changelist-tests-and-checks.txt) | #743 | Targeted filters, merged full server suite 993 passed and 1 ignored, release build, parity, prose/diff/evidence checks, changed files, residual boundaries and summary. |
+
+## Undo first revision, verify -q and end-state parity (issue #745, 2027-01-01)
+
+An open delete at an older workspace revision now submits without demanding a
+resolve, so undoing a first revision or first change with newer history
+leaves no dangling resolve, credit, have, open or pending-change state and
+keeps workspace/change listings consistent. `verify` parses its options,
+expands filespec patterns and revision selectors, reports every non-delete
+revision with the reference output, stream and exit status (`verify -q //...`
+is silent and exits 0), and is classified read-only. Every release tag
+remains a testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1861-undo-verify-behavior.txt`](1861-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify flags/output/errors, and residual verification depth. |
+| [`1862-undo-verify-tests-and-checks.txt`](1862-undo-verify-tests-and-checks.txt) | #745 | Focused verify 1, undo_first 3, verify filter 5, undo filter 10, full server suite 997 passed/1 ignored, 66/66 reference verify probes, release build, prose/diff/evidence checks and changed files. |
+| [`1863-undo-verify-parity-run.txt`](1863-undo-verify-parity-run.txt) | #745 | Server parity 350 passed, 0 failed, 5 known of 355; exact known line `end: verify` removed, active labels listed, acceptance and residual note. |

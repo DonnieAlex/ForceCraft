@@ -11,4 +11,3 @@ merge: outdated submit
 merge: sync
 
 # Undo of a first revision, and what differs at the end because of it.
-end: verify
