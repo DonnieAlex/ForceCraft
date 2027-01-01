@@ -1,4 +1,4 @@
-EV-010 1860 — Timezone rendering tests, checks and summary (issue #747, 2027-01-01)
+EV-010 1863 — Timezone rendering tests, checks and summary (issue #747, 2027-01-01)
 
 Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-747
 Branch:   issue/747-timezone-rendering
@@ -32,7 +32,7 @@ Changed files
 - Server/src/lib.rs: exposes the shared datetime module to server modules.
 - Server/src/broker.rs: synthetic handshake tzoffset uses the current local
   offset instead of fixed 0.
-- docs/gui-parity/evidence/EV-010/README.md and records 1858-1860.
+- docs/gui-parity/evidence/EV-010/README.md and records 1861-1863.
 
 Targeted tests (cargo test --locked -p forcecraft <filter>)
 -----------------------------------------------------------
@@ -86,7 +86,7 @@ Checks
 - git diff --check
   -> clean (no output)
 - ./scripts/check-evidence-index.sh
-  -> evidence-index: ok: 1860 numbered files, contiguous 1..1860, all indexed
+  -> evidence-index: ok: 1863 numbered files, contiguous 1..1863, all indexed
 
 Environment assumptions
 -----------------------
@@ -119,7 +119,7 @@ Residual boundaries
 - The merged branch includes #744 depotStats timestamp normalization; the
   post-review parity runs under the default host zone and fixed
   America/New_York both reported 340 passed / 15 known / 0 failed, with the
-  fixed-TZ sandboxes recorded in EV-010 1859.
+  fixed-TZ sandboxes recorded in EV-010 1862.
 
 Every release tag remains a testing-only build not for production or important
 data.
