@@ -552,6 +552,7 @@ normalize_stream() {
         -e 's|^(\.\.\. headModTime )[0-9]+$|\1<TIME>|' \
         -e 's|^(dataset\.id=)[0-9A-Fa-f-]+( \(configure\))$|\1<DATASETID>\2|' \
         -e 's|(lastCalculated\()([0-9]+)(\);#)[^[:space:]]+|\1<TIME>\3<DIGEST>|' \
+        -e '/^depotStats =/ s|([0-9]+):[0-9]{9,}([A-Za-z]+)|\1:<TIME>\2|g' \
         -e 's#[+-][0-9]{4} [A-Z]+$#<TZ>#' \
         "$in" >"$out" || {
             echo "parity-server: normalization failed for $in" >&2

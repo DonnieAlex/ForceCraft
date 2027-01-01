@@ -5104,4 +5104,4 @@ for production or important data.
 |---|---|---|
 | [`1844-shelf-parity-behaviour.txt`](1844-shelf-parity-behaviour.txt) | #744 | Before/after behaviour for the nine shelf gaps, refusal wording and exit codes, binary round-trip probe and residual boundary. |
 | [`1845-shelf-parity-tests.txt`](1845-shelf-parity-tests.txt) | #744 | Focused shelf tests 16 passed, unshelve 6 passed, full server suite 943 passed, 1 ignored; prose, diff and evidence checks. |
-| [`1846-shelf-parity-parity.txt`](1846-shelf-parity-parity.txt) | #744 | Final parity run 337 passed, 0 failed, 18 known; nine shelf labels removed and all 22 shelf cases pass. |
+| [`1846-shelf-parity-parity.txt`](1846-shelf-parity-parity.txt) | #744 | Final parity run 337 passed, 0 failed, 18 known; nine shelf labels removed and all 22 shelf cases pass; depotStats epoch normalization note. |
