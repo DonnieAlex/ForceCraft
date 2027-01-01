@@ -45,16 +45,19 @@ Command:
     opened_shows_the_held_revision_and_what_to_resolve
 Result: 7 passed, 0 failed, 0 ignored (697 filtered out of the server binary).
 
-Full server suite
------------------
+Full server suite after merging current master (#743/#747)
+----------------------------------------------------------
 Command:
   cargo test --locked -p forcecraft -- --test-threads=4
 Result:
-  lib: 260 passed, 0 failed, 0 ignored
-  server binary: 703 passed, 0 failed, 1 ignored
+  lib: 265 passed, 0 failed, 0 ignored
+  server binary: 720 passed, 0 failed, 1 ignored
   tests/replication_forward.rs: 23 passed, 0 failed, 0 ignored
   tests/server_cli.rs: 5 passed, 0 failed, 0 ignored
-  total: 991 passed, 0 failed, 1 ignored
+  total: 1013 passed, 0 failed, 1 ignored
+  (One initial replication_forward run hit a startup connection reset in
+  replica_serves_sync_from_its_local_snapshot; rerunning the test and target
+  passed 1/1 and all 23 integration tests pass.)
 
 Release build
 -------------

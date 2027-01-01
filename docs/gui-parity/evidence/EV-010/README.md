@@ -5213,5 +5213,5 @@ important data.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1864-delete-merge-behavior.txt`](1864-delete-merge-behavior.txt) | #746 | Per-case before/after behavior, reference probes and residual boundaries. |
-| [`1865-delete-merge-tests-and-checks.txt`](1865-delete-merge-tests-and-checks.txt) | #746 | Five focused tests, merged full server suite, release build and checks. |
-| [`1866-delete-merge-parity-run.txt`](1866-delete-merge-parity-run.txt) | #746 | Final server parity run after merge with #743/#747, known-list removals and active labels. |
+| [`1865-delete-merge-tests-and-checks.txt`](1865-delete-merge-tests-and-checks.txt) | #746 | Five focused tests, merged full server suite 1013 passed, 1 ignored, release build and checks. |
+| [`1866-delete-merge-parity-run.txt`](1866-delete-merge-parity-run.txt) | #746 | Final server parity run after merge with #743/#747: 354 passed, 0 failed, 1 known; five labels removed. |

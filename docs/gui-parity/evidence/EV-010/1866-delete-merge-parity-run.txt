@@ -7,20 +7,21 @@ Command:      scripts/parity-server.sh --keep --timeout 20
 Environment:  Linux x86_64; reference server and client 2026.2, build
               3151160; ForceCraft release server built from branch
               issue/746-delete-merge-wording merged with current master
-              4fb760d (#744 shelf parity and #741 structured fields); fresh
-              temporary roots, homes, tickets, workspaces and loopback ports.
+              0d6007f (#743 changelist parity and #747 timezone rendering);
+              fresh temporary roots, homes, tickets, workspaces and loopback
+              ports.
 
 Result
 ------
-Current master baseline (records EV-010 1854 and 1857):
+Current master baseline (records EV-010 1859 and 1862):
 
-  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  parity-server: 349 passed, 0 failed, 6 known differences, 355 total
 
 Final run on the merged branch after removing the five #746 labels:
 
-  parity-server: 345 passed, 0 failed, 10 known differences, 355 total
+  parity-server: 354 passed, 0 failed, 1 known differences, 355 total
   exit status 0; kept sandbox
-  /home/alessio/OpenCodeProjects/p4d/issue-746-work/forcecraft-parity-server.CCF119
+  /tmp/forcecraft-parity-server.Pvrike
   (local scratch directory, not committed)
 
 The five cases now match reference stdout, stderr and exit status:
@@ -50,15 +51,15 @@ removed as well because their only labels were these five):
   merge: sync
 
 No other known-list line was added or changed by this issue. After merging
-master, the combined known list has 10 active labels: the 8 changelist labels
-(opened -c, reopen, retype, describe pending, submit again, files, delete
-twice, submit empty) and the 2 undo end-state labels (end: changes, end:
-verify). Master's move and shelf removals are preserved.
+master, the combined known list has 1 active label: end: verify. Master #743
+had already removed the 8 changelist labels and end: changes (leaving 6 labels
+on master), and this issue removes the 5 delete/disk/merge labels. Master's
+move, shelf, structured-field and timezone changes are preserved.
 
-Baseline cross-reference: EV-010 1854 records the #744 final parity 340 passed
-/ 0 failed / 15 known differences, and EV-010 1857 records the #741 merged
-parity 340 passed / 0 failed / 15 known differences. This merged branch records
-345 passed / 0 failed / 10 known differences of 355 total.
+Baseline cross-reference: EV-010 1859 records the #743 merged parity 349
+passed / 0 failed / 6 known differences, and EV-010 1862 records the #747
+merged parity 349 passed / 0 failed / 6 known differences. This merged branch
+records 354 passed / 0 failed / 1 known difference of 355 total.
 
 Every release tag remains a testing-only build not for production or
 important data.
