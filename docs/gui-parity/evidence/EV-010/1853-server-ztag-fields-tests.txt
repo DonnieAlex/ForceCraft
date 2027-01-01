@@ -31,14 +31,14 @@ Targeted runs:
   cargo test --locked -p forcecraft -- have_sync_time_roundtrips reconcile_types_drop typemap
   20 passed, 0 failed
 
-Full server suite:
+Full server suite after merging master (#742/#750):
 
   cargo test --locked -p forcecraft
   lib:                 260 passed, 0 failed, 0 ignored
-  bin forcecraft:      661 passed, 0 failed, 1 ignored
+  bin forcecraft:      675 passed, 0 failed, 1 ignored
   replication_forward:  23 passed, 0 failed, 0 ignored
   server_cli:            5 passed, 0 failed, 0 ignored
-  total:               949 passed, 0 failed, 1 ignored
+  total:               963 passed, 0 failed, 1 ignored
 
 Release build:
 

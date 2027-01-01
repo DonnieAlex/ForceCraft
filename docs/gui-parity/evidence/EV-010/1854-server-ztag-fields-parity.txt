@@ -73,13 +73,14 @@ Command shape:
   P4D_BIN=... P4BIN=... SERVER_BIN=target/release/forcecraft \
     scripts/parity-server.sh --timeout 20
 
-Result:
+Result after merging master (#742/#750):
 
-  parity-server: 328 passed, 0 failed, 27 known differences, 355 total
-  exit status 0
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.hRnsIe
 
-`scripts/parity-server.known` was not edited (branch constraint); the known
-list remains the same 27 entries, and no previously passing case regressed.
+`scripts/parity-server.known` was not edited by this issue; it inherits the 24
+entries from master (#740/#742 removed six), and no previously passing case
+regressed.
 
 ## Boundaries
 
