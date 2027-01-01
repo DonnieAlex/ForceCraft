@@ -169,15 +169,59 @@ repeat the resolve warning; a second sync is up-to-date. Starting without a
 pending record still prints both the opened line and the `must resolve`
 warning, and a later head move prints the new warning again.
 
+PR #765 blind-review follow-up
+------------------------------
+Reference probes on disposable roots confirmed the additional boundaries:
+
+- `files -e` on existing files with a missing revision or date mark keeps the
+  mark-specific wording while deleted-only matches keep no-such-file wording:
+    files -e //depot/d/b.txt#99        exit 0
+      stdout: (empty)
+      stderr: //depot/d/b.txt#99 - no file(s) at that revision.
+    files -e //depot/d/b.txt@2027/01/01  exit 0
+      stdout: (empty)
+      stderr: //depot/d/b.txt@2027/01/01 - no file(s) as of that date.
+    files -e //depot/d/a.txt (deleted) exit 0
+      stdout: (empty)
+      stderr: //depot/d/a.txt - no such file(s).
+- Own-client `files -e` excludes deleted rows before `-m` truncation, treats
+  `-m 0` as unlimited, and reports each operand independently:
+    files -e -m 1 //depot/d/...       stdout: //depot/d/b.txt#1 - add ...
+    files -e -m 2 //depot/d/...       stdout: //depot/d/b.txt#1 - add ...
+                                             //depot/d/c.txt#1 - add ...
+    files -e -m 0 //depot/d/a.txt     stdout: (empty)
+                                     stderr: //depot/d/a.txt - no such file(s).
+    files -e -m 0 //depot/d/...       stdout: all live rows
+    files -m 0 //depot/d/...          stdout: all rows including delete
+    files -e //depot/d/a.txt //depot/d/b.txt
+      stdout: //depot/d/b.txt#1 - add ...
+      stderr: //depot/d/a.txt - no such file(s).
+- Repeating `submit -c N` before sync reports the pending merge only:
+    submit -c 5                       exit 1
+      stdout: Submitting change 5.
+              //probews/d/b.txt - must resolve //depot/d/b.txt#2
+      stderr: Merges still pending -- use 'resolve' to merge files.
+              Submit failed -- fix problems above then use 'p4 submit -c 5'.
+  The workspace revision remains #1 and no new out-of-date lines or resolve
+  records are added.
+- Editing an old revision whose head action is `move/delete` reports the moved
+  warning:
+    edit //depot/d/mv1.txt#1          exit 0
+      stdout: //depot/d/mv1.txt#1 - opened for edit
+              ... //depot/d/mv1.txt - warning: edit of moved file
+  A `delete` head keeps `warning: edit of deleted file`; other newer heads keep
+  `must sync/resolve`.
+
 Residual boundaries
 -------------------
 - The deliberate outdated delete-open refusal documented in EV-010 1816 is
   unchanged; conflict-resolution algorithms and delete-open semantics were not
   altered.
-- Only the five named parity cases changed. The remaining 10 known differences
-  (eight changelist cases and the two undo end-state cases) stay in
-  scripts/parity-server.known; the master shelf and move removals are
-  preserved.
+- Only the five named parity cases changed. The pre-merge branch left 10 known
+  differences (eight changelist cases and the two undo end-state cases). After
+  merging current master, #743 removed the eight changelist labels and `end:
+  changes`, leaving only `end: verify` in scripts/parity-server.known; master's
+  shelf, move, structured-field and timezone changes are preserved.
 - Merging current master keeps the structured-answer, status and protection
   changes from #741 and the #744 normalization rule for the reference parity
   harness.

@@ -17,12 +17,16 @@ Current master baseline (records EV-010 1859 and 1862):
 
   parity-server: 349 passed, 0 failed, 6 known differences, 355 total
 
-Final run on the merged branch after removing the five #746 labels:
+Final run on the merged branch after removing the five #746 labels and
+addressing the PR #765 blind-review wording and own-client `files -e` fixes:
 
   parity-server: 354 passed, 0 failed, 1 known differences, 355 total
   exit status 0; kept sandbox
-  /tmp/forcecraft-parity-server.Pvrike
+  /home/alessio/OpenCodeProjects/p4d/issue-746-work/forcecraft-parity-server.vUoiGb
   (local scratch directory, not committed)
+
+The blind-review fixes left the parity totals and the single active
+`end: verify` label unchanged.
 
 The five cases now match reference stdout, stderr and exit status:
 

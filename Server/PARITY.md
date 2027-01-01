@@ -14,8 +14,8 @@ branches, labels and undo, comparing the files left on disk too. The run was
 [1866](../docs/gui-parity/evidence/EV-010/1866-delete-merge-parity-run.txt)
 records the latest run (354 matched, 1 known) and the active labels in
 [`scripts/parity-server.known`](../scripts/parity-server.known); 1859/1862,
-1854, 1851, 1849, 1843 and 1838 record the earlier 349/6, 340/15, 331/24,
-328/27 and 325/30 runs before #746, #743/#747, #744, #742 and #740.
+1854, 1849, 1843 and 1838 record the earlier 349/6, 340/15, 331/24, 328/27
+and 325/30 runs before #746, #743/#747, #744, #742 and #740.
 
 | Item | Value |
 |---|---|

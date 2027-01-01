@@ -19507,11 +19507,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     ],
                 )?;
                 if had.is_none() && action == "edit" && held < head_rev {
-                    if head_action == "delete" {
+                    let warning = match head_action.as_str() {
+                        "delete" => Some("%depotFile% - warning: %action% of deleted file"),
+                        "move/delete" => Some("%depotFile% - warning: %action% of moved file"),
+                        _ => None,
+                    };
+                    if let Some(fmt) = warning {
                         send_message_line(
                             &mut stream,
                             "302061865",
-                            "%depotFile% - warning: %action% of deleted file",
+                            fmt,
                             &[("depotFile", &depot), ("action", action)],
                         )?;
                     } else {
@@ -28799,13 +28804,22 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let (outdated, existing_unresolved) = {
+                let (mut outdated, existing_unresolved) = {
                     let st = state.read_ok();
                     (
                         outdated_for_submit(&st, &client, &opened),
                         unresolved_for_submit(&st, &client, &opened),
                     )
                 };
+                // A pending resolve that already covers the current head is
+                // reported as a pending merge, not again as out of date.
+                outdated.retain(|(file, head, _)| {
+                    !existing_unresolved.iter().any(|rec| {
+                        rec.depot == file.depot_file
+                            && (rec.source_depot.is_empty() || rec.source_depot == file.depot_file)
+                            && rec.source_rev >= *head
+                    })
+                });
                 if !outdated.is_empty() {
                     let mut st = state.write_ok();
                     // The newer revision waits for resolve; the workspace is
@@ -35091,6 +35105,7 @@ fn for_each_store_listing_row(
     user: &str,
     patterns: &[String],
     max: usize,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> Option<std::io::Result<ListingStats>> {
     if !metadata::exists(root) {
@@ -35198,7 +35213,10 @@ fn for_each_store_listing_row(
             let st = state.read_ok();
             has_list_access(&st, user, &depot)
         };
-        if !visible || !VIEW_CTX.with(|view| view.borrow().in_view(&depot)) {
+        if !visible
+            || excluded(&head.head_action)
+            || !VIEW_CTX.with(|view| view.borrow().in_view(&depot))
+        {
             continue;
         }
         stats.matched = true;
@@ -35404,6 +35422,7 @@ fn for_each_snapshot_listing_row(
     user: &str,
     patterns: &[String],
     max: usize,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     let st = state.read_ok();
@@ -35412,9 +35431,12 @@ fn for_each_snapshot_listing_row(
     };
     let mut stats = ListingStats::default();
     if max == 0 {
-        for depot in st.files.keys() {
+        for (depot, record) in st.files.iter() {
             stats.scanned += 1;
-            if matches(depot) && has_list_access(&st, user, depot) {
+            if matches(depot)
+                && has_list_access(&st, user, depot)
+                && !excluded(&record.head_action)
+            {
                 stats.matched = true;
                 break;
             }
@@ -35424,8 +35446,13 @@ fn for_each_snapshot_listing_row(
     if max == usize::MAX {
         let mut depots: Vec<&String> = st
             .files
-            .keys()
-            .filter(|depot| matches(depot) && has_list_access(&st, user, depot))
+            .iter()
+            .filter(|(depot, record)| {
+                matches(depot)
+                    && has_list_access(&st, user, depot)
+                    && !excluded(&record.head_action)
+            })
+            .map(|(depot, _)| depot)
             .collect();
         depots.sort();
         stats.matched = !depots.is_empty();
@@ -35440,7 +35467,10 @@ fn for_each_snapshot_listing_row(
     let mut heap: BinaryHeap<DepotOrdered> = BinaryHeap::new();
     for (depot, record) in st.files.iter() {
         stats.scanned += 1;
-        if !matches(depot) || !has_list_access(&st, user, depot) {
+        if !matches(depot)
+            || !has_list_access(&st, user, depot)
+            || excluded(&record.head_action)
+        {
             continue;
         }
         stats.matched = true;
@@ -35463,24 +35493,25 @@ fn for_each_snapshot_listing_row(
 /// Select and stream `files` rows in depot order. The store answers exact
 /// paths and `...` prefixes; everything else keeps the snapshot matcher. `-m`
 /// is applied while rows are produced, before anything is buffered.
-fn for_each_listing_row(
+fn for_each_listing_row_filtered(
     state: &Arc<RwLock<State>>,
     root: &str,
     user: &str,
     patterns: &[String],
     max: usize,
     use_store: bool,
+    excluded: &impl Fn(&str) -> bool,
     mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
 ) -> std::io::Result<ListingStats> {
     if use_store {
         if let Some(result) =
-            for_each_store_listing_row(state, root, user, patterns, max, &mut visit)
+            for_each_store_listing_row(state, root, user, patterns, max, excluded, &mut visit)
         {
             return result;
         }
     }
     ensure_snapshot_files(state, root);
-    for_each_snapshot_listing_row(state, user, patterns, max, visit)
+    for_each_snapshot_listing_row(state, user, patterns, max, excluded, visit)
 }
 
 /// Split a filespec that names a shelved change (`path@=N` or `@=N`).
@@ -36143,7 +36174,7 @@ fn send_files(
             "-m" => {
                 if let Some(value) = args.get(index + 1) {
                     if let Ok(parsed) = String::from_utf8_lossy(value).parse::<usize>() {
-                        max = parsed;
+                        max = if parsed == 0 { usize::MAX } else { parsed };
                     }
                 }
                 index += 2;
@@ -36173,53 +36204,61 @@ fn send_files(
             }
         }
     }
-    // Stream compact rows in depot order. `-m` is applied by the selector, so
-    // an unconstrained listing never builds a full result vector and never
-    // clones a body or revision history.
+    // Stream compact rows in depot order. `-m` is applied after `-e`
+    // exclusion, so deleted rows do not consume the limit; each operand is
+    // reported independently like the reference command.
     let listing_started = std::time::Instant::now();
-    let mut live_rows = 0usize;
-    let stats = for_each_listing_row(
-        state,
-        root,
-        user,
-        &patterns,
-        max,
-        metadata_store_reads(),
-        |rec| {
-            if exclude_deleted && deletes_file(&rec.head_action) {
-                return Ok(());
-            }
-            live_rows += 1;
-            let rev = format!("#{}", rec.head_rev);
-            let change = format!("change {}", rec.head_change);
-            send_message_line(
-                stream,
-                "352327915",
-                "%depotFile%%depotRev% - %action% %change% (%type%)",
-                &[
-                    ("depotFile", rec.depot.as_str()),
-                    ("depotRev", rev.as_str()),
-                    ("action", rec.head_action.as_str()),
-                    ("change", change.as_str()),
-                    ("type", rec.head_type.as_str()),
-                ],
-            )
-        },
-    )?;
-    metadata::metrics().record_listing(stats.selected, listing_started.elapsed());
-    if live_rows == 0 {
-        if stats.matched && (!exclude_deleted || max == 0) {
-            return send_release(stream);
-        }
-        if !patterns.is_empty() {
+    let excluded = |action: &str| exclude_deleted && deletes_file(action);
+    let operands: Vec<String> = if patterns.is_empty() {
+        vec![String::new()]
+    } else {
+        patterns
+    };
+    let mut left = max;
+    let mut selected = 0usize;
+    for operand in operands {
+        let pats: Vec<String> = if operand.is_empty() {
+            Vec::new()
+        } else {
+            vec![operand.clone()]
+        };
+        let stats = for_each_listing_row_filtered(
+            state,
+            root,
+            user,
+            &pats,
+            left,
+            metadata_store_reads(),
+            &excluded,
+            |rec| {
+                let rev = format!("#{}", rec.head_rev);
+                let change = format!("change {}", rec.head_change);
+                send_message_line(
+                    stream,
+                    "352327915",
+                    "%depotFile%%depotRev% - %action% %change% (%type%)",
+                    &[
+                        ("depotFile", rec.depot.as_str()),
+                        ("depotRev", rev.as_str()),
+                        ("action", rec.head_action.as_str()),
+                        ("change", change.as_str()),
+                        ("type", rec.head_type.as_str()),
+                    ],
+                )
+            },
+        )?;
+        selected += stats.selected;
+        left = left.saturating_sub(stats.selected);
+        if !stats.matched && !operand.is_empty() {
             let refusal = {
                 let st = state.read_ok();
-                pick::Pick::parse(&st, client, "", &patterns[0]).map(|pick| pick.nothing(&st, client, false))
+                pick::Pick::parse(&st, client, "", &operand)
+                    .map(|pick| pick.nothing(&st, client, false))
             };
             pick::refuse(stream, &refusal.unwrap_or_else(|refusal| refusal))?;
         }
-        return send_release(stream);
     }
+    metadata::metrics().record_listing(selected, listing_started.elapsed());
     send_release(stream)
 }
 
@@ -44583,8 +44622,15 @@ mod stream_creation_tests {
                     && frame.get_str("argc") == Some(operand)
             })
         };
+        let missing_mark = |frames: &[Message], fmt: &str, operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some(fmt) && frame.get_str("argc") == Some(operand)
+            })
+        };
         let rev1 = format!("{depot}#1");
         let rev2 = format!("{depot}#2");
+        let rev99 = format!("{depot}#99");
+        let dated = format!("{depot}@2000/01/01");
         for prog in [None, Some("p4/LINUX26X86_64/2026.2")] {
             let frames = files(&["-e", depot], prog);
             assert!(no_such(&frames, depot), "{prog:?}: {frames:#?}");
@@ -44602,6 +44648,26 @@ mod stream_creation_tests {
 
             let frames = files(&["-e", &rev2], prog);
             assert!(no_such(&frames, &rev2), "{prog:?}: {frames:#?}");
+
+            let frames = files(&["-e", &rev99], prog);
+            assert!(
+                missing_mark(
+                    &frames,
+                    "[%argc% - no|No] file(s) at that revision.",
+                    &rev99
+                ),
+                "{prog:?}: {frames:#?}"
+            );
+
+            let frames = files(&["-e", &dated], prog);
+            assert!(
+                missing_mark(
+                    &frames,
+                    "[%argc% - no|No] file(s) as of that date.",
+                    &dated
+                ),
+                "{prog:?}: {frames:#?}"
+            );
 
             let frames = files(&[depot], prog);
             assert!(
@@ -44637,6 +44703,80 @@ mod stream_creation_tests {
         assert!(!has_fmt(&frames, "must sync/resolve"), "{frames:#?}");
         let st = state.read_ok();
         assert_eq!(st.opened.values().next().map(|o| o.action.as_str()), Some("edit"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_of_a_moved_file_warns_with_moved_wording() {
+        let (root, state, ws) = case_workspace("edit-moved-warning");
+        let depot = "//depot/wd/mv1.txt";
+        seed_source_file(&root, &state, depot, b"moved\n", "add");
+        add_second_revision(&root, &state, depot, "move/delete", b"moved\n");
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", depot);
+            st.have.insert(key.clone(), format!("{ws}/wd/mv1.txt"));
+            st.have_rev.insert(key, 1);
+        }
+        let frames = run(&root, &state, &[p4_args("user-edit", &ws, &["wd/mv1.txt"])]);
+        assert!(
+            frames.iter().any(|f| {
+                f.get_str("fmt0") == Some("%depotFile% - warning: %action% of moved file")
+                    && f.get_str("depotFile") == Some(depot)
+                    && f.get_str("action") == Some("edit")
+            }),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "must sync/resolve"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.opened.values().next().map(|o| o.action.as_str()), Some("edit"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn own_client_files_excludes_deleted_before_limit_and_handles_mixed_operands() {
+        let (root, state, ws) = case_workspace("own-files-e-limit");
+        for (name, action) in [("a", "delete"), ("b", "add"), ("c", "add")] {
+            let depot = format!("//depot/wd/{name}.txt");
+            seed_source_file(&root, &state, &depot, b"body\n", "add");
+            if action == "delete" {
+                add_second_revision(&root, &state, &depot, action, b"body\n");
+            }
+        }
+        let files = |args: &[&str]| run(&root, &state, &[cwd_args("user-files", &ws, args)]);
+        let rows = |frames: &[Message]| -> Vec<String> {
+            frames
+                .iter()
+                .filter_map(|f| f.get_str("depotFile").map(str::to_string))
+                .collect()
+        };
+        let no_such = |frames: &[Message], operand: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("[%argc% - no|No] such file(s).")
+                    && frame.get_str("argc") == Some(operand)
+            })
+        };
+        let all = "//depot/wd/...";
+        let b = "//depot/wd/b.txt";
+        let c = "//depot/wd/c.txt";
+        let a = "//depot/wd/a.txt";
+
+        let frames = files(&["-e", "-m", "1", all]);
+        assert_eq!(rows(&frames), [b], "{frames:#?}");
+        let frames = files(&["-e", "-m", "2", all]);
+        assert_eq!(rows(&frames), [b, c], "{frames:#?}");
+        let frames = files(&["-e", "-m", "0", all]);
+        assert_eq!(rows(&frames), [b, c], "{frames:#?}");
+        let frames = files(&["-m", "0", all]);
+        assert_eq!(rows(&frames), [a, b, c], "{frames:#?}");
+
+        let frames = files(&["-e", "-m", "0", a]);
+        assert!(rows(&frames).is_empty(), "{frames:#?}");
+        assert!(no_such(&frames, a), "{frames:#?}");
+
+        let frames = files(&["-e", a, b]);
+        assert_eq!(rows(&frames), [b], "{frames:#?}");
+        assert!(no_such(&frames, a), "{frames:#?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -44686,7 +44826,7 @@ mod stream_creation_tests {
             "{frames:#?}"
         );
         assert!(!has_fmt(&frames, "Merges still pending"), "{frames:#?}");
-        {
+        let change = {
             let st = state.read_ok();
             assert_eq!(
                 st.have_rev.get(&have_key("wsa", depot)).copied(),
@@ -44700,7 +44840,38 @@ mod stream_creation_tests {
             );
             let change = st.opened.values().next().unwrap().change;
             assert!(change > 0 && st.changes[&change].status == "pending");
-        }
+            change
+        };
+
+        // Repeating submit -c on the pending change before sync reports the
+        // pending merge only, not the out-of-date lines again.
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-submit", &ws, &["-c", &change.to_string()])],
+        );
+        let lines = message_lines(&frames);
+        assert!(
+            lines.contains(&format!("//wsa/wg/a.txt - must resolve {depot}#2")),
+            "{lines:?}"
+        );
+        assert!(
+            has_fmt(&frames, "Merges still pending -- use 'resolve' to merge files."),
+            "{frames:#?}"
+        );
+        assert!(
+            has_fmt(
+                &frames,
+                "Submit failed -- fix problems above then use 'p4 submit -c %change%'."
+            ),
+            "{frames:#?}"
+        );
+        assert!(!has_fmt(&frames, "Out of date files must be resolved or reverted."), "{frames:#?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("must resolve before submitting")),
+            "{lines:?}"
+        );
+        assert_eq!(state.read_ok().resolves.len(), 1);
 
         let opened = run(&root, &state, &[p4_args("user-opened", &ws, &[])]);
         let row = opened
@@ -61130,10 +61301,19 @@ mod metadata_read_tests {
         use_store: bool,
     ) -> (Vec<FileListRow>, ListingStats) {
         let mut rows = Vec::new();
-        let stats = for_each_listing_row(state, root, user, patterns, max, use_store, |row| {
-            rows.push(row);
-            Ok(())
-        })
+        let stats = for_each_listing_row_filtered(
+            state,
+            root,
+            user,
+            patterns,
+            max,
+            use_store,
+            &|_| false,
+            |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
         .unwrap();
         (rows, stats)
     }
@@ -61318,10 +61498,11 @@ mod metadata_read_tests {
         state.protects = "write alice * * //...\nread alice * * -//depot/hidden.txt\n".to_string();
         let (root, root_s) = persisted("listing-access", &mut state);
         let state = Arc::new(RwLock::new(state));
-        let cases: [&[&str]; 4] = [
+        let cases: [&[&str]; 5] = [
             &["//depot/..."],
             &["-e", "//depot/..."],
             &["-m", "2", "//depot/..."],
+            &["-e", "-m", "1", "//depot/..."],
             &["-e", "-m", "2", "//depot/..."],
         ];
 
@@ -61340,11 +61521,11 @@ mod metadata_read_tests {
         assert!(b < c, "depot order changed");
         assert!(!text.contains("a.deleted"));
 
-        // -m limits the selected rows before -e drops deleted entries.
+        // -e drops deleted entries before -m limits the selected live rows.
         let text = run_files(&state, &root_s, "alice", &["-e", "-m", "2", "//depot/..."]);
         assert!(!text.contains("a.deleted"));
         assert!(text.contains("//depot/b.txt"));
-        assert!(!text.contains("//depot/c.txt"));
+        assert!(text.contains("//depot/c.txt"));
         match previous {
             Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
