@@ -23,7 +23,7 @@ cargo test --locked -p forcecraft --bin forcecraft verify_reports
 Review-fix verify tests
 -----------------------
 cargo test --locked -p forcecraft --bin forcecraft verify
-  16 passed, 0 failed:
+  17 passed, 0 failed:
   - verify_selectors_and_archive_warnings_match_reference: regular pending
     selector refusals, unknown-depot wording, past-date/backwards/#none/missing
     warnings with reference codes and exit status, empty-operand handling with
@@ -66,10 +66,17 @@ cargo test --locked -p forcecraft --bin forcecraft verify
   - verify_date_selector_bounds_match_reference: 1e6/1e9 hour/minute fields
     and near-limit accepted dates return rows, 1e12/2147483648 fields reject
     with invalid-date error code 822351973 exit 1, wrapped 4294967295/6 and
-    1e12-second selectors warn as past dates, and 1970 epoch-zero is rejected.
+    1e12-second selectors warn as past dates, UTC epoch zero is accepted, and
+    pre-epoch/future-day selectors follow reference.
   - out_of_range_dates_bounds_match_reference_and_do_not_spin (pick parser):
     signed-32-bit field wrapping bounds, normalized large day/month results,
-    epoch boundary, and bounded repeated parsing under a generous timer.
+    UTC/London/New_York epoch and future-day boundaries, and bounded repeated
+    parsing under a generous timer.
+  - verify_epoch_timezone_boundaries_match_reference: UTC epoch-zero accepted
+    and pre-epoch rejected; Europe/London 00:59:59 rejected and 01:00:00
+    accepted (including -A and files); America/New_York 18:59:59 rejected,
+    19:00:00 epoch-zero and local midnight accepted; future-day 1970/01/32 and
+    1969/12/32 accepted across all three zones.
   - verify_shelf_and_paths_apply_file_permissions_without_leaks,
     verify_denied_read_right_and_per_file_admin_fail_closed and
     verify_global_shelf_keeps_per_file_protections remain passing.
@@ -129,13 +136,14 @@ cargo test --locked -p forcecraft --bin forcecraft undo
 Full server suite
 -----------------
 cargo test --locked -p forcecraft
--> 1051 passed, 0 failed, 1 ignored
-   (265 library, 758 binary with 1 ignored, 23 replication_forward,
+-> 1052 passed, 0 failed, 1 ignored
+   (265 library, 759 binary with 1 ignored, 23 replication_forward,
     5 server_cli, 0 doc-tests)
 This is merged master db72859 (#743/#746/#747/#751) at 1034 passed/1 ignored
-plus the seventeen #745 focused tests (four original, three follow-up
-protection, four review-fix verify, three selector-edge and three bounded-date
-and missing-path archive tests); no existing test was removed or weakened
+plus the eighteen #745 focused tests (four original, three follow-up
+protection, four review-fix verify, three selector-edge, three bounded-date
+and missing-path archive tests and one epoch-timezone boundary test); no
+existing test was removed or weakened
 except the deliberate delete-outdated expectation updated to match the
 reference (submit of an open delete at an older workspace revision no longer
 demands a resolve). The merge preserves #746/#751 behavior and tests.
@@ -191,8 +199,17 @@ near-limit hour/minute/second/day/year fields, 4294967295/6 wrap values,
 2147483648 month wrap, 1970 epoch boundary, extreme files/print parsing
 without timeouts, and -A missing-path selectors (@=N, #rev, @ranges,
 dates/zero, bare pending @N, explicit pending refusal, plain summary) plus
-unknown-depot must-refer errors. The 66-command, 78-case selector-edge,
-188/3 and 24/24 probes were rerun after these fixes with the same results.
+unknown-depot must-refer errors.
+
+An epoch-boundary timezone probe compared 84 command lines byte for byte
+(28 per timezone) against the reference client/server under TZ=UTC,
+TZ=Europe/London and TZ=America/New_York: 84 passed, 0 failed. It covered
+1970 local-midnight boundaries (UTC epoch zero accepted; London 00:59:59
+rejected and 01:00:00 accepted; New_York 18:59:59 rejected, 19:00:00
+epoch-zero and local midnight accepted), future-day selectors 1970/01/32 and
+1969/12/32 across all zones, and matching files/-A output and exit status.
+The 66-command, 78-case selector-edge, 188/3, 24/24 and 52-case probes were
+rerun after these fixes with the same results.
 
 A second disposable two-server probe compared undo of a first revision with a
 later edit, undo of a first change, undo into the default and numbered
@@ -253,14 +270,18 @@ Changed files
   validation before its summary, archive range/date warning families,
   zero-change date routing and `@=0` not treated as a shelf operand by
   files/print); missing-path archive selector warnings before the summary
-  with unknown-depot refusal precedence; seventeen focused tests (four
-  original, three protection follow-up, four review-fix, three selector-edge
-  and three bounded-date/missing-path archive tests).
+  with unknown-depot refusal precedence; epoch-boundary timezone tests for
+  UTC/Europe/London/America/New_York; eighteen focused tests (four original,
+  three protection follow-up, four review-fix, three selector-edge, three
+  bounded-date/missing-path archive and one epoch-timezone boundary test).
 - Server/src/pick.rs: invalid `@=` selector errors preserve the `=` in the
   reported `arg` value (so `@=abc` renders as `'@=abc'`); shared parser now
   parses numeric date fields as signed 32-bit values with constant-time
-  civil-day normalisation, rejects dates at/before the epoch and overflowing
-  conversions, applies reference-compatible component bounds (accepting 1e6/
+  civil-day normalisation, validates the converted local epoch (rejecting
+  negative epochs and overflowing conversions while accepting epoch zero;
+  future-day selectors keep the reference no-upper-date result across zones
+  and pre-epoch dates), applies reference-compatible component bounds
+  (accepting 1e6/
   1e9 and near-limit 2147483647, rejecting 1e12 hour/minute and 2147483648
   fields), handles multipart numeric `@` change ranges, reports zero-change
   selectors as date warnings, and passes known-file status through print's
@@ -295,9 +316,12 @@ Residual boundaries
   sizes; --compressed, -b and -z are accepted without changing output.
 - Shared selector parsing covers multipart numeric `@` change components and
   date-like selectors within signed 32-bit reference field parsing; numeric
-  fields outside that reference-compatible/wrapped shape are rejected, and
-  non-numeric multipart label/client/date combinations and arbitrary malformed
-  date text outside the numeric date/time shape retain existing behaviour.
+  fields outside that reference-compatible/wrapped shape are rejected, dates
+  converting before the local epoch are rejected while epoch zero is accepted,
+  future-day selectors keep the reference no-upper-date result across zones
+  and pre-epoch dates, and non-numeric multipart label/client/date
+  combinations and arbitrary malformed date text outside the numeric
+  date/time shape retain existing behaviour.
 - A corrupt archive that the reference reports as `BAD! (open failed)` is
   represented here by storage rather than a gzip archive: missing or
   unreadable blobs and `content_size > 0` bodies without content/content id

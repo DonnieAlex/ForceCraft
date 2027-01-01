@@ -48618,46 +48618,100 @@ mod stream_creation_tests {
             assert_eq!(stdout, [f2.clone(), f1.clone()], "{arg}");
             assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
         };
-        for arg in [
-            "//depot/file.txt@2026/01/01:1000000:00:00",
-            "//depot/file.txt@2026/01/01:1000000000:00:00",
-            "//depot/file.txt@2026/01/01:00:1000000000:00",
-            "//depot/file.txt@2026/01/01:00:00:1000000000",
-            "//depot/file.txt@2026/01/01:2147483647:00:00",
-            "//depot/file.txt@2147483647/01/01",
-            "//depot/file.txt@2026/01/2147483647",
-            "//depot/file.txt@2026/2147483647/01",
-            "//depot/file.txt@2026/2147483648/01",
-        ] {
-            rows(arg);
-        }
-        for arg in [
-            "//depot/file.txt@2026/01/01:1000000000000:00:00",
-            "//depot/file.txt@2026/01/01:00:1000000000000:00",
-            "//depot/file.txt@2026/01/01:2147483648:00:00",
-            "//depot/file.txt@2026/01/01:00:2147483648:00",
-            "//depot/file.txt@2147483648/01/01",
-            "//depot/file.txt@2026/01/2147483648",
-            "//depot/file.txt@1970/01/01",
-        ] {
-            let line = format!("Invalid changelist/client/label/date '{arg}'.");
-            let line = line.replace("//depot/file.txt", "");
-            let frames = go(&[arg]);
-            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
-            assert!(
-                frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")),
-                "{arg}: {frames:?}"
+        crate::datetime::with_timezone("UTC", || {
+            for arg in [
+                "//depot/file.txt@2026/01/01:1000000:00:00",
+                "//depot/file.txt@2026/01/01:1000000000:00:00",
+                "//depot/file.txt@2026/01/01:00:1000000000:00",
+                "//depot/file.txt@2026/01/01:00:00:1000000000",
+                "//depot/file.txt@2026/01/01:2147483647:00:00",
+                "//depot/file.txt@2147483647/01/01",
+                "//depot/file.txt@2026/01/2147483647",
+                "//depot/file.txt@2026/2147483647/01",
+                "//depot/file.txt@2026/2147483648/01",
+                "//depot/file.txt@1970/01/32",
+                "//depot/file.txt@1969/12/32",
+            ] {
+                rows(arg);
+            }
+            for arg in [
+                "//depot/file.txt@2026/01/01:1000000000000:00:00",
+                "//depot/file.txt@2026/01/01:00:1000000000000:00",
+                "//depot/file.txt@2026/01/01:2147483648:00:00",
+                "//depot/file.txt@2026/01/01:00:2147483648:00",
+                "//depot/file.txt@2147483648/01/01",
+                "//depot/file.txt@2026/01/2147483648",
+                "//depot/file.txt@1969/12/31:23:59:59",
+            ] {
+                let line = format!("Invalid changelist/client/label/date '{arg}'.");
+                let line = line.replace("//depot/file.txt", "");
+                let frames = go(&[arg]);
+                assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+                assert!(
+                    frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")),
+                    "{arg}: {frames:?}"
+                );
+                let (stdout, stderr, exit) = verify_client_outcome(&frames);
+                assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+                assert_eq!(stderr, [line], "{arg}");
+                assert_eq!(exit, 1, "{arg}");
+            }
+            for arg in [
+                "//depot/file.txt@2026/01/01:00:00:1000000000000",
+                "//depot/file.txt@2026/01/01:4294967295:00:00",
+                "//depot/file.txt@2026/01/01:4294967296:00:00",
+                "//depot/file.txt@1970/01/01",
+                "//depot/file.txt@1970/01/01:00:00:00",
+            ] {
+                let line = format!("{arg} - no file(s) as of that date.");
+                let frames = go(&[arg]);
+                assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+                assert!(
+                    frames.iter().any(|frame| frame.get_str("code0") == Some("554768779")),
+                    "{arg}: {frames:?}"
+                );
+                let (stdout, stderr, exit) = verify_client_outcome(&frames);
+                assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+                assert_eq!(stderr, [line], "{arg}");
+                assert_eq!(exit, 0, "{arg}");
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_epoch_timezone_boundaries_match_reference() {
+        let (root, state, ws) = case_workspace("verify-epoch-tz");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            let mut file = move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"file 1\n".to_vec()),
+                    (2, 2, "edit", b"file 2\n".to_vec()),
+                ],
             );
-            let (stdout, stderr, exit) = verify_client_outcome(&frames);
-            assert!(stdout.is_empty(), "{arg}: {stdout:?}");
-            assert_eq!(stderr, [line], "{arg}");
-            assert_eq!(exit, 1, "{arg}");
+            for revision in &mut file.revisions {
+                revision.time = 1_800_000_000;
+            }
+            file.head_time = 1_800_000_000;
+            file.head_mod_time = 1_800_000_000;
+            st.files.insert("//depot/file.txt".into(), file);
         }
-        for arg in [
-            "//depot/file.txt@2026/01/01:00:00:1000000000000",
-            "//depot/file.txt@2026/01/01:4294967295:00:00",
-            "//depot/file.txt@2026/01/01:4294967296:00:00",
-        ] {
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let f2 = format!("//depot/file.txt#2 - edit change 2 (text) {}", md5_hex(b"file 2\n"));
+        let f1 = format!("//depot/file.txt#1 - add change 1 (text) {}", md5_hex(b"file 1\n"));
+        let rows = |arg: &str| {
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [f2.clone(), f1.clone()], "{arg}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert_eq!(stdout, [f2.clone(), f1.clone()], "{arg}");
+            assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
+        };
+        let warning = |arg: &str| {
             let line = format!("{arg} - no file(s) as of that date.");
             let frames = go(&[arg]);
             assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
@@ -48669,6 +48723,67 @@ mod stream_creation_tests {
             assert!(stdout.is_empty(), "{arg}: {stdout:?}");
             assert_eq!(stderr, [line], "{arg}");
             assert_eq!(exit, 0, "{arg}");
+        };
+        let error = |arg: &str| {
+            let line = format!("Invalid changelist/client/label/date '{}'.", &arg[arg.find('@').unwrap()..]);
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")),
+                "{arg}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+            assert_eq!(stderr, [line], "{arg}");
+            assert_eq!(exit, 1, "{arg}");
+        };
+        crate::datetime::with_timezone("UTC", || {
+            warning("//depot/file.txt@1970/01/01:00:00:00");
+            error("//depot/file.txt@1969/12/31:23:59:59");
+            rows("//depot/file.txt@1970/01/32");
+            rows("//depot/file.txt@1969/12/32");
+        });
+        if std::path::Path::new("/usr/share/zoneinfo/Europe/London").is_file() {
+            crate::datetime::with_timezone("Europe/London", || {
+                for arg in [
+                    "//depot/file.txt@1970/01/01:00:00:00",
+                    "//depot/file.txt@1970/01/01:00:00:01",
+                    "//depot/file.txt@1970/01/01:00:59:59",
+                ] {
+                    error(arg);
+                }
+                let line = "Invalid changelist/client/label/date '@1970/01/01:00:59:59'.";
+                let frames = go(&["-A", "//depot/file.txt@1970/01/01:00:59:59"]);
+                assert_eq!(verify_render(&frames), [line.to_string()]);
+                assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")));
+                let (_, stderr, exit) = verify_client_outcome(&frames);
+                assert_eq!(stderr, [line.to_string()]);
+                assert_eq!(exit, 1);
+                let files = run(
+                    &root,
+                    &state,
+                    &[verify_reference_args(
+                        "user-files",
+                        &ws,
+                        &["//depot/file.txt@1970/01/01:00:59:59"],
+                    )],
+                );
+                assert_eq!(verify_render(&files), [line.to_string()]);
+                assert!(files.iter().any(|frame| frame.get_str("code0") == Some("822351973")));
+                warning("//depot/file.txt@1970/01/01:01:00:00");
+                warning("//depot/file.txt@1970/01/01:01:00:01");
+                rows("//depot/file.txt@1970/01/32");
+                rows("//depot/file.txt@1969/12/32");
+            });
+        }
+        if std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            crate::datetime::with_timezone("America/New_York", || {
+                error("//depot/file.txt@1969/12/31:18:59:59");
+                warning("//depot/file.txt@1969/12/31:19:00:00");
+                warning("//depot/file.txt@1970/01/01:00:00:00");
+                rows("//depot/file.txt@1970/01/32");
+                rows("//depot/file.txt@1969/12/32");
+            });
         }
         let _ = std::fs::remove_dir_all(&root);
     }

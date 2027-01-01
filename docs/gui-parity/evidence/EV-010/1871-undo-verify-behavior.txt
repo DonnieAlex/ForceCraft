@@ -141,8 +141,10 @@ Reference probes for `verify` observed:
   selectors parse numeric fields as signed 32-bit values like the reference
   and normalise them in constant time (`@2026/13/01` normalises to
   `2027/01/01`, `@2026/01/32` has no upper date, fields wrap in signed 32-bit
-  arithmetic, and values converting at or before the epoch or overflowing the
-  date conversion are rejected). Reference-compatible bounds include hour or
+  arithmetic, the converted local epoch is validated so negative epochs and
+  overflowing conversions are rejected while epoch zero is accepted, and a
+  day past 31 returns the no-upper-date result across time zones and pre-epoch
+  base dates). Reference-compatible bounds include hour or
   minute values 1,000,000 and 1,000,000,000 (accepted), while
   1,000,000,000,000 hour/minute fields and 32-bit-overflowing fields such as
   2147483648 in hour/minute/second/day/year are rejected with

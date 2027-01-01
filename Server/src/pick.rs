@@ -153,6 +153,9 @@ fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
     else {
         return None;
     };
+    if *day_of_month > 31 {
+        return Some(i64::MAX);
+    }
     let month_minus_one = (*month as i32).wrapping_sub(1);
     let mut year = year.checked_add(i64::from(month_minus_one / 12))?;
     let mut month = i64::from(month_minus_one % 12 + 1);
@@ -169,13 +172,7 @@ fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
         .checked_add(*second)?;
     let extra_days = total.div_euclid(86_400);
     let time = total.rem_euclid(86_400);
-    let future_day = *day_of_month > 31;
-    let day_of_month = if future_day { 1 } else { *day_of_month };
-    let days = civil_days(year, month, day_of_month)?.checked_add(extra_days)?;
-    let wall = days.checked_mul(86_400)?.checked_add(time)?;
-    if wall <= 0 {
-        return None;
-    }
+    let days = civil_days(year, month, *day_of_month)?.checked_add(extra_days)?;
     let (year, month, day) = civil_from_days(days)?;
     if year <= 0 {
         return None;
@@ -190,7 +187,7 @@ fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
         (time % 3_600) / 60,
         time % 60,
     );
-    Some(if future_day { i64::MAX } else { epoch })
+    (epoch >= 0).then_some(epoch)
 }
 
 /// Seconds for a date selector, including reference-normalised out-of-range
@@ -956,12 +953,16 @@ mod tests {
                 "2026/01/01:00:00:1000000000000",
                 "2026/01/01:4294967295:00:00",
                 "2026/01/01:4294967296:00:00",
-                "1970/01/01:01:00:00",
             ] {
                 assert!(selector_date_seconds(value).is_some(), "{value}");
             }
             assert_eq!(selector_date_seconds("2026/01/2147483647"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("1970/01/01"), Some(0));
+            assert_eq!(selector_date_seconds("1970/01/01:00:00:00"), Some(0));
+            assert_eq!(selector_date_seconds("1970/01/01:00:00:01"), Some(1));
             assert_eq!(selector_date_seconds("1970/01/01:01:00:00"), Some(3_600));
+            assert_eq!(selector_date_seconds("1970/01/32"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("1969/12/32"), Some(i64::MAX));
             for value in [
                 "2026/01/01:1000000000000:00:00",
                 "2026/01/01:00:1000000000000:00",
@@ -970,8 +971,8 @@ mod tests {
                 "2026/01/01:00:00:2147483648",
                 "2147483648/01/01",
                 "2026/01/2147483648",
-                "1970/01/01",
                 "1969/12/31",
+                "1969/12/31:23:59:59",
             ] {
                 assert_eq!(selector_date_seconds(value), None, "{value}");
             }
@@ -986,6 +987,28 @@ mod tests {
                 start.elapsed()
             );
         });
+        if Path::new("/usr/share/zoneinfo/Europe/London").is_file() {
+            crate::datetime::with_timezone("Europe/London", || {
+                assert_eq!(selector_date_seconds("1970/01/01:00:00:00"), None);
+                assert_eq!(selector_date_seconds("1970/01/01:00:00:01"), None);
+                assert_eq!(selector_date_seconds("1970/01/01:00:59:59"), None);
+                assert_eq!(selector_date_seconds("1970/01/01:01:00:00"), Some(0));
+                assert_eq!(selector_date_seconds("1970/01/01:01:00:01"), Some(1));
+                assert_eq!(selector_date_seconds("1969/12/31:23:59:59"), None);
+                assert_eq!(selector_date_seconds("1970/01/32"), Some(i64::MAX));
+                assert_eq!(selector_date_seconds("1969/12/32"), Some(i64::MAX));
+            });
+        }
+        if Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            crate::datetime::with_timezone("America/New_York", || {
+                assert_eq!(selector_date_seconds("1969/12/31:18:59:59"), None);
+                assert_eq!(selector_date_seconds("1969/12/31:19:00:00"), Some(0));
+                assert_eq!(selector_date_seconds("1969/12/31:19:00:01"), Some(1));
+                assert_eq!(selector_date_seconds("1970/01/01:00:00:00"), Some(18_000));
+                assert_eq!(selector_date_seconds("1970/01/32"), Some(i64::MAX));
+                assert_eq!(selector_date_seconds("1969/12/32"), Some(i64::MAX));
+            });
+        }
     }
 
     #[test]

@@ -14,8 +14,8 @@ Result
 ------
   parity-server: 355 passed, 0 failed, 0 known differences, 355 total
   exit status 0; kept sandbox
-  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.3f83E7
-  (final bounded-date/missing-path rerun on current master db72859 including
+  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.2mSVDx
+  (final epoch-boundary rerun on current master db72859 including
   #743/#746/#747/#751; all 355 cases match with no active known labels)
 
 The pre-#745 baseline on current master db72859 was:
@@ -58,12 +58,15 @@ Verify and undo acceptance
   cases, including 1e6/1e9 accepted hour/minute fields, 1e12 and 2147483648
   rejected boundaries, 4294967295/6 wrapping, 1970 epoch boundary, extreme
   files/print parsing without timeouts, and -A missing-path selector warnings
-  with unknown-depot refusal precedence. Full details and boundaries are in
-  records 1871 and 1872.
-- The merged branch passes 1051 server tests with 1 ignored (including the
-  #746/#751 tests and #745 undo/verify/selector-edge/bounded-date tests), and
-  the release build and checks pass; details and exact counts are in record
-  1872.
+  with unknown-depot refusal precedence. An epoch-boundary timezone probe
+  matched all 84 cases (28 each under UTC, Europe/London and America/New_York),
+  covering epoch-zero acceptance, local negative-epoch rejection, converted
+  epoch validation and future-day selectors across zones. Full details and
+  boundaries are in records 1871 and 1872.
+- The merged branch passes 1052 server tests with 1 ignored (including the
+  #746/#751 tests and #745 undo/verify/selector-edge/bounded-date/epoch tests),
+  and the release build and checks pass; details and exact counts are in
+  record 1872.
 - The follow-up protection probe verified the reference refusal/omission
   wording and exit status for regular verify, `-S` shelf verify and `-A`
   archive verify on list-denied, administrator-denied and mixed operands,
