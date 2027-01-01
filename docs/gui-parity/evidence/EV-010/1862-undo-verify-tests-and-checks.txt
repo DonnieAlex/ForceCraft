@@ -35,9 +35,29 @@ cargo test --locked -p forcecraft --bin forcecraft undo_first
     existing branch credit on both files, creates no undid credit or resolve
     record, and clears open/have state after submit.
 
+Review follow-up protection tests
+---------------------------------
 cargo test --locked -p forcecraft --bin forcecraft verify
-  5 passed, 0 failed: the new verify test plus existing structured verify
-  fields, legacy password verification and hosted backup verification tests.
+  8 passed, 0 failed: the original verify test, three new protection tests
+  and the existing structured verify fields, legacy password verification and
+  hosted backup verification tests.
+  - verify_shelf_and_paths_apply_file_permissions_without_leaks: admin on
+    //... with list/read revoked on a shelved file omits it from `-S //...@=7`,
+    `-S @=7` and `-S -q //depot/open.txt@=7`; explicit shelf and regular
+    operands report protected namespace; pattern-only matches report no such
+    file(s); quiet still warns on denied explicit shelf operands; `-A`
+    matches the reference summary/protected behavior and rejects pending
+    shelf selectors.
+  - verify_denied_read_right_and_per_file_admin_fail_closed: a denied =read
+    right on an admin user fails closed with the no-permission refusal for
+    shelf, regular and archive verification and no digest is read/emitted;
+    admin rights on only some paths omit denied files from mixed patterns and
+    refuse explicit/pattern-only matches with the no-permission wording; no
+    admin grant anywhere refuses the command with the permission error.
+  - verify_global_shelf_keeps_per_file_protections: a non-owner with a
+    visible global shelf still gets per-file administrator checks and explicit
+    denials; a global shelf containing an unreadable file stays hidden as a
+    whole under the #744 rule and leaks no rows or digests.
 
 cargo test --locked -p forcecraft --bin forcecraft undo
   10 passed, 0 failed: the three new undo tests plus the existing undo
@@ -47,13 +67,14 @@ cargo test --locked -p forcecraft --bin forcecraft undo
 Full server suite
 -----------------
 cargo test --locked -p forcecraft
--> 997 passed, 0 failed, 1 ignored
-   (260 library, 709 binary with 1 ignored, 23 replication_forward,
+-> 1000 passed, 0 failed, 1 ignored
+   (260 library, 712 binary with 1 ignored, 23 replication_forward,
     5 server_cli, 0 doc-tests)
-This is the master 0ccab7b baseline of 993 passed/1 ignored plus the four new
-focused tests; no existing test was removed or weakened except the deliberate
-delete-outdated expectation updated to match the reference (submit of an open
-delete at an older workspace revision no longer demands a resolve).
+This is the master 0ccab7b baseline of 993 passed/1 ignored plus the four
+original #745 focused tests and three follow-up protection tests; no existing
+test was removed or weakened except the deliberate delete-outdated expectation
+updated to match the reference (submit of an open delete at an older
+workspace revision no longer demands a resolve).
 
 Reference differential probes (scratch, not committed)
 ------------------------------------------------------
@@ -65,7 +86,8 @@ invalid/missing/joined/clustered, -s, -v, -u, -u/-v conflicts, -t and -t -v,
 --compressed 0/2/missing, -b, -X, -R, -U, -A, -S, operand order/duplicates,
 client and depot missing paths, glob with no match, existing/delete-only
 revision selectors, #head/#none/#0/#rev/range/@change errors, and --only
-BAD/MISSING no-value arguments.
+BAD/MISSING no-value arguments. Re-running the same 66-command matrix after
+the protection follow-up gave 66 passed, 0 failed.
 
 A second disposable two-server probe compared undo of a first revision with a
 later edit, undo of a first change, undo into the default and numbered
@@ -75,6 +97,25 @@ workspace removal, have/fstat rows, changes representation, clean submit
 delete and post-submit state match the reference. The documented #172 residual
 remains unchanged: an addition that is already gone again still counts as
 up-to-date instead of opening another delete revision.
+
+Follow-up protection probes on a disposable reference server compared:
+- write-only user with no admin: all verify forms refuse with the permission
+  error, exit 1;
+- admin on //... with list/read excluded on a shelved file (owner and
+  non-owner): wildcard/selector omission, explicit protected-namespace
+  refusal, pattern-only no-such-file(s) warning, regular verify and -A
+  refusals, mixed allowed/denied shelf rows, -S -q warnings;
+- admin on some paths only (read/list allowed on the denied file): wildcard
+  omission, explicit and pattern-only no-permission warnings, regular verify
+  and -A behavior;
+- admin with only =read denied: the reference printed a digest, which this
+  server deliberately does not do (fail-closed refusal instead);
+- -A pending/shelved selector refusal (`Can't use a pending changelist
+  number for this command.`, exit 1), submitted selector no-file warning, and
+  list-denied wildcard archive summary.
+The ForceCraft regression tests reproduce the reference wording, fields,
+stream and exit status for these cases while adding the fail-closed denial for
+the denied read right and the #744 global-shelf hiding boundary.
 
 Release build and checks
 ------------------------
@@ -93,9 +134,13 @@ Changed files
 - Server/src/main.rs: verify argument parser and handler (all documented flags
   parsed, shared filespec matching, all non-delete revisions, quiet/error-only
   filters, digest/size/status reporting, reference usage and refusal messages),
-  read-only classification for verify, outdated_for_submit now allows an open
-  delete at an older have revision while keeping edit/integrate/move-delete
-  checks, removed the obsolete single-path depot helper, four focused tests.
+  per-file list/read/administrator permission checks for regular, `-S` shelf
+  and `-A` archive verification, verify-specific admin-anywhere command gate,
+  archive pending/submitted selector handling, read-only classification for
+  verify, outdated_for_submit now allows an open delete at an older have
+  revision while keeping edit/integrate/move-delete checks, removed the
+  obsolete single-path depot helper, seven focused tests (four original plus
+  three protection follow-up tests).
 - scripts/parity-server.known: removed the single line `end: verify` (the
   preceding section comment line was left in place, per the edit boundary).
 - docs/gui-parity/evidence/EV-010/README.md and records 1861-1863.
@@ -105,9 +150,13 @@ Changed files
 Residual boundaries
 -------------------
 - Verify -Z prints normal revision rows rather than the reference storage-table
-  format; -S verifies selected shelf entries in the normal row shape; -A/-U
-  report the no-archive/no-unloaded summary without separate archive or unload
-  verification passes.
+  format; -S verifies selected shelf entries in the normal row shape; -U
+  reports the no-unloaded summary; -A applies the permission gate and
+  pending-selector refusal but still reports the no-archive summary without a
+  separate archive verification pass.
+- A denied `=read` right is refused fail-closed instead of reproducing the
+  reference digest; a global shelf with any unreadable file remains hidden as
+  a whole under the #744 shelf-visibility rule.
 - Undo of an addition that is already gone again remains the documented #172
   up-to-date response; undo of other first revisions and first changes now
   submits without dangling resolve, credit, have, open or pending state.

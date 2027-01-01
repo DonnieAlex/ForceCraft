@@ -13,7 +13,8 @@ Result
 ------
   parity-server: 350 passed, 0 failed, 5 known differences, 355 total
   exit status 0; kept sandbox
-  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.CK0qzh
+  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.ISj7uN
+  (rerun after the protection follow-up; same totals and active labels)
 
 The baseline on master 0ccab7b was:
   349 passed, 0 failed, 6 known differences, 355 total
@@ -48,6 +49,15 @@ Verify and undo acceptance
   revision/first-change probes match reference output, exit status and
   workspace/state transitions apart from the documented #172 addition-gone
   residual. Full details and boundaries are in records 1861 and 1862.
+- The follow-up protection probe verified the reference refusal/omission
+  wording and exit status for regular verify, `-S` shelf verify and `-A`
+  archive verify on list-denied, administrator-denied and mixed operands,
+  including pending-selector `-A` refusals and global shelves. ForceCraft
+  fails closed where the reference leaked a digest under a denied `=read`
+  right and keeps the existing #744 whole-shelf hiding rule for a global
+  shelf containing an unreadable file; no denied metadata or digest is
+  emitted. The parity totals above are unchanged because the harness user is
+  a super user.
 
 Every release tag remains a testing-only build not for production or
 important data.

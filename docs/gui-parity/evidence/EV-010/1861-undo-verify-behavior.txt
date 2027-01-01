@@ -92,11 +92,61 @@ status. Missing bodies or digest mismatches end the row with `MISSING!` or
 `BAD!`. `verify` is classified read-only so the handler does not rewrite the
 state snapshot.
 
+Verify permission checks (follow-up)
+------------------------------------
+Reference probes with explicit protection tables observed:
+- `verify` requires administrator access somewhere: with only write access
+  anywhere it prints `You don't have permission for this operation.` on
+  stderr and exits 1.
+- Per file it requires list access and administrator rights on that path.
+  When list/read is denied on a shelved or depot file, `verify -S //...@=7`,
+  `verify -S @=7`, `verify //...` and `verify //depot/*` omit the denied rows
+  silently when other rows are visible; an explicit path prints
+  `path - protected namespace - access denied.` on stderr with exit 0
+  (`path` includes the `@=7` selector for shelf operands). A wildcard that
+  matches only list-denied files prints `pattern - no such file(s).`.
+  When list/read remains but administrator rights on the path are missing,
+  explicit or pattern-only matches print
+  `operand - no permission for operation on file(s).` on stderr with exit 0;
+  mixed results print the allowed rows only.
+- `verify -A` applies the same per-file permission gate before its summary:
+  allowed explicit operands and wildcards print
+  `operand - file(s) already have digests.`; list-denied explicit paths print
+  the protected-namespace refusal; administrator-denied explicit or
+  pattern-only matches print the no-permission refusal; list-denied wildcard
+  operands still print the already-have-digests summary, matching the
+  reference. `-A` with a pending or shelved `@=change` selector prints
+  `Can't use a pending changelist number for this command.` on stderr and
+  exits 1; a submitted change selector prints
+  `operand - no file(s) at that changelist number.`.
+- A reference administrator with only the `=read` right denied on a file
+  still printed its digest; this server fails closed instead, treating a
+  denied read right as the no-permission refusal and never reading or
+  emitting the denied body or digest.
+- A visible global shelf is still checked per file for list, read and
+  administrator rights; a global shelf with a file the non-owner cannot read
+  remains hidden as a whole under the existing #744 shelf-visibility rule,
+  so no row or digest leaks. Owner shelves remain visible to the owner but
+  apply the same per-file checks, so revoking access after shelving hides
+  metadata and digests from the owner as well.
+
+Before: `verify_shelf_operand` emitted every selected shelf row/digest/type
+after only the owner/global shelf-wide visibility check; regular verify
+skipped unreadable files and reported a missing path, and `-A` returned its
+summary without per-file checks.
+
+After: regular verify, `-S` shelf verify and `-A` all use the same per-file
+list/read/administrator gate before reading content or computing a digest,
+with the reference warning wording and exit status for omitted, protected,
+permission-denied and pending-selector cases; the denied branches perform no
+content or digest read.
+
 Remaining verification depth outside this issue: `-Z` accepts the flag and
 prints the normal revision rows rather than the reference storage-table
 format; `-S` verifies a selected shelf's stored entries in the normal row
-shape, and `-A`/`-U` report the no-archive/no-unloaded summary without a
-separate archive or unload verification pass. These depths were not needed
+shape; `-U` reports the no-unloaded summary; and `-A` applies the permission
+gate and pending-selector refusal but still reports the no-archive summary
+without a separate archive verification pass. These depths were not needed
 by the parity case and are recorded here as residual boundaries.
 
 Every release tag remains a testing-only build not for production or

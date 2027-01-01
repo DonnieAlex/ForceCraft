@@ -24733,7 +24733,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
             }
 
             "user-verify" => {
-                if !require_admin(&mut stream, state, &user)? {
+                if !require_verify_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let args: Vec<String> =
@@ -34827,6 +34827,105 @@ fn verify_send_error(stream: &mut impl Write, error: VerifyArgError) -> std::io:
     }
 }
 
+/// Whether `user` may run verify: an administrator somewhere or a super user.
+/// The per-file checks then decide which requested paths may be verified.
+fn verify_has_admin_anywhere(st: &State, user: &str) -> bool {
+    if is_admin_user(st, user) {
+        return true;
+    }
+    protects::rules(&st.protects).any(|(_, rule)| {
+        !rule.exclude
+            && matches!(rule.mode, "admin" | "super")
+            && protects::applies(st, &rule, user)
+    })
+}
+
+fn require_verify_admin(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    user: &str,
+) -> std::io::Result<bool> {
+    let ok = {
+        let st = state.read_ok();
+        verify_has_admin_anywhere(&st, user)
+    };
+    if !ok {
+        deny_permission(stream)?;
+        send_release(stream)?;
+    }
+    Ok(ok)
+}
+
+enum VerifyAccess {
+    Allowed,
+    ListDenied,
+    PermissionDenied,
+}
+
+/// The reference verify permission gate for one depot path: list access is
+/// required first, then read access and administrator rights on the path.
+/// A denied right or lower level is refused rather than leaking a digest.
+fn verify_access(st: &State, user: &str, depot: &str) -> VerifyAccess {
+    if is_super_user(st, user) {
+        return VerifyAccess::Allowed;
+    }
+    if !has_list_access(st, user, depot) {
+        return VerifyAccess::ListDenied;
+    }
+    let can_read = has_read_access(st, user, depot);
+    let can_verify = matches!(protection_for(st, user, depot), Some("admin") | Some("super"));
+    if !can_read || !can_verify {
+        return VerifyAccess::PermissionDenied;
+    }
+    VerifyAccess::Allowed
+}
+
+fn verify_operand_specific(typed: &str) -> bool {
+    let path = typed.split(['#', '@']).next().unwrap_or(typed);
+    !path.is_empty() && !typed.starts_with(['#', '@']) && !is_pattern(path)
+}
+
+fn shelf_operand_specific(operand: &str) -> bool {
+    split_shelf_spec(operand).map_or(false, |(path, _)| !path.is_empty() && !is_pattern(path))
+}
+
+fn verify_list_denied(stream: &mut impl Write, typed: &str, specific: bool) -> std::io::Result<()> {
+    if specific {
+        send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - protected namespace - access denied.",
+            &[("pattern", typed)],
+        )
+    } else {
+        send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - no such file(s).",
+            &[("pattern", typed)],
+        )
+    }
+}
+
+fn verify_permission_denied(stream: &mut impl Write, typed: &str) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "554768753",
+        "[%argc% - no|No] permission for operation on file(s).",
+        &[("argc", typed)],
+    )
+}
+
+fn selector_change_number(typed: &str) -> Option<u32> {
+    let at = typed.find('@')?;
+    let spec = typed[at + 1..].strip_prefix('=').unwrap_or(&typed[at + 1..]);
+    let number: String = spec.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if number.is_empty() {
+        return None;
+    }
+    number.parse().ok()
+}
+
 /// The digest, size and status (`""`, `BAD!` or `MISSING!`) of one revision.
 fn verify_revision_digest(root: &str, file: &FileRecord, rev: u32) -> (String, u64, &'static str) {
     let expected = content_digest_at_revision(file, rev).unwrap_or_default().to_string();
@@ -34890,30 +34989,55 @@ fn verify_operand(
         );
     }
     if options.archive {
-        return send_message_line(
-            stream,
-            "554768759",
-            "%pattern% - file(s) already have digests.",
-            &[("pattern", typed)],
-        );
+        if let Some(number) = selector_change_number(typed) {
+            let status = state.read_ok().changes.get(&number).map(|change| change.status.clone());
+            if let Some(status) = status {
+                if status != "submitted" {
+                    return send_message_line(
+                        stream,
+                        "805379477",
+                        "Can't use a pending changelist number for this command.",
+                        &[],
+                    );
+                }
+                return send_message_line(
+                    stream,
+                    "554768759",
+                    "%pattern% - no file(s) at that changelist number.",
+                    &[("pattern", typed)],
+                );
+            }
+        }
+        return verify_archive_operand(stream, state, user, typed, &pick);
     }
     if options.shelf {
         return verify_shelf_operand(stream, state, root, user, cwd, options, typed);
     }
     pick.load(state, root, true);
-    let (rows, matched_files, had_revisions, live_revisions) = {
+    let specific = verify_operand_specific(typed);
+    let (rows, allowed_files, had_revisions, live_revisions, list_denied, permission_denied) = {
         let st = state.read_ok();
         let files = pick.files(&st);
-        let mut matched_files = false;
+        let mut allowed_files = false;
         let mut had_revisions = false;
         let mut live_revisions = false;
+        let mut list_denied = 0usize;
+        let mut permission_denied = 0usize;
         let mut rows = Vec::new();
         let mut left = if options.max == 0 { usize::MAX } else { options.max };
         for (depot, file) in files {
-            if !has_read_access(&st, user, depot) {
-                continue;
+            match verify_access(&st, user, depot) {
+                VerifyAccess::Allowed => {}
+                VerifyAccess::ListDenied => {
+                    list_denied += 1;
+                    continue;
+                }
+                VerifyAccess::PermissionDenied => {
+                    permission_denied += 1;
+                    continue;
+                }
             }
-            matched_files = true;
+            allowed_files = true;
             let revisions = pick.revisions(&st, depot, file, true);
             if !revisions.is_empty() {
                 had_revisions = true;
@@ -34950,9 +35074,30 @@ fn verify_operand(
                 }
             }
         }
-        (rows, matched_files, had_revisions, live_revisions)
+        (
+            rows,
+            allowed_files,
+            had_revisions,
+            live_revisions,
+            list_denied,
+            permission_denied,
+        )
     };
-    if !matched_files || !had_revisions {
+    if !allowed_files {
+        if permission_denied > 0 {
+            return verify_permission_denied(stream, typed);
+        }
+        if list_denied > 0 {
+            return verify_list_denied(stream, typed, specific);
+        }
+        let text = if pick.none() {
+            "%path% - no revision(s) below that revision."
+        } else {
+            "%path% - no such file(s)."
+        };
+        return send_message_line(stream, "554768759", text, &[("path", typed)]);
+    }
+    if !had_revisions {
         let text = if pick.none() {
             "%path% - no revision(s) below that revision."
         } else {
@@ -35001,6 +35146,45 @@ fn verify_operand(
     Ok(())
 }
 
+fn verify_archive_operand(
+    stream: &mut impl Write,
+    state: &Arc<RwLock<State>>,
+    user: &str,
+    typed: &str,
+    pick: &pick::Pick,
+) -> std::io::Result<()> {
+    let (allowed, list_denied, permission_denied) = {
+        let st = state.read_ok();
+        let mut allowed = false;
+        let mut list_denied = 0usize;
+        let mut permission_denied = 0usize;
+        for (depot, _) in pick.files(&st) {
+            match verify_access(&st, user, depot) {
+                VerifyAccess::Allowed => allowed = true,
+                VerifyAccess::ListDenied => list_denied += 1,
+                VerifyAccess::PermissionDenied => permission_denied += 1,
+            }
+        }
+        (allowed, list_denied, permission_denied)
+    };
+    let specific = verify_operand_specific(typed);
+    if specific && permission_denied > 0 {
+        return verify_permission_denied(stream, typed);
+    }
+    if specific && list_denied > 0 {
+        return verify_list_denied(stream, typed, true);
+    }
+    if !specific && !allowed && permission_denied > 0 && list_denied == 0 {
+        return verify_permission_denied(stream, typed);
+    }
+    send_message_line(
+        stream,
+        "554768759",
+        "%pattern% - file(s) already have digests.",
+        &[("pattern", typed)],
+    )
+}
+
 /// Verify shelved revisions named by `@=change` selectors.
 fn verify_shelf_operand(
     stream: &mut impl Write,
@@ -35020,8 +35204,27 @@ fn verify_shelf_operand(
         };
         return send_message_line(stream, "554768759", text, &[("path", typed)]);
     };
+    let specific = shelf_operand_specific(typed);
     let mut left = if options.max == 0 { usize::MAX } else { options.max };
+    let mut allowed_files = 0usize;
+    let mut list_denied = 0usize;
+    let mut permission_denied = 0usize;
     for file in files {
+        match {
+            let st = state.read_ok();
+            verify_access(&st, user, &file.depot_file)
+        } {
+            VerifyAccess::Allowed => {}
+            VerifyAccess::ListDenied => {
+                list_denied += 1;
+                continue;
+            }
+            VerifyAccess::PermissionDenied => {
+                permission_denied += 1;
+                continue;
+            }
+        }
+        allowed_files += 1;
         if left == 0 {
             break;
         }
@@ -35069,6 +35272,14 @@ fn verify_shelf_operand(
                 ("status", status),
             ],
         )?;
+    }
+    if allowed_files == 0 {
+        if permission_denied > 0 {
+            return verify_permission_denied(stream, typed);
+        }
+        if list_denied > 0 {
+            return verify_list_denied(stream, typed, specific);
+        }
     }
     Ok(())
 }
@@ -45852,6 +46063,297 @@ mod stream_creation_tests {
         assert_eq!(rendered(&["-q", "//depot/b.txt"]), bad);
         assert_eq!(rendered(&["--only", "BAD", "//depot/b.txt"]), bad);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn verify_shelf_fixture(
+        tag: &str,
+        global: bool,
+    ) -> (std::path::PathBuf, Arc<RwLock<State>>, String) {
+        let (root, state, ws) = case_workspace(tag);
+        state.write_ok().case_insensitive = false;
+        seed_source_file(&root, &state, "//depot/dir.txt", b"dir head\n", "add");
+        seed_source_file(&root, &state, "//depot/open.txt", b"open head\n", "add");
+        seed_source_file(&root, &state, "//depot/secret.txt", b"secret head\n", "add");
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".into(),
+                client: "wsa".into(),
+                time: 0,
+                description: "shelf".into(),
+                files: Vec::new(),
+                status: "shelved".into(),
+                shelved: vec![
+                    shelved_entry("//depot/dir.txt", "edit", b"dir shelf\n", 1, "text"),
+                    shelved_entry("//depot/open.txt", "edit", b"open shelf\n", 1, "text"),
+                    shelved_entry("//depot/secret.txt", "edit", b"secret shelf\n", 1, "text"),
+                ],
+                shelf_specs: Vec::new(),
+                global,
+                unsubmitted: false,
+            },
+        );
+        (root, state, ws)
+    }
+
+    fn verify_rows(frames: &[Message]) -> Vec<(String, String)> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame.get_str("fmt0")
+                    == Some("%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]")
+            })
+            .filter_map(|frame| {
+                Some((
+                    frame.get_str("depotFile")?.to_string(),
+                    frame.get_str("digest")?.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    fn has_verify_message(frames: &[Message], fmt: &str, field: &str, value: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame.get_str("fmt0") == Some(fmt) && frame.get_str(field) == Some(value)
+        })
+    }
+
+    fn has_verify_fmt(frames: &[Message], fmt: &str) -> bool {
+        frames.iter().any(|frame| frame.get_str("fmt0") == Some(fmt))
+    }
+
+    #[test]
+    fn verify_shelf_and_paths_apply_file_permissions_without_leaks() {
+        let (root, state, ws) = verify_shelf_fixture("verify-protected-list", false);
+        // Admin on //... but list/read revoked on secret after shelving.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user alice * //...\nread user alice * -//depot/secret.txt\n"
+                .to_string();
+        let go = |args: &[&str]| run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+        let rows = |args: &[&str]| verify_rows(&go(args));
+        let dir = ("//depot/dir.txt".to_string(), md5_hex(b"dir shelf\n"));
+        let open = ("//depot/open.txt".to_string(), md5_hex(b"open shelf\n"));
+        assert_eq!(rows(&["-S", "//...@=7"]), [dir.clone(), open.clone()]);
+        assert_eq!(rows(&["-S", "@=7"]), [dir.clone(), open.clone()]);
+        assert_eq!(rows(&["-S", "//depot/open.txt@=7"]), [open.clone()]);
+        let denied = go(&["-S", "//depot/secret.txt@=7"]);
+        assert!(verify_rows(&denied).is_empty(), "{denied:?}");
+        assert!(has_verify_message(
+            &denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt@=7"
+        ), "{denied:?}");
+        let pattern = go(&["-S", "//depot/s*@=7"]);
+        assert!(verify_rows(&pattern).is_empty(), "{pattern:?}");
+        assert!(has_verify_message(
+            &pattern,
+            "%pattern% - no such file(s).",
+            "pattern",
+            "//depot/s*@=7"
+        ), "{pattern:?}");
+        let quiet = go(&["-S", "-q", "//depot/open.txt@=7"]);
+        assert!(verify_rows(&quiet).is_empty() && !has_verify_fmt(&quiet, "%pattern% - protected namespace - access denied."), "{quiet:?}");
+        let quiet_denied = go(&["-S", "-q", "//depot/secret.txt@=7"]);
+        assert!(verify_rows(&quiet_denied).is_empty(), "{quiet_denied:?}");
+        assert!(has_verify_message(
+            &quiet_denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt@=7"
+        ), "{quiet_denied:?}");
+
+        // Regular verify and -A follow the same list-access gate.
+        assert_eq!(rows(&["//..."]), [
+            ("//depot/dir.txt".to_string(), md5_hex(b"dir head\n")),
+            ("//depot/open.txt".to_string(), md5_hex(b"open head\n")),
+        ]);
+        let regular_denied = go(&["//depot/secret.txt"]);
+        assert!(verify_rows(&regular_denied).is_empty(), "{regular_denied:?}");
+        assert!(has_verify_message(
+            &regular_denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt"
+        ), "{regular_denied:?}");
+        let regular_pattern = go(&["//depot/s*"]);
+        assert!(verify_rows(&regular_pattern).is_empty(), "{regular_pattern:?}");
+        assert!(has_verify_message(
+            &regular_pattern,
+            "%pattern% - no such file(s).",
+            "pattern",
+            "//depot/s*"
+        ), "{regular_pattern:?}");
+        let archive_denied = go(&["-A", "//depot/secret.txt"]);
+        assert!(has_verify_message(
+            &archive_denied,
+            "%pattern% - protected namespace - access denied.",
+            "pattern",
+            "//depot/secret.txt"
+        ), "{archive_denied:?}");
+        let archive_open = go(&["-A", "//depot/open.txt"]);
+        assert!(has_verify_message(
+            &archive_open,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//depot/open.txt"
+        ), "{archive_open:?}");
+        let archive_all = go(&["-A", "//..."]);
+        assert!(has_verify_message(
+            &archive_all,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//..."
+        ), "{archive_all:?}");
+        let archive_pattern = go(&["-A", "//depot/s*"]);
+        assert!(has_verify_message(
+            &archive_pattern,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//depot/s*"
+        ), "{archive_pattern:?}");
+        for args in [&["-A", "//...@=7"][..], &["-A", "@=7"][..]] {
+            let frames = go(args);
+            assert!(has_verify_fmt(
+                &frames,
+                "Can't use a pending changelist number for this command."
+            ), "{args:?}: {frames:?}");
+            assert!(frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379477")
+            }), "{args:?}: {frames:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_denied_read_right_and_per_file_admin_fail_closed() {
+        let (root, state, ws) = verify_shelf_fixture("verify-protected-rights", false);
+        let go = |args: &[&str]| run(&root, &state, &[cwd_args("user-verify", &ws, args)]);
+        let dir = ("//depot/dir.txt".to_string(), md5_hex(b"dir shelf\n"));
+        let open = ("//depot/open.txt".to_string(), md5_hex(b"open shelf\n"));
+        // The reference leaks a digest when only =read is denied to an admin;
+        // fail closed here with the permission refusal instead.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user alice * //...\n=read user alice * -//depot/secret.txt\n"
+                .to_string();
+        assert_eq!(verify_rows(&go(&["-S", "//...@=7"])), [dir.clone(), open.clone()]);
+        for args in [
+            &["-S", "//depot/secret.txt@=7"][..],
+            &["//depot/secret.txt"][..],
+            &["-A", "//depot/secret.txt"][..],
+        ] {
+            let frames = go(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_message(
+                &frames,
+                "[%argc% - no|No] permission for operation on file(s).",
+                "argc",
+                args[args.len() - 1]
+            ), "{args:?}: {frames:?}");
+        }
+
+        // Admin rights on some paths only: other readable paths are refused.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user alice * //depot/open.txt\nadmin user alice * //depot/dir.txt\n"
+                .to_string();
+        assert_eq!(verify_rows(&go(&["-S", "//...@=7"])), [dir, open]);
+        for args in [
+            &["-S", "//depot/s*@=7"][..],
+            &["-S", "//depot/secret.txt@=7"][..],
+            &["//depot/s*"][..],
+            &["//depot/secret.txt"][..],
+            &["-A", "//depot/s*"][..],
+            &["-A", "//depot/secret.txt"][..],
+        ] {
+            let frames = go(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_message(
+                &frames,
+                "[%argc% - no|No] permission for operation on file(s).",
+                "argc",
+                args[args.len() - 1]
+            ), "{args:?}: {frames:?}");
+        }
+        let archive_all = go(&["-A", "//..."]);
+        assert!(has_verify_message(
+            &archive_all,
+            "%pattern% - file(s) already have digests.",
+            "pattern",
+            "//..."
+        ), "{archive_all:?}");
+
+        // No admin grant anywhere refuses the command itself.
+        state.write_ok().protects = "write user * * //...\n".to_string();
+        for args in [
+            &["-S", "//...@=7"][..],
+            &["//..."][..],
+            &["-A", "//..."][..],
+        ] {
+            let frames = go(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_fmt(&frames, "You don't have permission for this operation."), "{args:?}: {frames:?}");
+            assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("805705769")), "{args:?}: {frames:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_global_shelf_keeps_per_file_protections() {
+        let (root, state, ws) = verify_shelf_fixture("verify-protected-global", true);
+        let wsb = root.join("wsb");
+        std::fs::create_dir_all(&wsb).unwrap();
+        let wsb_s = wsb.to_string_lossy().into_owned();
+        state.write_ok().clients.insert(
+            "wsb".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsb\n\nOwner:\tbob\n\nRoot:\t{wsb_s}\n\nView:\n\t//depot/... //wsb/...\n"
+            ),
+        );
+        let bob = |args: &[&str]| {
+            let mut frame = request("user-verify", "bob", "wsb");
+            frame.put("cwd", wsb_s.as_str());
+            for arg in args {
+                frame.put("", *arg);
+            }
+            run(&root, &state, &[frame])
+        };
+        // A global shelf visible to bob still checks admin access per file.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user bob * //depot/open.txt\nadmin user bob * //depot/dir.txt\n"
+                .to_string();
+        assert_eq!(verify_rows(&bob(&["-S", "//...@=7"])), [
+            ("//depot/dir.txt".to_string(), md5_hex(b"dir shelf\n")),
+            ("//depot/open.txt".to_string(), md5_hex(b"open shelf\n")),
+        ]);
+        let denied = bob(&["-S", "//depot/secret.txt@=7"]);
+        assert!(verify_rows(&denied).is_empty(), "{denied:?}");
+        assert!(has_verify_message(
+            &denied,
+            "[%argc% - no|No] permission for operation on file(s).",
+            "argc",
+            "//depot/secret.txt@=7"
+        ), "{denied:?}");
+
+        // A global shelf with a file bob cannot read stays hidden as a whole.
+        state.write_ok().protects =
+            "write user * * //...\nadmin user bob * //...\nread user bob * -//depot/secret.txt\n"
+                .to_string();
+        for args in [
+            &["-S", "//...@=7"][..],
+            &["-S", "//depot/open.txt@=7"][..],
+        ] {
+            let frames = bob(args);
+            assert!(verify_rows(&frames).is_empty(), "{args:?}: {frames:?}");
+            assert!(has_verify_message(
+                &frames,
+                "%path% - no such file(s).",
+                "path",
+                args[1]
+            ), "{args:?}: {frames:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = ws;
     }
 
     #[test]

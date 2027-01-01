@@ -5191,11 +5191,13 @@ leaves no dangling resolve, credit, have, open or pending-change state and
 keeps workspace/change listings consistent. `verify` parses its options,
 expands filespec patterns and revision selectors, reports every non-delete
 revision with the reference output, stream and exit status (`verify -q //...`
-is silent and exits 0), and is classified read-only. Every release tag
-remains a testing-only build not for production or important data.
+is silent and exits 0), applies per-file list/read/administrator checks to
+regular, shelf (`-S`) and archive (`-A`) verification without emitting denied
+metadata or digests, and is classified read-only. Every release tag remains a
+testing-only build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1861-undo-verify-behavior.txt`](1861-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify flags/output/errors, and residual verification depth. |
-| [`1862-undo-verify-tests-and-checks.txt`](1862-undo-verify-tests-and-checks.txt) | #745 | Focused verify 1, undo_first 3, verify filter 5, undo filter 10, full server suite 997 passed/1 ignored, 66/66 reference verify probes, release build, prose/diff/evidence checks and changed files. |
+| [`1861-undo-verify-behavior.txt`](1861-undo-verify-behavior.txt) | #745 | Before/after undo first revision/change state, workspace and changes behaviour, reference probes, verify flags/output/errors, per-file protection probes and refusals, and residual verification depth. |
+| [`1862-undo-verify-tests-and-checks.txt`](1862-undo-verify-tests-and-checks.txt) | #745 | Focused verify/undo tests, protected shelf and global shelf regressions, full server suite, reference verify and protection probes, release build, prose/diff/evidence checks and changed files. |
 | [`1863-undo-verify-parity-run.txt`](1863-undo-verify-parity-run.txt) | #745 | Server parity 350 passed, 0 failed, 5 known of 355; exact known line `end: verify` removed, active labels listed, acceptance and residual note. |
