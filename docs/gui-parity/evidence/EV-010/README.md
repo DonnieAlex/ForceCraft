@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2026-12-30): 1773 numbered records, contiguous 1-1773, and every
+Index status (2027-01-01): 1843 numbered records, contiguous 1-1843, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -28,7 +28,10 @@ parity and user installer (#723/#729), 1755-1758 the Linux end-user
 installer and full uninstall cleanup (#730), 1759-1762 the Linux package
 icon and `.desktop` Icon fix (#730 follow-up), 1763-1767 installer
 consolidation (PR #735), 1768-1770 the end-user guide and state audit
-(PR #734), and 1771-1773 shipping the guide in both 17-entry archives.
+(PR #734), 1771-1773 shipping the guide in both 17-entry archives,
+1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
+2027-01-01 server parity refresh (#739), and 1841-1843 the 2026.2 server
+surface fields (#740).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5057,6 +5060,32 @@ ships in both 17-entry release archives.
 | [`1835-undo-changelist.txt`](1835-undo-changelist.txt) | fork #171 | The native window lists one user's changelists and undoes a whole changelist after a look; the server's `undo` takes options, patterns and all revisions, and `fcc undo` works against the reference server. |
 | [`1836-structured-answers.txt`](1836-structured-answers.txt) | fork #173 | The server answers with named fields when a client asks for them, forms included; `counter -d` deletes. |
 | [`1837-protections-clean-describe.txt`](1837-protections-clean-describe.txt) | fork #175 | protections with wildcards inside a name, quotes or address patterns now hide what they should, and a table that cannot be read is refused; `clean` brings files back; `describe` takes several numbers; `protects` takes options and files. |
-| [`1838-server-2026-fields-design.txt`](1838-server-2026-fields-design.txt) | #740 | counters gains depotStats, security and upgrade 61; `configure show` gains security, dataset.id and dm.user.noautocreate in the reference layout; group specs gain MaxCost, CostThreshold and MaxCommands. |
-| [`1839-server-2026-fields-tests.txt`](1839-server-2026-fields-tests.txt) | #740 | Four focused server tests pass after three failed first; full server suite 932 passed and 1 ignored; release build and repository checks clean. |
-| [`1840-server-2026-fields-parity.txt`](1840-server-2026-fields-parity.txt) | #740 | Parity run 325 passed, 29 known, 1 known-now-matching; group fields match exactly, configure and counters differ only in reference-owned volatile identifier and digest values. |
+
+## Reference server parity refresh (issue #739, 2027-01-01)
+
+Fresh server parity run against reference server and client 2026.2, build
+3151160. `scripts/parity-server.sh --keep --timeout 20` exited 0 with 355
+compared cases: 325 matched, 30 known differences from the 30 active labels in
+[`scripts/parity-server.known`](../../../../scripts/parity-server.known), and
+0 failed. The kept sandbox was `/tmp/forcecraft-parity-server.sbhDd6`.
+Documentation only; no server or client behaviour changed. Every release tag
+remains a testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1838-parity-server-run.txt`](1838-parity-server-run.txt) | #739 | Fresh 2027-01-01 reference run: 355 total, 325 matched, 30 known, 0 failed; 30 active labels. |
+| [`1839-parity-docs-checks.txt`](1839-parity-docs-checks.txt) | #739 | Evidence index, original-prose, diff and relative-link checks. |
+| [`1840-parity-docs-summary.txt`](1840-parity-docs-summary.txt) | #739 | Summary of the parity documentation refresh and boundary. |
+
+## Server 2026.2 surface fields (issue #740, 2027-01-01)
+
+`counters` gains the 2026.2 `depotStats`, `security` and `upgrade = 61`
+records; `configure show` adds `security`, `dataset.id` and
+`dm.user.noautocreate` in the reference layout; group specs add `MaxCost`,
+`CostThreshold` and `MaxCommands` before `Timeout: 43200`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1841-server-2026-fields-design.txt`](1841-server-2026-fields-design.txt) | #740 | Design and emitted fields for counters, configure and group spec. |
+| [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Four focused tests pass; full server suite and checks recorded. |
+| [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |

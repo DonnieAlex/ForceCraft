@@ -7,16 +7,21 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-12-31** on Linux x86_64 with fork #140, #142 to #144 and #149, which added cases that
+Run on **2027-01-01** on Linux x86_64 with fork #140, #142 to #144 and #149, which added cases that
 write: adding, editing, deleting, moving, merging, folders, changelists, shelves,
-branches, labels and undo, comparing the files left on disk too.
+branches, labels and undo, comparing the files left on disk too. The run was
+`scripts/parity-server.sh --keep --timeout 20`; EV-010
+[1843](../docs/gui-parity/evidence/EV-010/1843-server-2026-fields-parity.txt)
+records the latest run (328 matched, 27 known) and the active labels in
+[`scripts/parity-server.known`](../scripts/parity-server.known); 1838 records
+the earlier 325/30 run before #740.
 
 | Item | Value |
 |---|---|
 | Reference server and client | version 2026.2, build 3151160 |
 | Compared cases | **355** |
-| Matched | **320** |
-| Known differences | **35**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
+| Matched | **328** |
+| Known differences | **27**, listed in [`scripts/parity-server.known`](../scripts/parity-server.known) |
 | Script exit status | **0** |
 
 A known difference does not fail the run. A listed case that matches again does,
