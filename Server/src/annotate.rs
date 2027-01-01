@@ -539,4 +539,79 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn an_unreadable_first_credit_does_not_hide_a_readable_later_one() {
+        let mut st = default_state();
+        st.protects =
+            "read user ann * //...\nlist user ann * //...\nread user ann * -//depot/secret\n".into();
+        for (depot, revs) in [
+            ("//depot/secret", vec![(1, 1, "add", "from secret\n")]),
+            ("//depot/readable", vec![(1, 2, "branch", "from readable\n")]),
+            ("//depot/br", vec![(1, 3, "branch", "from readable\n")]),
+        ] {
+            let revisions: Vec<Revision> = revs
+                .into_iter()
+                .map(|(rev, change, action, text)| {
+                    let content = text.as_bytes().to_vec();
+                    let digest = md5_hex(&content);
+                    Revision {
+                        rev,
+                        change,
+                        action: action.into(),
+                        content: content.clone(),
+                        content_size: content.len() as u64,
+                        content_digest: digest,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let last = revisions.last().unwrap().clone();
+            st.files.insert(
+                depot.into(),
+                FileRecord {
+                    head_rev: last.rev,
+                    head_action: last.action,
+                    head_change: last.change,
+                    head_type: "text".into(),
+                    content: last.content,
+                    content_digest: last.content_digest,
+                    revisions,
+                    ..Default::default()
+                },
+            );
+        }
+        st.credits.entry("//depot/br".into()).or_default().extend([
+            integrate::Credit {
+                how: "branch".into(),
+                into: false,
+                start: 1,
+                end: 1,
+                file: "//depot/secret".into(),
+                file_start: 1,
+                file_end: 1,
+            },
+            integrate::Credit {
+                how: "branch".into(),
+                into: false,
+                start: 1,
+                end: 1,
+                file: "//depot/readable".into(),
+                file_start: 1,
+                file_end: 1,
+            },
+        ]);
+        let state = Arc::new(RwLock::new(st));
+        let mut msg = Message::new();
+        msg.put("", "-qi").put("", "//depot/br");
+        let mut out = Vec::new();
+        answer(&mut out, &state, "/nonexistent", ("ws", "ann", "/ws"), Charset::Utf8, &msg).unwrap();
+        let mut rest = &out[..];
+        let mut said = String::new();
+        while let Some(message) = decode(&mut rest).unwrap() {
+            let text = message.get_str("data").or(message.get_str("code0")).unwrap_or_default();
+            said.push_str(&text.replace('\n', ","));
+        }
+        assert_eq!(said, "2: from readable,");
+    }
 }

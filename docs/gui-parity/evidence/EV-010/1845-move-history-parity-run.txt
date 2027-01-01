@@ -15,10 +15,13 @@ After merging master (including #740) and removing the three now-matching
 known-list entries, the harness reported:
 
   parity-server: 331 passed, 0 failed, 24 known differences, 355 total
-  exit status 0; kept sandbox /tmp/forcecraft-parity-server.wUqosk
+  exit status 0; kept sandbox /home/alessio/OpenCodeProjects/p4d/issue-742-work/forcecraft-parity-server.GJmA2S
 
 The 24 remaining known differences are the prior 27 minus the three move cases.
-No previously passing case regressed.
+No previously passing case regressed. EV-010 1838 is the 325 matched / 30 known
+baseline; issue #740 closed three 2026.2 surface-field cases (EV-010 1843:
+328 matched / 27 known), and #742 closes the three move cases, leaving
+30 - 3 - 3 = 24 known differences.
 
 Known-list lines removed by the orchestrator
 -------------------------------------------
@@ -53,6 +56,7 @@ move: filelog
             ... #1 change 7 add on <DATE> by ... (text) 'seed wm'
             ... ... moved into //depot/wm/b2.txt#1
 
-The remaining 24 known differences are unchanged from the 2027-01-01 refresh
-recorded in EV-010 1838 after #740 closed the three 2026.2 surface cases. Every release tag remains a testing-only build not for
-production or important data.
+Baseline cross-reference: EV-010 1838 records 325 matched / 30 known before
+#740 and #742. EV-010 1843 records #740's 328 matched / 27 known result.
+This run records #742's 331 matched / 24 known result. Every release tag
+remains a testing-only build not for production or important data.

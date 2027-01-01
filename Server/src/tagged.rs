@@ -436,10 +436,10 @@ pub(super) fn describe(
 pub(super) fn history(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
-    user: &str,
     depot: &str,
     head_type: &str,
     revisions: &[Revision],
+    credits: &[Vec<integrate::Credit>],
     text: impl Fn(&str) -> String,
 ) -> std::io::Result<()> {
     let mut out = vec![("depotFile".to_string(), depot.to_string())];
@@ -461,8 +461,7 @@ pub(super) fn history(
                 put("digest", digest);
             }
             put("desc", change.map(|change| text(&change.description)).unwrap_or_default());
-            let credits = integrate::history_credits(&st, user, depot, rev.rev);
-            for (nth, credit) in credits.into_iter().enumerate() {
+            for (nth, credit) in credits.get(at).into_iter().flatten().enumerate() {
                 let (before, last) = ends(&integrate::span(credit.file_start, credit.file_end));
                 out.push((format!("how{at},{nth}"), credit.text()));
                 out.push((format!("file{at},{nth}"), credit.file.clone()));

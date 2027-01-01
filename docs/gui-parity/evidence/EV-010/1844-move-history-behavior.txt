@@ -18,6 +18,9 @@ fstat
           move/add reports movedFile (the old name), movedRev (the moved
           source revision), haveRev (the source's workspace revision), and
           workRev/resolved.  The fields have the reference names and order.
+          The source head revision is resolved through the metadata store, so
+          a pending move/add keeps movedRev after a restart in deferred store
+          mode without materializing the file map.
           Covered for text, binary, executable (text+x), empty, and a moved
           path in another folder.
 
@@ -26,9 +29,11 @@ revert
   After:  the move/delete half is reported before its move/add half for a
           target name, a pattern, or both names.  Naming only the source half
           reports "has been moved, not reverted" and leaves the pair open, as
-          the reference does for the official client.  Naming the target half
-          still reverts both halves.  A reverted undo of a move keeps its
-          submitted move history and remains a moved-away source.
+          the reference does for the official client.  That line uses the
+          workspace have revision (have/head fallback), not the depot head.
+          Naming the target half still reverts both halves.  A reverted undo
+          of a move keeps its submitted move history and remains a moved-away
+          source.
 
 filelog
   Before: only the new name's revisions were listed; the old name's history
@@ -43,6 +48,11 @@ filelog
           Older states that saved only move/add and move/delete revision
           actions, without move credits, are paired by changelist (and content
           when a change contains several moves) as a best-effort fallback.
+          The fallback reads record histories from the metadata store in store
+          mode too, without materializing the file map, and its endpoints are
+          computed once per section with cross-file lookup only on an actual
+          move endpoint.  Covered for text, binary, executable, empty and
+          renamed paths.
 
 annotate
   Before: only existing move credits and accessible branch credits were
@@ -50,7 +60,8 @@ annotate
           one; legacy move records were not followed.
   After:  readable branch and move credits are followed, including move
           chains and legacy move actions, with the same line attribution.
-          Access is checked before selecting a credit.
+          Access is checked before selecting a credit, so an unreadable first
+          credit does not hide a readable later one.
 
 integrate
   Before: integrating from a moved-away file answered "all revision(s)
@@ -70,13 +81,21 @@ integrate
 Tests added
 -----------
 - fstat fields/order for text, binary, executable, empty and renamed-path
-  moves, including revert ordering for each kind.
-- filelog old/new traversal, relationship lines, -m thresholds, move chains
-  and legacy records without credits.
-- revert ordering, source-only wording and target-only pair behavior.
-- annotate across branches, move chains and legacy move actions.
-- integrate move-half rules, copy/merge/force behavior, and a reverted undo of
-  a move still reported as a moved-away source instead of up to date.
+  moves, including workRev and resolved, and a store-mode restart test for
+  pending move/add movedRev; revert ordering for each kind.
+- filelog old/new traversal, relationship lines, -m thresholds, move chains,
+  legacy records without credits (including deferred store mode), tagged
+  multi-section fields, and binary/executable/empty/renamed-path coverage.
+- revert ordering, source-only workspace revision (have over head, plus have
+  and head fallbacks) and target-only pair behavior.
+- annotate across branches, move chains, legacy move actions, and an
+  inaccessible first credit before a readable later credit.
+- integrate move-half rules, copy/merge/force behavior, kind/renamed-path
+  coverage, and a reverted undo of a move still reported as a moved-away
+  source instead of up to date.
+- Annotation kind limits: line attribution tests cover text histories with
+  branch and move links; binary/executable/empty annotation paths remain with
+  the annotate follow-up issue #749.
 
 Every release tag remains a testing-only build not for production or important
 data.

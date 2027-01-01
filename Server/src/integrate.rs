@@ -102,94 +102,314 @@ fn revision_content_matches(left: &FileRecord, left_rev: u32, right: &FileRecord
     ))
 }
 
-/// A move recorded before credits were kept still has its two revision
-/// actions. Pair them by changelist, preferring the matching text when the
-/// same change moved more than one file.
-fn legacy_move_from(st: &State, depot: &str, rev: u32) -> Option<Credit> {
-    let file = stored_get(&st.files, depot)?;
-    let added = file
-        .revisions
-        .iter()
-        .find(|known| known.rev == rev && known.action == "move/add")?;
-    let change = added.change;
-    let mut candidates: Vec<(String, u32, u32)> = st
-        .files
-        .iter()
-        .filter(|(other, _)| other.as_str() != depot)
-        .filter_map(|(other, record)| {
-            record
-                .revisions
-                .iter()
-                .any(|known| known.action == "move/delete" && known.change == change)
-                .then(|| moved_span(record, change).map(|(start, end)| (other.clone(), start, end)))
-                .flatten()
-        })
-        .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    let chosen = candidates
-        .iter()
-        .find(|(other, _, end)| {
-            st.files
-                .get(other)
-                .is_some_and(|record| revision_content_matches(record, *end, file, rev) == Some(true))
-        })
-        .or_else(|| candidates.first())?;
-    Some(Credit {
-        how: "moved".into(),
-        into: false,
-        start: rev,
-        end: rev,
-        file: chosen.0.clone(),
-        file_start: chosen.1,
-        file_end: chosen.2,
-    })
+/// The legacy move endpoints of one file: move/add revision to change, and
+/// moved old revision to (start, change) for each move/delete before it.
+#[derive(Default)]
+struct LegacyEndpoints {
+    moved_add: HashMap<u32, u32>,
+    moved_into: HashMap<u32, Vec<(u32, u32)>>,
 }
 
-fn legacy_move_into(st: &State, depot: &str, rev: u32) -> Vec<Credit> {
-    let Some(file) = stored_get(&st.files, depot) else { return Vec::new() };
-    let mut out = Vec::new();
-    for gone in file.revisions.iter().filter(|known| known.action == "move/delete") {
-        let Some((start, end)) = moved_span(file, gone.change) else { continue };
-        if end != rev {
-            continue;
-        }
-        let mut candidates: Vec<(String, u32)> = st
-            .files
-            .iter()
-            .filter(|(other, _)| other.as_str() != depot)
-            .filter_map(|(other, record)| {
-                record
-                    .revisions
-                    .iter()
-                    .find(|known| known.action == "move/add" && known.change == gone.change)
-                    .map(|known| (other.clone(), known.rev))
-            })
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        let chosen = candidates
-            .iter()
-            .find(|(other, new_rev)| {
-                st.files
-                    .get(other)
-                    .is_some_and(|record| revision_content_matches(file, end, record, *new_rev) == Some(true))
-            })
-            .or_else(|| candidates.first());
-        if let Some((other, new_rev)) = chosen {
-            out.push(Credit {
-                how: "moved".into(),
-                into: true,
-                start,
-                end,
-                file: other.clone(),
-                file_start: *new_rev,
-                file_end: *new_rev,
-            });
+fn legacy_endpoints(file: &FileRecord) -> LegacyEndpoints {
+    let mut endpoints = LegacyEndpoints::default();
+    for known in &file.revisions {
+        match known.action.as_str() {
+            "move/add" => {
+                endpoints.moved_add.insert(known.rev, known.change);
+            }
+            "move/delete" => {
+                if let Some((start, end)) = moved_span(file, known.change) {
+                    endpoints
+                        .moved_into
+                        .entry(end)
+                        .or_default()
+                        .push((start, known.change));
+                }
+            }
+            _ => {}
         }
     }
-    out
+    endpoints
 }
 
-/// Where `depot`#`rev` came from when it was moved there.
+struct LegacyFiles {
+    files: Vec<(String, FileRecord)>,
+    deleted: HashMap<u32, Vec<(usize, u32, u32)>>,
+    added: HashMap<u32, Vec<(usize, u32)>>,
+}
+
+fn legacy_source_files(st: &State, root: &str) -> Vec<(String, FileRecord)> {
+    let has_store = !root.is_empty() && metadata::exists(root);
+    if metadata_store_reads() && has_store {
+        if let Ok(store) = metadata::MetadataStore::open_read(root) {
+            if let Ok(records) = store.files_in("//") {
+                return records
+                    .into_iter()
+                    .map(|(depot, record)| (depot, record.without_content()))
+                    .collect();
+            }
+        }
+    }
+    if !st.files_loaded && has_store {
+        if let Ok(records) = metadata::load_files(root) {
+            return records
+                .into_iter()
+                .map(|(depot, record)| (depot, record.without_content()))
+                .collect();
+        }
+    }
+    st.files
+        .iter()
+        .map(|(depot, record)| (depot.clone(), record.without_content()))
+        .collect()
+}
+
+/// Caches pre-credit move lookup for one command or filelog request. The
+/// cross-file scan happens at most once and only when an endpoint revision
+/// without kept credits is actually read.
+#[derive(Default)]
+pub(super) struct MoveHistory {
+    legacy: Option<LegacyFiles>,
+}
+
+impl MoveHistory {
+    fn legacy_files(&mut self, st: &State, root: &str) -> &LegacyFiles {
+        if self.legacy.is_none() {
+            let mut files = legacy_source_files(st, root);
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            files.dedup_by(|a, b| a.0 == b.0);
+            let mut deleted: HashMap<u32, Vec<(usize, u32, u32)>> = HashMap::new();
+            let mut added: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+            for (position, (_, record)) in files.iter().enumerate() {
+                for known in &record.revisions {
+                    match known.action.as_str() {
+                        "move/add" => added
+                            .entry(known.change)
+                            .or_default()
+                            .push((position, known.rev)),
+                        "move/delete" => {
+                            if let Some((start, end)) = moved_span(record, known.change) {
+                                deleted
+                                    .entry(known.change)
+                                    .or_default()
+                                    .push((position, start, end));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.legacy = Some(LegacyFiles { files, deleted, added });
+        }
+        self.legacy.as_ref().expect("legacy files loaded")
+    }
+
+    fn legacy_move_from(
+        &mut self,
+        st: &State,
+        root: &str,
+        depot: &str,
+        file: &FileRecord,
+        rev: u32,
+        change: u32,
+    ) -> Option<Credit> {
+        let index = self.legacy_files(st, root);
+        let candidates: Vec<(usize, u32, u32)> = index
+            .deleted
+            .get(&change)?
+            .iter()
+            .copied()
+            .filter(|(position, _, _)| index.files[*position].0 != depot)
+            .collect();
+        let chosen = candidates
+            .iter()
+            .copied()
+            .find(|(position, _, end)| {
+                revision_content_matches(&index.files[*position].1, *end, file, rev) == Some(true)
+            })
+            .or_else(|| candidates.first().copied())?;
+        Some(Credit {
+            how: "moved".into(),
+            into: false,
+            start: rev,
+            end: rev,
+            file: index.files[chosen.0].0.clone(),
+            file_start: chosen.1,
+            file_end: chosen.2,
+        })
+    }
+
+    fn legacy_move_into(
+        &mut self,
+        st: &State,
+        root: &str,
+        depot: &str,
+        file: &FileRecord,
+        end: u32,
+        entries: &[(u32, u32)],
+    ) -> Vec<Credit> {
+        let index = self.legacy_files(st, root);
+        let mut out = Vec::new();
+        for &(start, change) in entries {
+            let Some(list) = index.added.get(&change) else { continue };
+            let candidates: Vec<(usize, u32)> = list
+                .iter()
+                .copied()
+                .filter(|(position, _)| index.files[*position].0 != depot)
+                .collect();
+            let chosen = candidates
+                .iter()
+                .copied()
+                .find(|(position, new_rev)| {
+                    revision_content_matches(file, end, &index.files[*position].1, *new_rev)
+                        == Some(true)
+                })
+                .or_else(|| candidates.first().copied());
+            if let Some((position, new_rev)) = chosen {
+                out.push(Credit {
+                    how: "moved".into(),
+                    into: true,
+                    start,
+                    end,
+                    file: index.files[position].0.clone(),
+                    file_start: new_rev,
+                    file_end: new_rev,
+                });
+            }
+        }
+        out
+    }
+
+    /// Where `depot`#`rev` came from when it was moved there.
+    pub(super) fn move_from_record(
+        &mut self,
+        st: &State,
+        root: &str,
+        depot: &str,
+        file: &FileRecord,
+        rev: u32,
+        change: u32,
+    ) -> Option<Credit> {
+        if let Some(found) = st
+            .credits
+            .get(depot)
+            .into_iter()
+            .flatten()
+            .find(|credit| !credit.into && credit.how == "moved" && credit.end == rev)
+        {
+            return Some(found.clone());
+        }
+        self.legacy_move_from(st, root, depot, file, rev, change)
+    }
+
+    /// Credits for every displayed revision of one file section, with legacy
+    /// move links resolved only at their move/add or move/delete endpoints.
+    pub(super) fn history_credits_for(
+        &mut self,
+        st: &State,
+        root: &str,
+        user: &str,
+        depot: &str,
+        file: &FileRecord,
+        revisions: &[Revision],
+    ) -> Vec<Vec<Credit>> {
+        let endpoints = legacy_endpoints(file);
+        let mut all = Vec::with_capacity(revisions.len());
+        for rev in revisions {
+            let mut credits = existing_history_credits(st, user, depot, rev.rev);
+            if !credits.iter().any(|credit| !credit.into && credit.how == "moved") {
+                if let Some(change) = endpoints.moved_add.get(&rev.rev).copied() {
+                    if let Some(credit) = self.legacy_move_from(st, root, depot, file, rev.rev, change) {
+                        add_legacy_credit(st, user, &mut credits, credit);
+                    }
+                }
+            }
+            if !credits.iter().any(|credit| credit.into && credit.how == "moved") {
+                if let Some(entries) = endpoints.moved_into.get(&rev.rev).cloned() {
+                    for credit in self.legacy_move_into(st, root, depot, file, rev.rev, &entries) {
+                        add_legacy_credit(st, user, &mut credits, credit);
+                    }
+                }
+            }
+            sort_credits(&mut credits);
+            all.push(credits);
+        }
+        all
+    }
+
+    #[cfg(test)]
+    fn history_credits_at(
+        &mut self,
+        st: &State,
+        root: &str,
+        user: &str,
+        depot: &str,
+        file: Option<&FileRecord>,
+        rev: u32,
+    ) -> Vec<Credit> {
+        let mut credits = existing_history_credits(st, user, depot, rev);
+        let Some(file) = file else {
+            sort_credits(&mut credits);
+            return credits;
+        };
+        let endpoints = legacy_endpoints(file);
+        if !credits.iter().any(|credit| !credit.into && credit.how == "moved") {
+            if let Some(change) = endpoints.moved_add.get(&rev).copied() {
+                if let Some(credit) = self.legacy_move_from(st, root, depot, file, rev, change) {
+                    add_legacy_credit(st, user, &mut credits, credit);
+                }
+            }
+        }
+        if !credits.iter().any(|credit| credit.into && credit.how == "moved") {
+            if let Some(entries) = endpoints.moved_into.get(&rev).cloned() {
+                for credit in self.legacy_move_into(st, root, depot, file, rev, &entries) {
+                    add_legacy_credit(st, user, &mut credits, credit);
+                }
+            }
+        }
+        sort_credits(&mut credits);
+        credits
+    }
+}
+
+fn existing_history_credits(st: &State, user: &str, depot: &str, rev: u32) -> Vec<Credit> {
+    st.credits
+        .get(depot)
+        .into_iter()
+        .flatten()
+        .filter(|credit| credit.end == rev && has_list_access(st, user, &credit.file))
+        .cloned()
+        .collect()
+}
+
+fn add_legacy_credit(st: &State, user: &str, credits: &mut Vec<Credit>, credit: Credit) {
+    if !has_list_access(st, user, &credit.file) {
+        return;
+    }
+    let known = credits.iter().any(|have| {
+        have.into == credit.into
+            && have.how == credit.how
+            && have.file == credit.file
+            && have.file_start == credit.file_start
+            && have.file_end == credit.file_end
+    });
+    if !known {
+        credits.push(credit);
+    }
+}
+
+fn sort_credits(credits: &mut [Credit]) {
+    credits.sort_by_key(|credit| {
+        (
+            credit.file.clone(),
+            std::cmp::Reverse(credit.file_end),
+            credit.into,
+            credit.start,
+        )
+    });
+}
+
+/// Where `depot`#`rev` came from when it was moved there (snapshot form).
 pub(super) fn move_from_credit(st: &State, depot: &str, rev: u32) -> Option<Credit> {
     if let Some(found) = st
         .credits
@@ -200,53 +420,27 @@ pub(super) fn move_from_credit(st: &State, depot: &str, rev: u32) -> Option<Cred
     {
         return Some(found.clone());
     }
-    legacy_move_from(st, depot, rev)
+    let file = stored_get(&st.files, depot)?;
+    let change = file
+        .revisions
+        .iter()
+        .find(|known| known.rev == rev && known.action == "move/add")?
+        .change;
+    let mut history = MoveHistory::default();
+    history.legacy_move_from(st, "", depot, &file, rev, change)
 }
 
 /// Credits shown after revision `rev` of `depot`, including move links from
-/// records written before credits were kept.
+/// records written before credits were kept (snapshot form, tests only).
+#[cfg(test)]
 pub(super) fn history_credits(st: &State, user: &str, depot: &str, rev: u32) -> Vec<Credit> {
-    let mut credits: Vec<Credit> = st
-        .credits
-        .get(depot)
-        .into_iter()
-        .flatten()
-        .filter(|credit| credit.end == rev && has_list_access(st, user, &credit.file))
-        .cloned()
-        .collect();
-    let mut add = |credit: Credit| {
-        if !has_list_access(st, user, &credit.file) {
-            return;
-        }
-        let known = credits.iter().any(|have| {
-            have.into == credit.into
-                && have.how == credit.how
-                && have.file == credit.file
-                && have.file_start == credit.file_start
-                && have.file_end == credit.file_end
-        });
-        if !known {
-            credits.push(credit);
-        }
-    };
-    if let Some(credit) = legacy_move_from(st, depot, rev) {
-        add(credit);
-    }
-    for credit in legacy_move_into(st, depot, rev) {
-        add(credit);
-    }
-    credits.sort_by_key(|credit| {
-        (
-            credit.file.clone(),
-            std::cmp::Reverse(credit.file_end),
-            credit.into,
-            credit.start,
-        )
-    });
-    credits
+    let file = stored_get(&st.files, depot);
+    let mut history = MoveHistory::default();
+    history.history_credits_at(st, "", user, depot, file, rev)
 }
 
-/// Whether moving `from` created `to` (or the reverse history pair exists).
+/// Whether `from` is a new name moved from `to` (so `to` is its old name), or
+/// the pair exists in legacy move/add and move/delete revision actions.
 pub(super) fn linked_move_pair(st: &State, from: &str, to: &str) -> bool {
     if st
         .credits
@@ -1757,5 +1951,41 @@ mod tests {
         assert_eq!(new_credits.len(), 1, "{new_credits:?}");
         assert_eq!(new_credits[0].text(), "moved from");
         assert_eq!((new_credits[0].file.as_str(), new_credits[0].file_end), ("//d/old", 2));
+    }
+
+    #[test]
+    fn move_integration_rules_cover_binary_executable_empty_and_renamed_paths() {
+        for (kind, content) in [
+            ("binary", vec![0u8, 255, 1]),
+            ("text+x", b"#!/bin/sh\n".to_vec()),
+            ("text", Vec::new()),
+        ] {
+            let old = "//d/old/name.dat";
+            let new = "//d/renamed/name2.dat";
+            let mut st = default_state();
+            let mut old_record = file(&["add a", "edit b", "move/delete c"]);
+            old_record.head_type = kind.into();
+            old_record.content = content.clone();
+            old_record.revisions.last_mut().unwrap().content = content.clone();
+            let mut new_record = file(&["move/add c", "edit d"]);
+            new_record.head_type = kind.into();
+            new_record.content = content.clone();
+            new_record.revisions[0].change = 30;
+            new_record.revisions[0].content = content.clone();
+            st.files.insert(old.into(), old_record);
+            st.files.insert(new.into(), new_record);
+            record_move(&mut st, old, new, 1, 30);
+
+            assert!(matches!(
+                plan(&st, "c", (old, "//d/other"), Limits::default(), Verb::Integrate, false, false),
+                Step::MovedAway
+            ));
+            let Step::Do(back) =
+                plan(&st, "c", (new, old), Limits::default(), Verb::Integrate, false, false)
+            else {
+                panic!("{kind}: old-name integration planned nothing");
+            };
+            assert_eq!((back.action, back.how, back.kind), ("delete", "", "branch"), "{kind}");
+        }
     }
 }

@@ -5105,5 +5105,5 @@ important data.
 |---|---|---|
 | [`1844-move-history-behavior.txt`](1844-move-history-behavior.txt) | #742 | Per-command before/after behavior for fstat, revert, filelog, annotate and integrate, with file kinds and legacy records. |
 | [`1845-move-history-parity-run.txt`](1845-move-history-parity-run.txt) | #742 | Final server parity run 331 passed, 0 failed, 24 known; three move cases removed from known list. |
-| [`1846-move-history-tests-and-checks.txt`](1846-move-history-tests-and-checks.txt) | #742 | Targeted and full server suite 944 passed, 1 ignored; evidence index, prose and diff checks. |
-| [`1847-move-history-summary.txt`](1847-move-history-summary.txt) | #742 | Summary, changed files, boundaries and unresolved notes. |
+| [`1846-move-history-tests-and-checks.txt`](1846-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
+| [`1847-move-history-summary.txt`](1847-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
