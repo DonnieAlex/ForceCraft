@@ -1,11 +1,12 @@
-EV-010 1862 — Undo and verify tests and checks (issue #745, 2027-01-01)
+EV-010 1865 — Undo and verify tests and checks (issue #745, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #745
 Type:         tests
 Environment:  Linux x86_64; reference server and client 2026.2, build
               3151160, observed from the outside only; ForceCraft branch
-              issue/745-undo-verify based on master 0ccab7b.
+              issue/745-undo-verify based on master 0ccab7b and merged with
+              master 0d6007f (including #743 and #747).
 
 Targeted tests
 --------------
@@ -67,14 +68,14 @@ cargo test --locked -p forcecraft --bin forcecraft undo
 Full server suite
 -----------------
 cargo test --locked -p forcecraft
--> 1000 passed, 0 failed, 1 ignored
-   (260 library, 712 binary with 1 ignored, 23 replication_forward,
+-> 1015 passed, 0 failed, 1 ignored
+   (265 library, 722 binary with 1 ignored, 23 replication_forward,
     5 server_cli, 0 doc-tests)
-This is the master 0ccab7b baseline of 993 passed/1 ignored plus the four
-original #745 focused tests and three follow-up protection tests; no existing
-test was removed or weakened except the deliberate delete-outdated expectation
-updated to match the reference (submit of an open delete at an older
-workspace revision no longer demands a resolve).
+This is merged master 0d6007f (#743/#747) at 1008 passed/1 ignored plus the
+four original #745 focused tests and three follow-up protection tests; no
+existing test was removed or weakened except the deliberate delete-outdated
+expectation updated to match the reference (submit of an open delete at an
+older workspace revision no longer demands a resolve).
 
 Reference differential probes (scratch, not committed)
 ------------------------------------------------------
@@ -127,7 +128,7 @@ Release build and checks
 - git diff --check
   -> clean (no output)
 - ./scripts/check-evidence-index.sh
-  -> evidence-index: ok: 1863 numbered files, contiguous 1..1863, all indexed
+  -> evidence-index: ok: 1866 numbered files, contiguous 1..1866, all indexed
 
 Changed files
 -------------
@@ -143,9 +144,11 @@ Changed files
   three protection follow-up tests).
 - scripts/parity-server.known: removed the single line `end: verify` (the
   preceding section comment line was left in place, per the edit boundary).
-- docs/gui-parity/evidence/EV-010/README.md and records 1861-1863.
+- docs/gui-parity/evidence/EV-010/README.md and records 1864-1866.
 - No Client, Gui, GuiGpui, release, root README, parity script, shelf,
-  protection, timezone or structured-status files were touched.
+  protection, timezone or structured-status behavior was changed by #745; the
+  merge to master 0d6007f carries #743 and #747 changes unchanged, with the
+  known list retaining master's 6 labels minus `end: verify` (5 active).
 
 Residual boundaries
 -------------------

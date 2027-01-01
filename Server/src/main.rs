@@ -6,6 +6,10 @@
 use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::charset::{Charset, CharsetError, Encoder};
+use datetime::{
+    fmt_date, fmt_date_time, fmt_date_time_utc, fmt_date_utc, local_now, spec_time,
+    timezone_suffix, tz_offset_at, tz_offset_now,
+};
 use forcecraft::dvcs_transfer;
 use forcecraft::linediff;
 use forcecraft::merge::{merge, regions, MergeStats, RegionKind};
@@ -39,6 +43,7 @@ mod hosted_review;
 mod clients;
 mod annotate;
 mod changes;
+mod datetime;
 mod grep;
 mod integrate;
 mod jobs;
@@ -29825,7 +29830,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let user_filter = flag_value(&args, "-u");
                 let with_host = args.iter().any(|a| *a == b"-h".as_slice());
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-                let (_, date) = utc_now();
+                let (_, date) = local_now();
                 let show_all = {
                     let st = state.read_ok();
                     is_super_user(&st, &user)
@@ -31303,7 +31308,7 @@ fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) ->
         .put("server2", "61")
         .put("serverID", "")
         .put("revver", "10")
-        .put("tzoffset", "0");
+        .put("tzoffset", tz_offset_now().to_string());
     if security > 0 {
         m.put("security", security.to_string());
     }
@@ -31352,7 +31357,10 @@ fn send_info(
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let server_str = advertised_addr(local);
 
-    let (date, _) = utc_now();
+    let now_secs = unix_now();
+    let date = fmt_date_time(now_secs);
+    let time_zone = timezone_suffix(now_secs);
+    let offset = tz_offset_at(now_secs).to_string();
     let uptime = format_uptime(started.elapsed().as_secs());
 
     if tagged::on() {
@@ -31373,7 +31381,7 @@ fn send_info(
         fields.push(("clientCwd", cwd));
         fields.push(("clientHost", host));
         fields.push(("clientCase", case_handling));
-        let now = format!("{date} +0000 GMT");
+        let now = format!("{date} {time_zone}");
         let version = format!("{SERVER_VERSION} ({SERVER_VERSION_DATE})");
         fields.extend([
             ("peerAddress", peer_str.as_str()),
@@ -31382,7 +31390,7 @@ fn send_info(
             ("serverAddress", server_str.as_str()),
             ("serverRoot", root),
             ("serverDate", now.as_str()),
-            ("tzoffset", "0"),
+            ("tzoffset", offset.as_str()),
             ("serverUptime", uptime.as_str()),
             ("serverVersion", version.as_str()),
             ("serverServices", "standard"),
@@ -31424,7 +31432,7 @@ fn send_info(
         stream,
         "301997174",
         "Server date: %serverDate% %serverTimeZone%",
-        &[("serverDate", &date), ("serverTimeZone", "+0000 GMT")],
+        &[("serverDate", &date), ("serverTimeZone", &time_zone)],
     )?;
     send_message_line(stream, "285220207", "Server uptime: %uptime%", &[("uptime", &uptime)])?;
     send_message_line(
@@ -33977,7 +33985,7 @@ fn read_resolve_upload(
 
 /// Format a timestamp the way `p4 diff -du` headers do.
 fn fmt_diff_date(t: i64) -> String {
-    format!("{}.000000000 0000", fmt_date_time(t).replace('/', "-"))
+    datetime::fmt_diff_date(t)
 }
 
 /// Render a local path relative to the workspace root.
@@ -34572,7 +34580,7 @@ fn send_depots(
     state: &Arc<RwLock<State>>,
     user: &str,
 ) -> std::io::Result<()> {
-    let (_, date) = utc_now();
+    let (_, date) = local_now();
     let stored: Vec<DepotRecord> = { state.read_ok().depots.values().cloned().collect() };
     let has_default = stored.iter().any(|d| d.name == "depot");
     let mut records = stored;
@@ -40332,8 +40340,8 @@ fn filetype_preserves_modtime(kind: &str) -> bool {
     filetype_parts(kind).1.contains('m')
 }
 
-/// Keyword value for one expansion. Times are server-side wall-clock values;
-/// this server reports UTC and labels the TZ form with `+0000`.
+/// Keyword value for one expansion. Plain date forms use the server
+/// timezone, the UTC forms stay in UTC, and the TZ form adds offset and zone.
 fn keyword_value(
     name: &str,
     depot: &str,
@@ -40348,9 +40356,11 @@ fn keyword_value(
         "Revision" => format!("#{rev}"),
         "Change" => change.to_string(),
         "Author" => user.to_string(),
-        "Date" | "DateUTC" => fmt_date(time),
-        "DateTime" | "DateTimeUTC" => fmt_date_time(time),
-        "DateTimeTZ" => format!("{} +0000", fmt_date_time(time)),
+        "Date" => fmt_date(time),
+        "DateUTC" => fmt_date_utc(time),
+        "DateTime" => fmt_date_time(time),
+        "DateTimeUTC" => fmt_date_time_utc(time),
+        "DateTimeTZ" => format!("{} {}", fmt_date_time(time), timezone_suffix(time)),
         _ => String::new(),
     }
 }
@@ -41810,7 +41820,7 @@ fn send_users(
     }
     names.truncate(max);
     names.sort();
-    let (_, today) = utc_now();
+    let (_, today) = local_now();
     for name in names {
         let (email, full_name, access) = match specs.get(&name) {
             Some(u) => (
@@ -41871,7 +41881,7 @@ fn send_user_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &st
         return send_spec(stream, &data);
     }
     let email = email.unwrap_or_else(|| format!("{}@unknown", name));
-    let (full, _) = utc_now();
+    let (full, _) = local_now();
     let data = format!(
         "# A ForceCraft User Specification.\n\
          #\n\
@@ -42421,60 +42431,6 @@ fn send_prompt(
     let mut fl = Message::new();
     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
     send(stream, &fl)
-}
-
-/// Date-only form of a unix timestamp: `YYYY/MM/DD`.
-fn fmt_date(secs: i64) -> String {
-    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
-    format!("{y:04}/{mo:02}/{d:02}")
-}
-
-/// Full form of a unix timestamp: `YYYY/MM/DD HH:MM:SS`.
-fn fmt_date_time(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, mo, d) = civil_from_days(days);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}")
-}
-
-/// The time a form has as `2026/12/31 12:00:00`; 0 when it is something else.
-fn spec_time(text: &str) -> i64 {
-    let parts: Vec<i64> = text.split(['/', ' ', ':']).map_while(|part| part.parse().ok()).collect();
-    let [year, month @ 1..=12, day @ 1..=31, ref clock @ ..] = parts[..] else { return 0 };
-    let days = forcecraft::tls_revocation::days_from_civil(year, month as u32, day as u32);
-    let at = |place: usize| clock.get(place).copied().unwrap_or(0);
-    days * 86_400 + at(0) * 3600 + at(1) * 60 + at(2)
-}
-
-/// Current UTC wall-clock time as `(full, date-only)`.
-fn utc_now() -> (String, String) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let (y, mo, d) = civil_from_days(days);
-    (
-        format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}"),
-        format!("{y:04}/{mo:02}/{d:02}"),
-    )
-}
-
-/// Days since 1970-01-01 to a proleptic Gregorian (year, month, day).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097); // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -54587,25 +54543,56 @@ mod filetype_semantics_tests {
 
     #[test]
     fn keyword_expansion_covers_the_documented_set() {
-        let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
-        let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
-        let text = String::from_utf8(expanded.clone()).unwrap();
-        assert!(text.contains("$Id: //depot/a.txt#3 $"));
-        assert!(text.contains("$Header: //depot/a.txt#3 $"));
-        assert!(text.contains("$Author: alice $"));
-        assert!(text.contains("$Date: 2023/11/14 $"));
-        assert!(text.contains("$DateUTC: 2023/11/14 $"));
-        assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
-        assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
-        assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 $"));
-        assert!(text.contains("$Change: 42 $"));
-        assert!(text.contains("$File: //depot/a.txt $"));
-        assert!(text.contains("$Revision: #3 $"));
-        // A second run over the already expanded body is byte-identical.
+        crate::datetime::with_timezone("UTC", || {
+            let body = b"$Id$ $Header$ $Author$ $Date$ $DateUTC$ $DateTime$ $DateTimeUTC$ $DateTimeTZ$ $Change$ $File$ $Revision$\n";
+            let expanded = expand_keywords(body, "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000);
+            let text = String::from_utf8(expanded.clone()).unwrap();
+            assert!(text.contains("$Id: //depot/a.txt#3 $"));
+            assert!(text.contains("$Header: //depot/a.txt#3 $"));
+            assert!(text.contains("$Author: alice $"));
+            assert!(text.contains("$Date: 2023/11/14 $"));
+            assert!(text.contains("$DateUTC: 2023/11/14 $"));
+            assert!(text.contains("$DateTime: 2023/11/14 22:13:20 $"));
+            assert!(text.contains("$DateTimeUTC: 2023/11/14 22:13:20 $"));
+            assert!(text.contains("$DateTimeTZ: 2023/11/14 22:13:20 +0000 UTC $"));
+            assert!(text.contains("$Change: 42 $"));
+            assert!(text.contains("$File: //depot/a.txt $"));
+            assert!(text.contains("$Revision: #3 $"));
+            // A second run over the already expanded body is byte-identical.
+            assert_eq!(
+                expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
+                expanded
+            );
+        });
+    }
+
+    #[test]
+    fn keyword_expansion_follows_the_server_timezone() {
+        let body = b"$Date$ $DateTime$ $DateUTC$ $DateTimeUTC$ $DateTimeTZ$\n";
+        let expand = |tz: &str| {
+            crate::datetime::with_timezone(tz, || {
+                expand_keywords(body, "text+k", "//depot/a.txt", 2, 2, "alice", 1_798_827_203)
+            })
+        };
+        let utc = String::from_utf8(expand("UTC")).unwrap();
         assert_eq!(
-            expand_keywords(text.as_bytes(), "text+k", "//depot/a.txt", 3, 42, "alice", 1_700_000_000),
-            expanded
+            utc.trim_end(),
+            "$Date: 2027/01/01 $ $DateTime: 2027/01/01 18:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/01 18:13:23 +0000 UTC $"
         );
+        if std::path::Path::new("/usr/share/zoneinfo/America/New_York").is_file() {
+            let ny = String::from_utf8(expand("America/New_York")).unwrap();
+            assert_eq!(
+                ny.trim_end(),
+                "$Date: 2027/01/01 $ $DateTime: 2027/01/01 13:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/01 13:13:23 -0500 EST $"
+            );
+        }
+        if std::path::Path::new("/usr/share/zoneinfo/Australia/Sydney").is_file() {
+            let sydney = String::from_utf8(expand("Australia/Sydney")).unwrap();
+            assert_eq!(
+                sydney.trim_end(),
+                "$Date: 2027/01/02 $ $DateTime: 2027/01/02 05:13:23 $ $DateUTC: 2027/01/01 $ $DateTimeUTC: 2027/01/01 18:13:23 $ $DateTimeTZ: 2027/01/02 05:13:23 +1100 AEDT $"
+            );
+        }
     }
 
     #[test]
@@ -69273,6 +69260,274 @@ mod admin_surface_tests {
             "the manual refusal audit record is missing or duplicated: {funcs:?}"
         );
         clear_log_env();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_timezone_fixture(state: &Arc<RwLock<State>>, time: i64) {
+        let mut st = state.write_ok();
+        let mut file = file_record("alpha\nbeta\n");
+        file.head_rev = 1;
+        file.head_action = "add".to_string();
+        file.head_type = "text".to_string();
+        file.head_time = time;
+        file.head_change = 1;
+        file.head_mod_time = time;
+        if let Some(revision) = file.revisions.first_mut() {
+            revision.time = time;
+            revision.change = 1;
+        }
+        st.files.insert("//depot/file.txt".to_string(), file);
+        st.changes.insert(
+            1,
+            ChangeRecord {
+                number: 1,
+                user: "alice".to_string(),
+                client: "wsa".to_string(),
+                time,
+                description: "first change".to_string(),
+                files: vec!["//depot/file.txt".to_string()],
+                status: "submitted".to_string(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        st.label_specs.insert(
+            "testlabel".to_string(),
+            LabelRecord {
+                name: "testlabel".to_string(),
+                owner: "alice".to_string(),
+                time,
+                description: "test".to_string(),
+                options: "unlocked noautoreload".to_string(),
+                view: "//depot/...".to_string(),
+            },
+        );
+        st.jobs.insert(
+            "testjob".to_string(),
+            JobRecord {
+                name: "testjob".to_string(),
+                status: "open".to_string(),
+                user: "alice".to_string(),
+                time,
+                description: "test job".to_string(),
+            },
+        );
+        st.user_specs.insert(
+            "alice".to_string(),
+            UserRecord {
+                name: "alice".to_string(),
+                email: "alice@example.com".to_string(),
+                full_name: "Alice".to_string(),
+                update: time,
+                access: time,
+            },
+        );
+        st.depots.insert(
+            "testdepot".to_string(),
+            DepotRecord {
+                name: "testdepot".to_string(),
+                time,
+                description: "test".to_string(),
+                kind: "local".to_string(),
+                map: "testdepot/...".to_string(),
+                stream_depth: String::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn date_rendering_follows_the_server_timezone_in_commands_and_forms() {
+        let _env = env_guard();
+        let root = scratch("timezone-render");
+        clear_log_env();
+        let state = admin_state();
+        let time = 1_798_827_203;
+        seed_timezone_fixture(&state, time);
+
+        let cases: &[(&str, &str, &str, &str, &str, &str)] = &[
+            (
+                "UTC",
+                "2027/01/01",
+                "2027/01/01 18:13:23",
+                "+0000 UTC",
+                "2027-01-01 18:13:23.000000000 0000",
+                "2027/01/01 18:13:23",
+            ),
+            (
+                "America/New_York",
+                "2027/01/01",
+                "2027/01/01 13:13:23",
+                "-0500 EST",
+                "2027-01-01 18:13:23.000000000 -0500",
+                "2027/01/01 13:13:23",
+            ),
+            (
+                "Australia/Sydney",
+                "2027/01/02",
+                "2027/01/02 05:13:23",
+                "+1100 AEDT",
+                "2027-01-01 18:13:23.000000000 1100",
+                "2027/01/02 05:13:23",
+            ),
+        ];
+        for (tz, date, datetime, suffix, diff, wall) in cases {
+            if *tz != "UTC" && !std::path::Path::new("/usr/share/zoneinfo").join(tz).is_file() {
+                continue;
+            }
+            {
+                let mut st = state.write_ok();
+                st.clients.insert(
+                    "wsa".to_string(),
+                    format!(
+                        "Client:\twsa\n\nUpdate:\t{wall}\n\nAccess:\t{wall}\n\nOwner:\talice\n\nRoot:\t/ws/wsa\n\nDescription:\n\t\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //wsa/...\n"
+                    ),
+                );
+            }
+            crate::datetime::with_timezone(tz, || {
+                let output = |frames: &[Message]| {
+                    let mut rendered = String::new();
+                    for frame in frames {
+                        if let Some(data) = frame.get_str("data") {
+                            rendered.push_str(data);
+                        } else if let Some(fmt) = frame.get_str("fmt0") {
+                            let mut line = fmt.to_string();
+                            for (key, value) in &frame.fields {
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                line = line.replace(
+                                    &format!("%{}%", String::from_utf8_lossy(key)),
+                                    &String::from_utf8_lossy(value),
+                                );
+                            }
+                            rendered.push_str(&line);
+                            rendered.push('\n');
+                        }
+                    }
+                    rendered
+                };
+                let frames = run(&root, &state, &[with_args("user-changes", &[])]);
+                assert_eq!(
+                    output(&frames),
+                    format!("Change 1 on {date} by alice@wsa 'first change'\n"),
+                    "{tz} changes"
+                );
+                let frames = run(&root, &state, &[with_args("user-changes", &["-t"])]);
+                assert_eq!(
+                    output(&frames),
+                    format!("Change 1 on {datetime} by alice@wsa 'first change'\n"),
+                    "{tz} changes -t"
+                );
+                let frames = run(&root, &state, &[with_args("user-describe", &["-s", "1"])]);
+                let described = output(&frames);
+                assert!(
+                    described.starts_with(&format!(
+                        "Change 1 by alice@wsa on {datetime}\n\n\tfirst change\n\nAffected files ...\n\n"
+                    )) && described.contains("//depot/file.txt#1 add"),
+                    "{tz} describe: {described}"
+                );
+                let frames = run(&root, &state, &[with_args("user-filelog", &["//depot/file.txt"])]);
+                assert_eq!(
+                    output(&frames),
+                    format!(
+                        "//depot/file.txt\n#1 change 1 add on {date} by alice@wsa (text) 'first change'\n"
+                    ),
+                    "{tz} filelog"
+                );
+                let frames = run(&root, &state, &[with_args("user-annotate", &["-u", "//depot/file.txt"])]);
+                let annotated = output(&frames);
+                assert_eq!(
+                    annotated,
+                    format!(
+                        "//depot/file.txt#1 - add change 1 (text)\n1: alice {date} alpha\n1: alice {date} beta\n"
+                    ),
+                    "{tz} annotate"
+                );
+                let frames = run(&root, &state, &[with_args("user-label", &["-o", "testlabel"])]);
+                let spec = spec_output(&frames);
+                assert!(
+                    spec.contains(&format!("Update:\t{datetime}"))
+                        && spec.contains(&format!("Access:\t{datetime}")),
+                    "{tz} label form: {spec}"
+                );
+                let frames = run(&root, &state, &[with_args("user-job", &["-o", "testjob"])]);
+                assert!(
+                    spec_output(&frames).contains(&format!("Date:\t{datetime}")),
+                    "{tz} job form: {}",
+                    spec_output(&frames)
+                );
+                let frames = run(&root, &state, &[with_args("user-user", &["-o", "alice"])]);
+                let spec = spec_output(&frames);
+                assert!(
+                    spec.contains(&format!("Update:\t{datetime}"))
+                        && spec.contains(&format!("Access:\t{datetime}")),
+                    "{tz} user form: {spec}"
+                );
+                let frames = run(&root, &state, &[with_args("user-depot", &["-o", "testdepot"])]);
+                assert!(
+                    spec_output(&frames).contains(&format!("Date:\t{datetime}")),
+                    "{tz} depot form: {}",
+                    spec_output(&frames)
+                );
+                assert_eq!(fmt_diff_date(time), *diff, "{tz} diff header");
+
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz} info: {info}"
+                );
+                let mut tagged_info = with_args("user-info", &[]);
+                tagged_info.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+                let frames = run(&root, &state, &[tagged_info]);
+                let record = frames.iter().find(|frame| frame.func() == Some("client-FstatInfo")).expect("info record");
+                assert!(
+                    record.get_str("serverDate").is_some_and(|value| value.ends_with(suffix)),
+                    "{tz} tagged info: {record:?}"
+                );
+                let offset = crate::datetime::tz_offset_at(unix_now()).to_string();
+                assert_eq!(
+                    record.get_str("tzoffset"),
+                    Some(offset.as_str()),
+                    "{tz} tagged info offset: {record:?}"
+                );
+
+                let mut tagged_clients = with_args("user-clients", &[]);
+                tagged_clients.fields.insert(0, (b"tag".to_vec(), Vec::new()));
+                let frames = run(&root, &state, &[tagged_clients]);
+                let client = frames
+                    .iter()
+                    .find(|frame| frame.get_str("client") == Some("wsa"))
+                    .expect("client record");
+                assert_eq!(client.get_str("Update"), Some("1798827203"), "{tz} client Update epoch");
+                assert_eq!(client.get_str("Access"), Some("1798827203"), "{tz} client Access epoch");
+            });
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn info_timezone_labels_match_reference_for_invalid_tz() {
+        let _env = env_guard();
+        let root = scratch("tz-invalid");
+        clear_log_env();
+        let state = admin_state();
+        for (tz, suffix) in [
+            ("garbage", "+0000 garbage"),
+            ("America/NoSuchZone", "+0000 America"),
+            ("/nonexistent/zone", "+0000 "),
+        ] {
+            crate::datetime::with_timezone(tz, || {
+                let frames = run(&root, &state, &[with_args("user-info", &[])]);
+                let info = text(&frames);
+                assert!(
+                    info.lines().any(|line| line.starts_with("Server date: ") && line.ends_with(suffix)),
+                    "{tz}: {info}"
+                );
+            });
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

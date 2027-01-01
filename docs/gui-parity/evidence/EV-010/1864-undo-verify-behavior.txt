@@ -1,11 +1,12 @@
-EV-010 1861 — Undo first revision and verification behaviour (issue #745, 2027-01-01)
+EV-010 1864 — Undo first revision and verification behaviour (issue #745, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #745
 Type:         behavior
 Environment:  Linux x86_64; reference server and client 2026.2, build
               3151160, observed from the outside only; ForceCraft working
-              build of branch issue/745-undo-verify based on master 0ccab7b.
+              build of branch issue/745-undo-verify based on master 0ccab7b
+              and merged with master 0d6007f (including #743 and #747).
 
 Undo of a first revision with a newer head
 -------------------------------------------

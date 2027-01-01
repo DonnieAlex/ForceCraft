@@ -1,4 +1,4 @@
-EV-010 1863 — Undo and verify server parity run (issue #745, 2027-01-01)
+EV-010 1866 — Undo and verify server parity run (issue #745, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #745
@@ -6,17 +6,20 @@ Type:         acceptance
 Command:      scripts/parity-server.sh --keep --timeout 20
 Environment:  Linux x86_64; reference server and client 2026.2, build
               3151160; ForceCraft release server built from branch
-              issue/745-undo-verify based on master 0ccab7b; fresh temporary
-              roots, homes, tickets, workspaces and loopback ports.
+              issue/745-undo-verify merged with master 0d6007f (including
+              #743 and #747); fresh temporary roots, homes, tickets,
+              workspaces and loopback ports.
 
 Result
 ------
   parity-server: 350 passed, 0 failed, 5 known differences, 355 total
   exit status 0; kept sandbox
-  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.ISj7uN
-  (rerun after the protection follow-up; same totals and active labels)
+  /home/alessio/OpenCodeProjects/p4d/issue-745-work/forcecraft-parity-server.m2AmUH
+  (merged-branch rerun on master 0d6007f including #743/#747; same totals
+  and active labels)
 
-The baseline on master 0ccab7b was:
+The pre-#745 baseline (master 0ccab7b, and still the 0d6007f known list
+before this issue's removal) was:
   349 passed, 0 failed, 6 known differences, 355 total
 with the known labels: delete: files -e, delete: edit old, disk: revert,
 merge: outdated submit, merge: sync, end: verify. After removing only the
@@ -48,7 +51,7 @@ Verify and undo acceptance
 - The verify differential matrix (66/66 command lines) and the undo first-
   revision/first-change probes match reference output, exit status and
   workspace/state transitions apart from the documented #172 addition-gone
-  residual. Full details and boundaries are in records 1861 and 1862.
+  residual. Full details and boundaries are in records 1864 and 1865.
 - The follow-up protection probe verified the reference refusal/omission
   wording and exit status for regular verify, `-S` shelf verify and `-A`
   archive verify on list-denied, administrator-denied and mixed operands,
