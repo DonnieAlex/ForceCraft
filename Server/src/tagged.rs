@@ -21,6 +21,12 @@ pub(super) fn on() -> bool {
     ON.get()
 }
 
+/// Whether the request carried a specification definition (marshalled forms
+/// and `-G`/`-Mj` replies do, `-ztag` does not).
+pub(super) fn forms() -> bool {
+    FORMS.get()
+}
+
 /// A new connection asks for nothing yet.
 pub(super) fn start() {
     ALWAYS.set(false);
@@ -53,7 +59,7 @@ const RULES: &[(&str, &str)] = &[
         "depotFile rev=depotRev change action type time=+time fileSize=+fileSize dataSize=+fileSize",
     ),
     ("352327982 352327984", OPENED),
-    ("318773495", "depotFile clientFile=@client:depotFile path=lp haveRev"),
+    ("318773495", "depotFile clientFile=@client:depotFile path=lp haveRev syncTime=+syncTime"),
     ("335550828", "depotFile clientFile path=localPath"),
     ("285219025", "dir=dirName"),
     ("335550918", "depotFile rev=depotRev fileSize"),
@@ -88,7 +94,10 @@ const RULES: &[(&str, &str)] = &[
         "depotFile clientFile=@local:depotFile workRev action fromFile startFromRev=<fromRev endFromRev=>fromRev",
     ),
     ("352393926", ""),
-    ("318773575", "clientFile=localPath fromFile startFromRev=<fromRev endFromRev=>fromRev"),
+    (
+        "318773573 318773575",
+        "clientFile=localPath fromFile startFromRev=<fromRev endFromRev=>fromRev resolveType=+resolveType resolveFlag=+resolveFlag contentResolveType=+contentResolveType",
+    ),
     ("318774401", "toFile how fromFile"),
     ("285219968 285220241 285220252", ""),
     ("285219965", "change=+change locked=unlockedCount"),
@@ -97,12 +106,19 @@ const RULES: &[(&str, &str)] = &[
     ("285219966", "submittedChange=change"),
     ("318773759", "depotFile=+depotFile rev=+rev action=+action"),
     ("285219268", "permMax=perm"),
-    ("369105336", "line=+line perm isgroup=@flag:+isgroup user host=ipaddr unmap=@flag:+unmap depotFile=+path"),
+    (
+        "369105336",
+        "isgroup=@flag:+isgroup unmap=@flag:+unmap line=+line perm user host=ipaddr depotFile=+path",
+    ),
     ("301996304 301996305 301996307", "depotFile rev=haveRev action=@word"),
     ("318773484", "job change status action='fixed"),
     ("301996270", "job change action='unfixed"),
     ("369105135", "Job=job Change=change Date=+time User=user Client=client Status=status"),
-    ("385882474", "depotFile rev=depotRev change action type digest status"),
+    (
+        "385882474",
+        "depotFile rev=depotRev action change type digest fileSize expectedDigest expectedFileSize status",
+    ),
+    ("335550793", "change user email name=fullName"),
     (
         "335550995",
         "depotFile rev=depotRev type=+type matchedLine=linecontent matchBegin0=+matchBegin0 matchEnd0=+matchEnd0",
@@ -161,7 +177,22 @@ pub(super) fn instead(msg: &Message) -> Option<Message> {
             if let Some(definition) = definition(&kind).filter(|_| FORMS.get()) {
                 m.put("specdef", definition);
             }
-            for (name, value) in fields(form) {
+            let mut parsed = fields(form);
+            let defaults: &[(&str, &str)] = match kind.as_str() {
+                "client" => &[("Type", "writeable"), ("Backup", "enable")],
+                "user" => &[("Type", "standard"), ("AuthMethod", "perforce")],
+                _ => &[],
+            };
+            for (name, fallback) in defaults {
+                let value = parsed
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_else(|| (*fallback).to_string());
+                parsed.retain(|(field, _)| field != name);
+                parsed.push(((*name).to_string(), value));
+            }
+            for (name, value) in parsed {
                 m.put(name, value);
             }
             m.put("specFormatted", "").put("func", "client-FstatInfo");
@@ -313,10 +344,14 @@ fn fields(form: &str) -> Vec<(String, String)> {
             let lines = lines.iter().map(|line| line.split("\t#").next().unwrap_or("").trim());
             let lines = lines.filter(|line| !line.is_empty()).enumerate();
             out.extend(lines.map(|(at, line)| (format!("{name}{at}"), line.to_string())));
-        } else if table.contains(&format!(" {name} text ")) && !lines.is_empty() {
-            out.push((name, lines.join("\n") + "\n"));
-        } else if !lines.is_empty() {
-            out.push((name, lines.join("\n")));
+        } else if table.contains(&format!(" {name} text ")) {
+            out.push((name, if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" }));
+        } else {
+            let value = lines.join("\n");
+            if value.is_empty() && matches!(name.as_str(), "Date" | "Update" | "Access") {
+                continue;
+            }
+            out.push((name, value));
         }
     }
     out
