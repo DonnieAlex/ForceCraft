@@ -11,7 +11,7 @@ Residuals left outside this issue's owned regions or deliberately bounded:
   exit status 0, and for a wildcard or missing path emits warning 554768759
   `no such file(s).` with exit status 0. In the owned call sites, files,
   print, sync, edit, delete, lock, unlock, add and sizes match the reference
-  wording for the hidden/read-denied operand cases recorded in 1844.
+  wording for the hidden/read-denied operand cases recorded in 1852.
 - The revert handler is also outside this issue's owned call sites. An open
   file whose read right is denied still refuses revert with the command-level
   permission error here, while the reference server reverts it. Diff of an

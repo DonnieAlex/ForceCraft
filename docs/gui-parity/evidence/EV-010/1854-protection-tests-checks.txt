@@ -47,7 +47,7 @@ server, shadowing the reference server behaviour):
   The script's three hidden-path print cases now expect the reference wording
   "protected namespace - access denied", action polarity treats a file-level
   permission warning (exit 0) as denied, and the unopened open-only lock case
-  is allowed after the permission-ordering fix; see 1847 for the owner note
+  is allowed after the permission-ordering fix; see 1855 for the owner note
   on those script changes.
 
 Release build:
@@ -60,5 +60,5 @@ Documentation and hygiene checks:
   git diff --check -> clean (no output)
   bash -n scripts/parity-authz.sh -> clean
   ./scripts/check-evidence-index.sh
-    -> evidence-index: ok: 1847 numbered files, contiguous 1..1847, all indexed
-  (protection records renumbered 1844-1847 after merging master)
+    -> evidence-index: ok: 1855 numbered files, contiguous 1..1855, all indexed
+  (protection records renumbered 1852-1855 after merging master)

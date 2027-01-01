@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1847 numbered records, contiguous 1-1847, and every
+Index status (2027-01-01): 1855 numbered records, contiguous 1-1855, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -30,9 +30,10 @@ icon and `.desktop` Icon fix (#730 follow-up), 1763-1767 installer
 consolidation (PR #735), 1768-1770 the end-user guide and state audit
 (PR #734), 1771-1773 shipping the guide in both 17-entry archives,
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
-2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server
-surface fields (#740), and 1844-1847 protection semantics and residual notes
-(#751).
+2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server surface
+fields (#740), 1844-1847 the fcc option and structured-output parity slice
+(#750), 1848-1851 move metadata and history continuity (#742), and 1852-1855
+protection visibility and matching semantics (#751).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5091,16 +5092,57 @@ records; `configure show` adds `security`, `dataset.id` and
 | [`1842-server-2026-fields-tests.txt`](1842-server-2026-fields-tests.txt) | #740 | Nine focused tests pass; full server suite 937 passed, 1 ignored; checks recorded. |
 | [`1843-server-2026-fields-parity.txt`](1843-server-2026-fields-parity.txt) | #740 | Final parity run 328 passed, 0 failed, 27 known; counters/configure/group cases now match; normalization notes. |
 
+## Client option and structured-output parity (issue #750, 2027-01-01)
+
+The command-line client forwards the annotate, changes and sync options from
+the evidence gap map and requests the protocol fields needed by `-ztag`, `-G`
+and `-Mj` (with `-Mg` keeping marshal framing without requesting named fields),
+rendering the reference tagged, JSON and marshalled shapes while keeping
+ticket, charset and refusal behaviour. Partial field records are joined, diff
+bodies use the same structured data frames, structured information records
+carry numeric levels, human/tagged multi-entry messages use one prefix, human
+fstat output is sanitized while tagged fields stay raw, and `-Mg` spec forms
+marshal as info level 0. Release checks passed with 69 of 69 client parity
+cases and 353 focused client tests; the reference-server comparison covered the
+listed 34-case and 31-case matrices only. Server field additions (#741) and
+revision forms (#748) remain separate.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1844-fcc-options.txt`](1844-fcc-options.txt) | #750 | Option forwarding matrix, protocol field requests, partial-record/diff/level/spec-form handling and representative tagged, JSON and marshalled outputs. |
+| [`1845-fcc-tests.txt`](1845-fcc-tests.txt) | #750 | Focused client suites: 353 passed, 0 failed, 0 ignored; release build clean. |
+| [`1846-fcc-checks.txt`](1846-fcc-checks.txt) | #750 | 69/69 client parity, reference-server 34/34 and 31/31 matrices, prose, evidence index and diff checks. |
+| [`1847-fcc-summary.txt`](1847-fcc-summary.txt) | #750 | Delivered client surface, review-round fixes, residual server-side identity differences and dependencies on #741/#748. |
+
+## Move metadata and history continuity (issue #742, 2027-01-01)
+
+Moved files now match the reference across listings, history, attribution and
+integration: `fstat` names the other half and its revisions, `revert` reports
+the move/delete half first, `filelog` continues into the old name with
+relationship lines, `annotate` follows branches and moves (including legacy
+move actions), and integration enforces the both-halves rule and the old-name
+action. Every release tag remains a testing-only build not for production or
+important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1848-move-history-behavior.txt`](1848-move-history-behavior.txt) | #742 | Per-command before/after behavior for fstat, revert, filelog, annotate and integrate, with file kinds and legacy records. |
+| [`1849-move-history-parity-run.txt`](1849-move-history-parity-run.txt) | #742 | Final server parity run 331 passed, 0 failed, 24 known; three move cases removed from known list. |
+| [`1850-move-history-tests-and-checks.txt`](1850-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
+| [`1851-move-history-summary.txt`](1851-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
+
 ## Protection semantics follow-up (issue #751, 2027-01-01)
 
-Reference-server comparisons and targeted checks for protections visibility,
-rights, address lists, quoted table values and `protects` options/results.
+Protections visibility, rights ordering, host/address matching, quoted table
+canonicalisation, `protects` options and `-m`/`-M` results, `-s` validation,
+operand-level hidden/denied warnings across owned commands, lock ordering and
+workspace precondition behaviour were compared with the reference server.
 Every release tag remains a testing-only build not for production or important
 data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1844-protection-semantics.txt`](1844-protection-semantics.txt) | #751 | 12 protection forms and negative cases stay covered; hidden/visible refusal wording, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables and workspace precondition matched the reference server. |
-| [`1845-protects-options-m.txt`](1845-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results, including `-m -u X FILE` ignoring exclusions, `-S`/`-A`/`-s` handling and error codes, matched the reference server. |
-| [`1846-protection-tests-checks.txt`](1846-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security tests, parity-authz 70/70, original-prose, diff and evidence index checks. |
-| [`1847-protection-residuals.txt`](1847-protection-residuals.txt) | #751 | Residuals in handlers owned elsewhere (fstat/filelog/revert), historical `-s` snapshots, streamspec limits, and the parity-authz owner note. |
+| [`1852-protection-semantics.txt`](1852-protection-semantics.txt) | #751 | 12 protection forms and negative cases; hidden/visible operand warnings, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables and workspace precondition. |
+| [`1853-protects-options-m.txt`](1853-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results including wildcard path-scoped walks, own file-row filtering, `-S`/`-A`/`-s` handling and error codes. |
+| [`1854-protection-tests-checks.txt`](1854-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security/lock/sync/pick tests, parity-authz 70/70, prose, diff and evidence index checks. |
+| [`1855-protection-residuals.txt`](1855-protection-residuals.txt) | #751 | Residual boundaries in handlers owned elsewhere, historical `-s` snapshots, streamspec limits, proxy synthesis, and the parity-authz owner note. |
