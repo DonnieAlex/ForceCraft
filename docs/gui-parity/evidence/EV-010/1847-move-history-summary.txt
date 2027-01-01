@@ -1,4 +1,4 @@
-EV-010 1844 — Move metadata and history continuity summary (issue #742, 2027-01-01)
+EV-010 1847 — Move metadata and history continuity summary (issue #742, 2027-01-01)
 
 Implemented on branch issue/742-move-history against 1c21c9c.
 
@@ -15,7 +15,7 @@ Changed files
   branch/move-chain attribution tests.
 - Server/src/tagged.rs: filelog section rendering uses the shared history
   credits and section revisions.
-- docs/gui-parity/evidence/EV-010/README.md and records 1841-1844.
+- docs/gui-parity/evidence/EV-010/README.md and records 1844-1847.
 
 Acceptance state
 ----------------
@@ -31,14 +31,14 @@ Acceptance state
   sync/delete one action for the old-name target (branch for copy/force, merge
   resolve), and leaves unrelated deleted-target integration unchanged.
 - Parity cases move: fstat, move: revert and move: filelog now match. The
-  known-list entries are orchestrator-owned and left in place; once removed the
-  expected server parity result is 328 matched, 27 known, 0 failed of 355.
+  orchestrator removed the three known-list entries and the final server parity
+  result is 331 matched, 24 known, 0 failed of 355.
 
 Tests and checks
 ----------------
-See EV-010 1843 for exact counts: the new focused filters pass, the server
-binary test suite passes (647 passed, 0 failed, 1 ignored), and the prose,
-evidence-index and diff checks pass on the branch tree.
+See EV-010 1846 for exact counts: the new focused filters pass, the full server
+suite passes (944 passed, 0 failed, 1 ignored), and the prose, evidence-index
+and diff checks pass on the branch tree.
 
 Residual notes
 --------------
@@ -50,7 +50,7 @@ Residual notes
   later move back is unchanged; see EV-010 1835.
 - The move command's own status line when moving back onto an existing old
   name is outside this issue's owned regions and was not changed.
-- The other 27 known server parity differences are unchanged from EV-010 1838.
+- The other 24 known server parity differences are unchanged from EV-010 1838.
 
 Every release tag remains a testing-only build not for production or important
 data.

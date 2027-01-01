@@ -1,4 +1,4 @@
-EV-010 1843 — Move history tests and checks (issue #742, 2027-01-01)
+EV-010 1846 — Move history tests and checks (issue #742, 2027-01-01)
 
 Worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-742
 Branch:   issue/742-move-history
@@ -18,10 +18,11 @@ Targeted tests (cargo test --locked -p forcecraft <filter>)
 - moved_away_source_needs: 1 passed, 0 failed (integrate plan unit test).
 - legacy_moves_are_found: 1 passed, 0 failed (legacy pairing helper unit test).
 
-Full server binary test suite
------------------------------
-cargo test --locked -p forcecraft --bin forcecraft
--> 647 passed, 0 failed, 1 ignored (648 total on the binary test target).
+Full server suite after merging master
+---------------------------------------
+cargo test --locked -p forcecraft
+-> 944 passed, 0 failed, 1 ignored (260 library, 656 binary, 23 integration,
+   5 server_cli).
 
 Checks
 ------
@@ -30,7 +31,7 @@ Checks
 - git diff --check
   -> clean (no output)
 - ./scripts/check-evidence-index.sh
-  -> evidence-index: ok: 1844 numbered files, contiguous 1..1844, all indexed
+  -> evidence-index: ok: 1847 numbered files, contiguous 1..1847, all indexed
 
 Every release tag remains a testing-only build not for production or important
 data.

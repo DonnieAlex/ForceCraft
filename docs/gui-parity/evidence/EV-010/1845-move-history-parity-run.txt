@@ -1,4 +1,4 @@
-EV-010 1842 — Move history server parity run (issue #742, 2027-01-01)
+EV-010 1845 — Move history server parity run (issue #742, 2027-01-01)
 
 Date:        2027-01-01
 Task:         #742
@@ -11,22 +11,17 @@ Environment:  Linux x86_64; reference server and client 2026.2, build
 
 Result
 ------
-The harness reported:
+After merging master (including #740) and removing the three now-matching
+known-list entries, the harness reported:
 
-  parity-server: 325 passed, 3 failed, 27 known differences, 355 total
-  parity-server: failing cases: move: fstat move: revert move: filelog
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.wUqosk
 
-The three failing lines are the three known-list entries that now match the
-reference server. Each printed "matches now; remove it from
-parity-server.known", which the harness treats as a failure until the entry is
-removed. No previously passing case regressed. When the orchestrator removes
-the three now-matching labels from scripts/parity-server.known, the same tree
-is expected to report 328 passed, 0 failed, 27 known differences, 355 total.
+The 24 remaining known differences are the prior 27 minus the three move cases.
+No previously passing case regressed.
 
-Known-list changes requested from the orchestrator
---------------------------------------------------
-Remove these lines from scripts/parity-server.known:
-
+Known-list lines removed by the orchestrator
+-------------------------------------------
   move: fstat
   move: revert
   move: filelog
@@ -58,6 +53,6 @@ move: filelog
             ... #1 change 7 add on <DATE> by ... (text) 'seed wm'
             ... ... moved into //depot/wm/b2.txt#1
 
-The remaining 27 known differences are unchanged from the 2027-01-01 refresh
-recorded in EV-010 1838. Every release tag remains a testing-only build not for
+The remaining 24 known differences are unchanged from the 2027-01-01 refresh
+recorded in EV-010 1838 after #740 closed the three 2026.2 surface cases. Every release tag remains a testing-only build not for
 production or important data.
