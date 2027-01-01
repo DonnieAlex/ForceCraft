@@ -35803,7 +35803,18 @@ fn verify_archive_operand(
             let st = state.read_ok();
             pick.nothing(&st, client, false)
         };
-        return pick::refuse(stream, &refusal);
+        if refusal.0 == "838998116" {
+            return pick::refuse(stream, &refusal);
+        }
+        if let Some(selector) = selector {
+            return verify_archive_selector_warning(stream, typed, selector);
+        }
+        return send_message_line(
+            stream,
+            "554768759",
+            "%pattern% - file(s) already have digests.",
+            &[("pattern", typed)],
+        );
     }
     if specific && permission_denied > 0 {
         return verify_permission_denied(stream, typed);
@@ -48155,7 +48166,7 @@ mod stream_creation_tests {
         check_warning(
             &["-A", "//depot/nope"],
             "554768759",
-            "//depot/nope - no such file(s).",
+            "//depot/nope - file(s) already have digests.",
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -48438,6 +48449,226 @@ mod stream_creation_tests {
                 [format!("//depot/file.txt{arg} - no file(s) as of that date.")]
             );
             assert!(files.iter().any(|frame| frame.get_str("code0") == Some("554768779")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_archive_missing_path_selectors_match_reference() {
+        let (root, state, ws) = case_workspace("verify-archive-missing");
+        state.write_ok().case_insensitive = false;
+        state.write_ok().changes.insert(
+            7,
+            ChangeRecord {
+                number: 7,
+                user: "alice".into(),
+                client: "wsa".into(),
+                time: 7,
+                description: "shelf".into(),
+                files: Vec::new(),
+                status: "shelved".into(),
+                shelved: Vec::new(),
+                shelf_specs: Vec::new(),
+                global: false,
+                unsubmitted: false,
+            },
+        );
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let check_warning = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 0, "{args:?}");
+        };
+        let check_error = |args: &[&str], code: &str, line: &str| {
+            let frames = go(args);
+            assert_eq!(verify_render(&frames), [line.to_string()], "{args:?}: {frames:?}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{args:?}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+            assert_eq!(stderr, [line.to_string()], "{args:?}");
+            assert_eq!(exit, 1, "{args:?}");
+        };
+        for (arg, code, line) in [
+            (
+                "//depot/nope@=1",
+                "554768778",
+                "//depot/nope@=1 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope#2",
+                "554768788",
+                "//depot/nope#2 - no revision(s) below that revision.",
+            ),
+            (
+                "//depot/nope@1,2",
+                "554768773",
+                "//depot/nope@1,2 - no revision(s) above those at that changelist number.",
+            ),
+            (
+                "//depot/nope@0",
+                "554768779",
+                "//depot/nope@0 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope@=0",
+                "554768779",
+                "//depot/nope@=0 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope@2026/13/01",
+                "554768779",
+                "//depot/nope@2026/13/01 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope@7",
+                "554768778",
+                "//depot/nope@7 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope@7,7",
+                "554768778",
+                "//depot/nope@7,7 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope#1,#2",
+                "554768777",
+                "//depot/nope#1,#2 - no revision(s) above that revision.",
+            ),
+            (
+                "//depot/nope@=999",
+                "554768778",
+                "//depot/nope@=999 - no file(s) at that changelist number.",
+            ),
+            (
+                "//depot/nope@2026/01/32",
+                "554768779",
+                "//depot/nope@2026/01/32 - no file(s) as of that date.",
+            ),
+            (
+                "//depot/nope",
+                "554768759",
+                "//depot/nope - file(s) already have digests.",
+            ),
+        ] {
+            check_warning(&["-A", arg], code, line);
+        }
+        check_error(
+            &["-A", "//depot/nope@=7"],
+            "805378474",
+            "Can't use a pending changelist number for this command.",
+        );
+        for arg in [
+            "//bogus/nope@=1",
+            "//bogus/nope#2",
+            "//bogus/nope@1,2",
+            "//bogus/nope@0",
+            "//bogus/nope@7",
+            "//bogus/nope",
+        ] {
+            check_error(
+                &["-A", arg],
+                "838998116",
+                "//bogus/nope - must refer to client 'wsa' or a depot.",
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_date_selector_bounds_match_reference() {
+        let (root, state, ws) = case_workspace("verify-date-bounds");
+        state.write_ok().case_insensitive = false;
+        {
+            let mut st = state.write_ok();
+            let mut file = move_history_record(
+                "text",
+                &[
+                    (1, 1, "add", b"file 1\n".to_vec()),
+                    (2, 2, "edit", b"file 2\n".to_vec()),
+                ],
+            );
+            for revision in &mut file.revisions {
+                revision.time = 1_800_000_000;
+            }
+            file.head_time = 1_800_000_000;
+            file.head_mod_time = 1_800_000_000;
+            st.files.insert("//depot/file.txt".into(), file);
+        }
+        let go = |args: &[&str]| {
+            run(&root, &state, &[verify_reference_args("user-verify", &ws, args)])
+        };
+        let f2 = format!("//depot/file.txt#2 - edit change 2 (text) {}", md5_hex(b"file 2\n"));
+        let f1 = format!("//depot/file.txt#1 - add change 1 (text) {}", md5_hex(b"file 1\n"));
+        let rows = |arg: &str| {
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [f2.clone(), f1.clone()], "{arg}");
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert_eq!(stdout, [f2.clone(), f1.clone()], "{arg}");
+            assert!(stderr.is_empty() && exit == 0, "{arg}: {stderr:?}");
+        };
+        for arg in [
+            "//depot/file.txt@2026/01/01:1000000:00:00",
+            "//depot/file.txt@2026/01/01:1000000000:00:00",
+            "//depot/file.txt@2026/01/01:00:1000000000:00",
+            "//depot/file.txt@2026/01/01:00:00:1000000000",
+            "//depot/file.txt@2026/01/01:2147483647:00:00",
+            "//depot/file.txt@2147483647/01/01",
+            "//depot/file.txt@2026/01/2147483647",
+            "//depot/file.txt@2026/2147483647/01",
+            "//depot/file.txt@2026/2147483648/01",
+        ] {
+            rows(arg);
+        }
+        for arg in [
+            "//depot/file.txt@2026/01/01:1000000000000:00:00",
+            "//depot/file.txt@2026/01/01:00:1000000000000:00",
+            "//depot/file.txt@2026/01/01:2147483648:00:00",
+            "//depot/file.txt@2026/01/01:00:2147483648:00",
+            "//depot/file.txt@2147483648/01/01",
+            "//depot/file.txt@2026/01/2147483648",
+            "//depot/file.txt@1970/01/01",
+        ] {
+            let line = format!("Invalid changelist/client/label/date '{arg}'.");
+            let line = line.replace("//depot/file.txt", "");
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some("822351973")),
+                "{arg}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+            assert_eq!(stderr, [line], "{arg}");
+            assert_eq!(exit, 1, "{arg}");
+        }
+        for arg in [
+            "//depot/file.txt@2026/01/01:00:00:1000000000000",
+            "//depot/file.txt@2026/01/01:4294967295:00:00",
+            "//depot/file.txt@2026/01/01:4294967296:00:00",
+        ] {
+            let line = format!("{arg} - no file(s) as of that date.");
+            let frames = go(&[arg]);
+            assert_eq!(verify_render(&frames), [line.clone()], "{arg}");
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some("554768779")),
+                "{arg}: {frames:?}"
+            );
+            let (stdout, stderr, exit) = verify_client_outcome(&frames);
+            assert!(stdout.is_empty(), "{arg}: {stdout:?}");
+            assert_eq!(stderr, [line], "{arg}");
+            assert_eq!(exit, 0, "{arg}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

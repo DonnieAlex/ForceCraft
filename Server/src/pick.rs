@@ -99,23 +99,51 @@ fn date_parts(text: &str, mark: char) -> Option<Vec<i64>> {
             if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
-            part.parse::<i64>().ok()
+            let raw: u64 = part.parse().ok()?;
+            Some(i64::from((raw as u32) as i32))
         })
         .collect()
 }
 
-fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) => 29,
-        2 => 28,
-        _ => 30,
-    }
+fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
+    let year = year.checked_sub(i64::from(month <= 2))?;
+    let era = year.div_euclid(400);
+    let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era
+        .checked_mul(365)?
+        .checked_add(year_of_era / 4)?
+        .checked_sub(year_of_era / 100)?
+        .checked_add(day_of_year)?;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
 }
 
-/// Reference date selectors accept out-of-range numeric fields and normalise
-/// them like a calendar; a day past 31 is treated as no upper date.
+fn civil_from_days(days: i64) -> Option<(i64, u32, u32)> {
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+        - day_of_era / 146_096)
+        / 365;
+    let year = year_of_era.checked_add(era.checked_mul(400)?)?;
+    let day_of_year =
+        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        (month_prime + 3) as u32
+    } else {
+        (month_prime - 9) as u32
+    };
+    Some((if month <= 2 { year + 1 } else { year }, month, day))
+}
+
+/// Reference date selectors parse fields into signed 32-bit values and
+/// normalise the date in constant time; dates at or before the epoch and
+/// conversions that overflow are invalid, and a day past 31 has no upper date.
 fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Option<i64> {
     let (day, clock) = text.split_once([':', ' ']).unwrap_or((text, "0:0:0"));
     let day = date_parts(day, '/')?;
@@ -125,8 +153,15 @@ fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
     else {
         return None;
     };
-    if *day_of_month > 31 {
-        return Some(i64::MAX);
+    let month_minus_one = (*month as i32).wrapping_sub(1);
+    let mut year = year.checked_add(i64::from(month_minus_one / 12))?;
+    let mut month = i64::from(month_minus_one % 12 + 1);
+    if month < 1 {
+        month += 12;
+        year = year.checked_sub(1)?;
+    }
+    if year <= 0 {
+        return None;
     }
     let total = hour
         .checked_mul(3_600)?
@@ -134,48 +169,34 @@ fn normalized_date_seconds_in_at(text: &str, tz: Option<&str>, now: i64) -> Opti
         .checked_add(*second)?;
     let extra_days = total.div_euclid(86_400);
     let time = total.rem_euclid(86_400);
-    let month0 = month.checked_sub(1)?;
-    let mut year = year.checked_add(month0.div_euclid(12))?;
-    let mut month = month0.rem_euclid(12) + 1;
-    let mut day = day_of_month.checked_add(extra_days)?;
-    while day < 1 {
-        month -= 1;
-        if month < 1 {
-            month = 12;
-            year = year.checked_sub(1)?;
-        }
-        day += days_in_month(year, month);
+    let future_day = *day_of_month > 31;
+    let day_of_month = if future_day { 1 } else { *day_of_month };
+    let days = civil_days(year, month, day_of_month)?.checked_add(extra_days)?;
+    let wall = days.checked_mul(86_400)?.checked_add(time)?;
+    if wall <= 0 {
+        return None;
     }
-    loop {
-        let dim = days_in_month(year, month);
-        if day <= dim {
-            break;
-        }
-        day -= dim;
-        month += 1;
-        if month > 12 {
-            month = 1;
-            year = year.checked_add(1)?;
-        }
+    let (year, month, day) = civil_from_days(days)?;
+    if year <= 0 {
+        return None;
     }
-    Some(crate::datetime::local_epoch_at_in(
+    let epoch = crate::datetime::local_epoch_at_in(
         tz,
         now,
         year,
-        month as u32,
-        day as u32,
+        month,
+        day,
         time / 3_600,
         (time % 3_600) / 60,
         time % 60,
-    ))
+    );
+    Some(if future_day { i64::MAX } else { epoch })
 }
 
 /// Seconds for a date selector, including reference-normalised out-of-range
 /// date fields such as `2026/13/01`.
 pub(super) fn selector_date_seconds(text: &str) -> Option<i64> {
-    date_seconds(text).or_else(|| {
-        normalized_date_seconds_in_at(text, None, crate::datetime::current_epoch())
-    })
+    normalized_date_seconds_in_at(text, None, crate::datetime::current_epoch())
 }
 
 fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusal> {
@@ -916,6 +937,55 @@ mod tests {
         assert_eq!(changes("//depot/file@1,=2,3"), (Some(Mark::Change(2)), Mark::Change(2)));
         let pick = Pick::parse(&st, "ws", "/ws", "//depot/file@2026/13/01").unwrap();
         assert!(matches!(pick.high, Mark::Time(_)));
+    }
+
+    #[test]
+    fn out_of_range_dates_bounds_match_reference_and_do_not_spin() {
+        crate::datetime::with_timezone("UTC", || {
+            let start = std::time::Instant::now();
+            for value in [
+                "2026/01/01:1000000:00:00",
+                "2026/01/01:1000000000:00:00",
+                "2026/01/01:00:1000000000:00",
+                "2026/01/01:00:00:1000000000",
+                "2026/01/01:2147483647:00:00",
+                "2147483647/01/01",
+                "2026/01/2147483647",
+                "2026/2147483647/01",
+                "2026/2147483648/01",
+                "2026/01/01:00:00:1000000000000",
+                "2026/01/01:4294967295:00:00",
+                "2026/01/01:4294967296:00:00",
+                "1970/01/01:01:00:00",
+            ] {
+                assert!(selector_date_seconds(value).is_some(), "{value}");
+            }
+            assert_eq!(selector_date_seconds("2026/01/2147483647"), Some(i64::MAX));
+            assert_eq!(selector_date_seconds("1970/01/01:01:00:00"), Some(3_600));
+            for value in [
+                "2026/01/01:1000000000000:00:00",
+                "2026/01/01:00:1000000000000:00",
+                "2026/01/01:2147483648:00:00",
+                "2026/01/01:00:2147483648:00",
+                "2026/01/01:00:00:2147483648",
+                "2147483648/01/01",
+                "2026/01/2147483648",
+                "1970/01/01",
+                "1969/12/31",
+            ] {
+                assert_eq!(selector_date_seconds(value), None, "{value}");
+            }
+            for _ in 0..200 {
+                assert!(selector_date_seconds("2026/01/01:2147483647:00:00").is_some());
+                assert!(selector_date_seconds("2026/01/01:1000000000000:00:00").is_none());
+                assert!(selector_date_seconds("2026/01/01:00:1000000000000:00").is_none());
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "bounded date parsing took {:?}",
+                start.elapsed()
+            );
+        });
     }
 
     #[test]
