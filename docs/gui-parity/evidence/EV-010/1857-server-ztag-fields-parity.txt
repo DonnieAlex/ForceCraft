@@ -105,18 +105,18 @@ Command shape:
   P4D_BIN=... P4BIN=... SERVER_BIN=target/release/forcecraft \
     scripts/parity-server.sh --keep --timeout 20
 
-Result after merging master (#742/#750) and the review fixes:
+Result after merging master (#742/#744/#750) and the review fixes:
 
-  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
-  exit status 0; kept sandbox under the issue scratch directory
+  parity-server: 340 passed, 0 failed, 15 known differences, 355 total
+  exit status 0; kept sandbox /tmp/forcecraft-parity-server.UF6dZS
 
-`scripts/parity-server.known` was not edited by this issue; it inherits the 24
-entries from master (#740/#742 removed six), and no previously passing case
-regressed.
+`scripts/parity-server.known` was not edited by this issue; it inherits the 15
+entries from master (#740/#742/#744 removed fifteen of the original 30), and
+no previously passing case regressed.
 
 ## Boundaries
 
-- `info` omits `memoryManager` and `transportInfo` as documented in 1852, and
+- `info` omits `memoryManager` and `transportInfo` as documented in 1855, and
   omits `depotStatsEnc` as an opaque-signature boundary.
 - A cold or restarted reference server omits `depotStats` until its counter
   cache is populated while ForceCraft always reports it for non-short

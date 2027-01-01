@@ -42,14 +42,14 @@ Targeted runs after the PR #762 review fixes:
   cargo test --locked -p forcecraft -- status_upper_a status_preview_uses_typemap status_n_is_rejected replicated_have_rows legacy_protections_get reconcile_types_drop have_sync_time_roundtrips typemap
   25 passed, 0 failed
 
-Full server suite after merging master (#742/#750) and review fixes:
+Full server suite after merging master (#742/#744/#750) and review fixes:
 
   cargo test --locked -p forcecraft
   lib:                 260 passed, 0 failed, 0 ignored
-  bin forcecraft:      686 passed, 0 failed, 1 ignored
+  bin forcecraft:      698 passed, 0 failed, 1 ignored
   replication_forward:  23 passed, 0 failed, 0 ignored
   server_cli:            5 passed, 0 failed, 0 ignored
-  total:               974 passed, 0 failed, 1 ignored
+  total:               986 passed, 0 failed, 1 ignored
 
 Release build:
 
@@ -65,4 +65,4 @@ Repository checks:
   clean
 
   ./scripts/check-evidence-index.sh
-  ok: 1854 numbered records, contiguous 1..1854, all indexed
+  ok: 1857 numbered records, contiguous 1..1857, all indexed

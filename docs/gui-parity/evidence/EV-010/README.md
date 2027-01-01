@@ -5164,5 +5164,5 @@ build not for production or important data.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1855-server-ztag-fields-design.txt`](1855-server-ztag-fields-design.txt) | #741 | Structured fields corrected, before/after field lists, form round-trips and explicit info/protects boundaries. |
-| [`1856-server-ztag-fields-tests.txt`](1856-server-ztag-fields-tests.txt) | #741 | Focused structured/status/resolve/metadata tests, merged full server suite results and checks recorded. |
-| [`1857-server-ztag-fields-parity.txt`](1857-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes, typemap/form matrices, parity harness result and boundaries. |
+| [`1856-server-ztag-fields-tests.txt`](1856-server-ztag-fields-tests.txt) | #741 | Focused structured/status/resolve/metadata tests, merged full server suite 986 passed, 1 ignored, and checks recorded. |
+| [`1857-server-ztag-fields-parity.txt`](1857-server-ztag-fields-parity.txt) | #741 | Reference/ForceCraft structured probes, typemap/form matrices, parity 340 passed/15 known, and boundaries. |
