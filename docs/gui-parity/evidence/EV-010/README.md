@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1866 numbered records, contiguous 1-1866, and every
+Index status (2027-01-01): 1870 numbered records, contiguous 1-1870, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -35,9 +35,9 @@ fields (#740), 1844-1847 the fcc option and structured-output parity slice
 (#750), 1848-1851 move metadata and history continuity (#742), 1852-1854 shelf
 semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
 structured-answer field completion (#741), and 1858-1860 changelist lifecycle
-wording and pending describe (#743), and 1861-1863 timezone-aware server
-date rendering (#747), and 1864-1866 deleted-file, revert/disk and merge/sync
-wording (#746).
+wording and pending describe (#743), 1861-1863 timezone-aware server date
+rendering (#747), 1864-1866 deleted-file, revert/disk and merge/sync wording
+(#746), and 1867-1870 protection visibility and matching semantics (#751).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5213,5 +5213,21 @@ important data.
 | Artifact | Task | Observation |
 |---|---|---|
 | [`1864-delete-merge-behavior.txt`](1864-delete-merge-behavior.txt) | #746 | Per-case before/after behavior, reference probes and residual boundaries. |
-| [`1865-delete-merge-tests-and-checks.txt`](1865-delete-merge-tests-and-checks.txt) | #746 | Five focused tests, merged full server suite 1013 passed, 1 ignored, release build and checks. |
+| [`1865-delete-merge-tests-and-checks.txt`](1865-delete-merge-tests-and-checks.txt) | #746 | Seven new focused tests, merged full server suite 1015 passed, 1 ignored, release build and checks. |
 | [`1866-delete-merge-parity-run.txt`](1866-delete-merge-parity-run.txt) | #746 | Final server parity run after merge with #743/#747: 354 passed, 0 failed, 1 known; five labels removed. |
+
+## Protection semantics follow-up (issue #751, 2027-01-01)
+
+Protections visibility, rights ordering, host/address matching, quoted table
+canonicalisation, `protects` options and `-m`/`-M` wildcard path-scoped results,
+own file-row filtering, `-s` validation, operand-level hidden/denied warnings
+across owned commands, sizes/lock/sync fixes and workspace precondition
+behaviour matched the reference server. Every release tag remains a
+testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1867-protection-semantics.txt`](1867-protection-semantics.txt) | #751 | 12 protection forms and negative cases; operand warnings, right/open ordering, host CIDR/comma/`proxy-` matching, canonical quoted tables, typed relative operands, relative hidden lock and add wildcard cases. |
+| [`1868-protects-options-m.txt`](1868-protects-options-m.txt) | #751 | `protects` option matrix and `-m`/`-M` results including bounded wildcard witnesses, numbered wildcards, own file-row filtering, `-S`/`-A`/`-s` handling and error codes. |
+| [`1869-protection-tests-checks.txt`](1869-protection-tests-checks.txt) | #751 | Server tests, targeted protects/security/lock/sync/pick tests, parity-server 354/1 known, parity-authz 70/70, prose, diff and evidence index checks. |
+| [`1870-protection-residuals.txt`](1870-protection-residuals.txt) | #751 | Residual boundaries in handlers owned elsewhere, historical `-s` snapshots, streamspec limits, proxy synthesis, and the parity-authz owner note. |
