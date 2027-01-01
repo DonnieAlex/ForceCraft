@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1851 numbered records, contiguous 1-1851, and every
+Index status (2027-01-01): 1854 numbered records, contiguous 1-1854, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -32,7 +32,8 @@ consolidation (PR #735), 1768-1770 the end-user guide and state audit
 1774-1837 the fork rounds and fixes through fork #175, 1838-1840 the
 2027-01-01 server parity refresh (#739), 1841-1843 the 2026.2 server surface
 fields (#740), 1844-1847 the fcc option and structured-output parity slice
-(#750), and 1848-1851 move metadata and history continuity (#742).
+(#750), 1848-1851 move metadata and history continuity (#742), and 1852-1854
+timezone-aware server date rendering (#747).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5129,3 +5130,6 @@ important data.
 | [`1849-move-history-parity-run.txt`](1849-move-history-parity-run.txt) | #742 | Final server parity run 331 passed, 0 failed, 24 known; three move cases removed from known list. |
 | [`1850-move-history-tests-and-checks.txt`](1850-move-history-tests-and-checks.txt) | #742 | Targeted filters, store-mode and kind coverage; full server suite 951 passed, 1 ignored; evidence index, prose and diff checks. |
 | [`1851-move-history-summary.txt`](1851-move-history-summary.txt) | #742 | Summary, all changed files including orchestrator parity edits, baseline references and residual bounds. |
+| [`1852-timezone-rendering-behavior.txt`](1852-timezone-rendering-behavior.txt) | #747 | Reference comparison matrix under UTC, New York, Sydney DST and Rome for info, changes, describe, filelog, annotate, forms, keywords, diff headers and date specifications, with before/after behavior and DST coverage. |
+| [`1853-timezone-rendering-parity-run.txt`](1853-timezone-rendering-parity-run.txt) | #747 | Server parity runs under UTC and America/New_York: 331 passed, 0 failed, 24 known of 355, both exit 0, kept sandboxes and timezone-pinning note. |
+| [`1854-timezone-rendering-tests-and-summary.txt`](1854-timezone-rendering-tests-and-summary.txt) | #747 | Changed files, targeted and full test counts under default and New York zones, release build, checks, environment assumptions and residual bounds. |

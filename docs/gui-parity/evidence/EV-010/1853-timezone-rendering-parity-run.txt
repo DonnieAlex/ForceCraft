@@ -1,0 +1,67 @@
+EV-010 1853 — Timezone server parity runs (issue #747, 2027-01-01)
+
+Date:        2027-01-01
+Task:         #747
+Type:         acceptance
+Command:      scripts/parity-server.sh --keep --timeout 20
+Environment:  Linux x86_64; reference server and client 2026.2, build
+              3151160; ForceCraft release server built from this branch;
+              fresh temporary roots, homes, tickets, workspaces and loopback
+              ports per run.
+
+Timezone pinning note
+---------------------
+The harness starts its servers and client with env -i and therefore clears
+the caller's TZ. To run the same unmodified harness under fixed server
+timezones without editing the script or reference binaries, wrapper entry
+points in the work scratch directory exported TZ and exec'd the real server
+binaries with the same argv[0] (so the harness cleanup checks still matched).
+The wrappers and their logs live under
+/home/alessio/OpenCodeProjects/p4d/issue-747-work/.
+The reference server binary, ForceCraft release binary and official client
+binary were not modified.
+
+Run 1 — TZ=UTC
+--------------
+  P4D_BIN=.../wrappers/p4d-UTC
+  SERVER_BIN=.../wrappers/forcecraft-UTC
+  PARITY_TMPDIR=.../issue-747-work/parity-UTC
+
+Result:
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-UTC/forcecraft-parity-server.0GYg8s
+
+Run 2 — TZ=America/New_York
+---------------------------
+  P4D_BIN=.../wrappers/p4d-America_New_York
+  SERVER_BIN=.../wrappers/forcecraft-America_New_York
+  PARITY_TMPDIR=.../issue-747-work/parity-NY
+
+Result:
+  parity-server: 331 passed, 0 failed, 24 known differences, 355 total
+  exit status 0
+  kept sandbox:
+  /home/alessio/OpenCodeProjects/p4d/issue-747-work/parity-NY/forcecraft-parity-server.wQ9N5a
+
+Both runs kept the identical 24 known-difference set from the branch baseline
+(EV-010 1849), so no previously passing case regressed and no new known entry
+is needed. The known-list entries remain unchanged because no entry changed
+match state. The counters depotStats second-boundary race noted for branches
+without #744 normalization was not observed in either run.
+
+Direct read-command cross-check
+-------------------------------
+In addition to the harness matrix, the same seeded server state was compared
+between the reference server and the release server under UTC,
+America/New_York, Australia/Sydney and Europe/Rome. Info, changes, changes -t,
+describe -s, filelog, annotate -u, keyword print, labels, jobs, users, client
+and user forms, and fstat date/time strings matched exactly after normalizing
+only paths, ports, server version identity and stored spec prose that predates
+this issue. Opened-file unified diff header probes on the reference under the
+same timezones confirmed the UTC timestamp plus local offset digits format,
+which the release server reproduces.
+
+Every release tag remains a testing-only build not for production or important
+data.

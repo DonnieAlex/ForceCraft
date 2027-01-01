@@ -321,6 +321,10 @@ mod tests {
 
     #[test]
     fn changes_are_chosen_by_files_revisions_and_options() {
+        crate::datetime::with_timezone("UTC", || changes_are_chosen_by_files_revisions_and_options_in_utc());
+    }
+
+    fn changes_are_chosen_by_files_revisions_and_options_in_utc() {
         let mut st = default_state();
         let record = |number: u32, status: &str, user: &str, text: &str, files: &[&str]| ChangeRecord {
             number,
