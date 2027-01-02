@@ -14,6 +14,12 @@ pub(super) use super::revision::{
 enum Mark {
     Head,
     None,
+    /// `#=none`: an exact revision that never exists.
+    ExactNone,
+    /// `#=head`: only the head revision, even with `-a`.
+    ExactHead,
+    /// `#=have`: only the workspace revision, even with `-a`.
+    ExactHeld(HashMap<String, u32>),
     Rev(u32),
     RevOp(Compare, u32),
     Change(u32),
@@ -36,6 +42,10 @@ pub(super) struct Pick {
     filters: Vec<(bool, Mark)>,
     /// The selector carries an explicit comparison or exact bound.
     bounded: bool,
+    /// A no-revision answer chosen by a mixed `#` selector.
+    empty_warning: Option<(&'static str, &'static str)>,
+    /// `#=head,N` reports below for N below head and exact otherwise.
+    hash_head_upper: Option<u32>,
     /// Whether the argument said more than a path.
     pub marked: bool,
     /// Also matches a file of this name in any folder.
@@ -88,9 +98,9 @@ fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusa
         if let Some(comparison) = comparison {
             if comparison == Compare::Eq {
                 match rest {
-                    "head" => return Ok(Mark::Head),
-                    "none" => return Ok(Mark::None),
-                    "have" => return Ok(Mark::Held(held_rows(st, client))),
+                    "head" => return Ok(Mark::ExactHead),
+                    "none" => return Ok(Mark::ExactNone),
+                    "have" => return Ok(Mark::ExactHeld(held_rows(st, client))),
                     _ => {}
                 }
             }
@@ -209,6 +219,8 @@ impl Pick {
         let (mut low, mut high) = (None, Mark::Head);
         let mut filters: Vec<(bool, Mark)> = Vec::new();
         let mut bounded = false;
+        let mut empty_warning: Option<(&'static str, &'static str)> = None;
+        let mut hash_head_upper: Option<u32> = None;
         if let Some(kind) = marks.chars().next() {
             let text = &marks[1..];
             let mut changes = None;
@@ -249,7 +261,130 @@ impl Pick {
                 high = Mark::Change(upper.expect("at least one later change part"));
             } else if (kind == '@' || kind == '#') && text.contains(',') {
                 let parts: Vec<&str> = text.split(',').collect();
-                if parts.len() == 2 && !has_comparison(&parts) {
+                let normalized: Vec<&str> = parts
+                    .iter()
+                    .map(|part| part.strip_prefix(['#', '@']).unwrap_or(part))
+                    .collect();
+                let below = (
+                    "554768788",
+                    "[%argc% - no|No] revision(s) below that revision.",
+                );
+                if kind == '#' && normalized[0].starts_with('=') {
+                    let exact = normalized[0].strip_prefix('=').unwrap_or(normalized[0]);
+                    let later = &normalized[1..];
+                    let all_later_exact = later.iter().all(|part| part.starts_with('='));
+                    match exact {
+                        "head" | "have" => {
+                            let exact_mark = if exact == "head" {
+                                Mark::ExactHead
+                            } else {
+                                Mark::ExactHeld(held_rows(st, client))
+                            };
+                            if all_later_exact {
+                                high = exact_mark;
+                                for part in later {
+                                    let value = part.strip_prefix('=').unwrap_or(part);
+                                    if value == exact || value == "head" || value == "have" {
+                                        continue;
+                                    }
+                                    if let Ok(number) = value.parse::<u32>() {
+                                        filters.push((false, Mark::RevOp(Compare::Eq, number)));
+                                    } else {
+                                        high = Mark::ExactNone;
+                                    }
+                                }
+                            } else if later.len() == 1 {
+                                let bound = later[0];
+                                if bound == exact || bound == "head" || bound == "have" {
+                                    high = exact_mark;
+                                } else if bound == "none" || bound == "0" {
+                                    high = Mark::ExactNone;
+                                    empty_warning = Some(below);
+                                } else if let Ok(number) = bound.parse::<u32>() {
+                                    high = exact_mark;
+                                    filters.push((false, Mark::RevOp(Compare::Eq, number)));
+                                    if exact == "head" {
+                                        hash_head_upper = Some(number);
+                                    }
+                                } else {
+                                    high = exact_mark;
+                                }
+                            } else {
+                                high = exact_mark;
+                            }
+                        }
+                        "none" | "0" => {
+                            high = Mark::ExactNone;
+                        }
+                        _ => {
+                            if let Ok(number) = exact.parse::<u32>() {
+                                if number == 0 {
+                                    high = Mark::ExactNone;
+                                } else if all_later_exact {
+                                    let same = later.iter().all(|part| {
+                                        part.strip_prefix('=').unwrap_or(part) == exact
+                                    });
+                                    high = if same {
+                                        Mark::RevOp(Compare::Eq, number)
+                                    } else {
+                                        Mark::ExactNone
+                                    };
+                                } else if later.len() == 1 && !later[0].starts_with(['<', '>', '=']) {
+                                    let bound = later[0];
+                                    if let Ok(upper) = bound.parse::<u32>() {
+                                        if number <= upper {
+                                            high = Mark::RevOp(Compare::Eq, number);
+                                        } else {
+                                            high = Mark::ExactNone;
+                                            empty_warning = Some(below);
+                                        }
+                                    } else if bound == "none" || bound == "0" {
+                                        high = Mark::ExactNone;
+                                        empty_warning = Some(below);
+                                    } else {
+                                        high = Mark::RevOp(Compare::Eq, number);
+                                    }
+                                } else {
+                                    high = Mark::RevOp(Compare::Eq, number);
+                                }
+                            } else {
+                                high = mark(st, client, '#', normalized[0])?;
+                            }
+                        }
+                    }
+                } else if kind == '#'
+                    && normalized.iter().any(|part| part.starts_with('='))
+                {
+                    let exact_index = normalized
+                        .iter()
+                        .position(|part| part.starts_with('='))
+                        .expect("exact part");
+                    let first_mark = if exact_index > 0 {
+                        mark(st, client, '#', normalized[0])?
+                    } else {
+                        Mark::Head
+                    };
+                    let exact = normalized[exact_index]
+                        .strip_prefix('=')
+                        .unwrap_or(normalized[exact_index]);
+                    if exact == "none" || exact == "0" {
+                        high = Mark::ExactNone;
+                    } else if exact == "head" {
+                        high = Mark::ExactHead;
+                        if exact_index > 0 && matches!(first_mark, Mark::Rev(_) | Mark::None) {
+                            low = Some(first_mark);
+                        }
+                    } else if exact == "have" {
+                        high = Mark::ExactHeld(held_rows(st, client));
+                    } else if let Ok(number) = exact.parse::<u32>() {
+                        high = Mark::RevOp(Compare::Eq, number);
+                        if exact_index > 0 && matches!(first_mark, Mark::Rev(_) | Mark::None) {
+                            low = Some(first_mark);
+                        }
+                    } else {
+                        high = mark(st, client, '#', normalized[exact_index])?;
+                    }
+                } else if parts.len() == 2 && !has_comparison(&parts) {
                     low = Some(mark(st, client, kind, parts[0])?);
                     let to = parts[1];
                     let (to_kind, to) = match to.strip_prefix(['#', '@']) {
@@ -276,6 +411,18 @@ impl Pick {
                         filters.push((index > 0, value));
                     }
                     bounded = true;
+                    if kind == '#' {
+                        if let (Some(op), _) = revision::split_compare(normalized[0]) {
+                            match op {
+                                Compare::Lt | Compare::Le => empty_warning = Some(below),
+                                Compare::Gt | Compare::Ge => empty_warning = Some((
+                                    "554768777",
+                                    "[%argc% - no|No] revision(s) above that revision.",
+                                )),
+                                Compare::Eq => {}
+                            }
+                        }
+                    }
                 }
             } else if let Some(one) = text.strip_prefix('=').filter(|_| kind == '@') {
                 let mark_text = if one.is_empty() { "0" } else { one };
@@ -325,6 +472,8 @@ impl Pick {
             high,
             filters,
             bounded,
+            empty_warning,
+            hash_head_upper,
             marked: !marks.is_empty(),
             anywhere: false,
         })
@@ -389,7 +538,7 @@ impl Pick {
     pub fn takes(&self, change: &ChangeRecord) -> bool {
         let number = i64::from(change.number);
         let below = match &self.high {
-            Mark::None => false,
+            Mark::None | Mark::ExactNone => false,
             Mark::Change(max) => change.number <= *max,
             Mark::ChangeOp(op, bound) => op.matches(number, i64::from(*bound)),
             Mark::Time(max) => change.time <= *max,
@@ -406,8 +555,9 @@ impl Pick {
             }
             && self.filters.iter().all(|(upper, mark)| {
                 let matches = match mark {
-                    Mark::Head => true,
+                    Mark::Head | Mark::ExactHead | Mark::ExactHeld(_) => true,
                     Mark::None => !upper,
+                    Mark::ExactNone => false,
                     Mark::Change(bound) => {
                         if *upper {
                             change.number <= *bound
@@ -472,10 +622,14 @@ impl Pick {
         rev: &(u32, &str, u32),
         time: i64,
         depot: &str,
+        head_rev: u32,
     ) -> bool {
         match mark {
             Mark::Head => true,
             Mark::None => !upper,
+            Mark::ExactNone => false,
+            Mark::ExactHead => rev.0 == head_rev,
+            Mark::ExactHeld(rows) => rows.get(depot).is_some_and(|bound| rev.0 == *bound),
             Mark::Rev(bound) => {
                 if upper {
                     rev.0 <= *bound
@@ -529,7 +683,9 @@ impl Pick {
         let exact = self.low.is_none() && !every && self.filters.is_empty();
         let below = |rev: &(u32, &str, u32)| match &self.high {
             Mark::Head => true,
-            Mark::None => false,
+            Mark::None | Mark::ExactNone => false,
+            Mark::ExactHead => rev.0 == file.head_rev,
+            Mark::ExactHeld(rows) => rows.get(depot).is_some_and(|bound| rev.0 == *bound),
             Mark::Rev(max) => rev.0 <= *max && (!exact || rev.0 == *max),
             Mark::RevOp(op, bound) => op.matches(i64::from(rev.0), i64::from(*bound)),
             Mark::Change(max) => rev.2 <= *max,
@@ -540,6 +696,9 @@ impl Pick {
         };
         let above = |rev: &(u32, &str, u32)| match &self.low {
             None | Some(Mark::None) => true,
+            Some(Mark::ExactNone) => false,
+            Some(Mark::ExactHead) => rev.0 >= file.head_rev,
+            Some(Mark::ExactHeld(rows)) => rows.get(depot).is_some_and(|bound| rev.0 >= *bound),
             Some(Mark::Head) => rev.0 >= file.head_rev,
             Some(Mark::Rev(min)) => rev.0 >= *min,
             Some(Mark::RevOp(op, bound)) => op.matches(i64::from(rev.0), i64::from(*bound)),
@@ -555,7 +714,9 @@ impl Pick {
                 && self
                     .filters
                     .iter()
-                    .all(|(upper, mark)| Self::filter_matches(mark, *upper, rev, time(rev), depot))
+                    .all(|(upper, mark)| {
+                        Self::filter_matches(mark, *upper, rev, time(rev), depot, file.head_rev)
+                    })
         });
         found.take(if every { usize::MAX } else { 1 }).collect()
     }
@@ -577,10 +738,41 @@ impl Pick {
             let path = if self.typed.starts_with("//") { &self.typed[..end] } else { self.pattern.as_str() };
             return ("838998116", words, vec![("path", path.to_string()), ("client", client.to_string())]);
         }
+        if known {
+            if let Some(upper) = self.hash_head_upper {
+                let head = stored_key(&st.files, &self.pattern)
+                    .and_then(|key| st.files.get(&key))
+                    .map(|file| file.head_rev);
+                let code = match head {
+                    Some(head) if upper < head => "554768788",
+                    _ => "554768782",
+                };
+                let text = if code == "554768788" {
+                    "[%argc% - no|No] revision(s) below that revision."
+                } else {
+                    "[%argc% - no|No] file(s) at that revision."
+                };
+                return (
+                    nothing_code(code),
+                    text,
+                    vec![("argc", self.typed.clone())],
+                );
+            }
+            if let Some((code, text)) = self.empty_warning {
+                return (
+                    nothing_code(code),
+                    text,
+                    vec![("argc", self.typed.clone())],
+                );
+            }
+        }
         let zero_change = matches!(self.high, Mark::Change(0));
         let backwards = matches!(
             (&self.low, &self.high),
             (Some(Mark::Rev(low)), Mark::Rev(high)) if low > high
+        ) || matches!(
+            (&self.low, &self.high),
+            (Some(Mark::Head), Mark::Rev(_))
         ) || (self.ranged() && self.none());
         let single = self.low.is_none() && self.filters.is_empty();
         let (code, text) = if !known {
@@ -589,6 +781,12 @@ impl Pick {
             ("554768779", "[%argc% - no|No] file(s) as of that date.")
         } else if backwards {
             ("554768788", "[%argc% - no|No] revision(s) below that revision.")
+        } else if matches!(self.high, Mark::ExactNone) {
+            ("554768782", "[%argc% - no|No] file(s) at that revision.")
+        } else if matches!(self.high, Mark::ExactHeld(_)) {
+            ("554768760", "[%argc% - file(s)|File(s)] not on client.")
+        } else if matches!(self.high, Mark::ExactHead) {
+            ("554768782", "[%argc% - no|No] file(s) at that revision.")
         } else if matches!(self.high, Mark::None) {
             if every {
                 ("554768788", "[%argc% - no|No] revision(s) below that revision.")
@@ -654,11 +852,15 @@ impl Pick {
             return ("554768759", "[%argc% - no|No] such file(s).");
         }
         match &self.high {
-            Mark::Head | Mark::Rev(_) => ("554768782", "[%argc% - no|No] file(s) at that revision."),
+            Mark::Head | Mark::ExactHead | Mark::ExactNone | Mark::Rev(_) => {
+                ("554768782", "[%argc% - no|No] file(s) at that revision.")
+            }
             Mark::Change(_) => ("554768778", "[%argc% - no|No] file(s) at that changelist number."),
             Mark::Time(_) => ("554768779", "[%argc% - no|No] file(s) as of that date."),
             Mark::Label(_) => ("554768759", "[%argc% - no|No] such file(s)."),
-            Mark::Held(_) => ("554768760", "[%argc% - file(s)|File(s)] not on client."),
+            Mark::Held(_) | Mark::ExactHeld(_) => {
+                ("554768760", "[%argc% - file(s)|File(s)] not on client.")
+            }
             Mark::None if every => ("554768788", "[%argc% - no|No] revision(s) below that revision."),
             Mark::None => ("554768782", "[%argc% - no|No] file(s) at that revision."),
             _ => ("554768759", "[%argc% - no|No] such file(s)."),

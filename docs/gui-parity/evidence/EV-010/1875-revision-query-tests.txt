@@ -39,9 +39,9 @@ Review follow-up focused tests (2027-01-02)
   deep-parenthesis/deep-! expressions returning 822153257.
 - stream_creation_tests::streams_option_errors_update_and_access_match_reference
   -m x/-m -1 822150177 option m, --viewmatch missing arg option -viewmatch,
-  reference streams usage, fresh/no-archive -U 554768892, filtered empty
-  silent vs explicit pattern message, separate Access/Update timestamps in
-  -T and stream -o spec.
+  ForceCraft original streams usage, fresh/no-archive -U 554768892, filtered
+  empty silent vs explicit pattern message, separate Access/Update timestamps
+  in -T and stream -o spec.
 - stream_creation_tests::verify_archive_selector_warning_classification_matches_reference
   full reference matrix for #/ @ comparisons, equal/mixed ranges, zero/now/
   date selectors and codes 554768782/777/788/773/784/778/779/785/774.
@@ -67,7 +67,31 @@ Review follow-up focused tests (2027-01-02)
 - stream_creation_tests::stream_copy_and_merge_diagnostics_match_reference
   out-of-root 839061543, no-pairs/empty-stream 554768759, target view
   571545968, explicit client/branch view 571546077/571546079 with copy/merge
-  argc, -P without -S copy/merge usage-only errors and missing -P argument.
+  argc, -P without -S copy/merge usage-only errors, missing -P argument, and
+  a stream-client Stream: spec case confirming the recorded residual usage
+  error (original ForceCraft wording, no reference syntax).
+
+Review follow-up 2 focused tests (2027-01-02)
+---------------------------------------------
+- stream_creation_tests::hash_exact_and_mixed_revision_selectors_match_reference
+  files #=none plain/-a 554768782; #=none,2/#=0,2/#=2,#=3/#=head,4 554768782;
+  #=head,2/#head,2/#2,1/#2,#none/#=2,1/#<1,2 554768788 below; #=head and
+  #=have exact selections even with -a; #=head,3, #=1,2, #=2,3, #2,#=head,
+  #0,2/#none,2 (plain and -a), #<=1,2 selections.
+- stream_creation_tests::status_warnings_filter_to_the_operand_and_plain_unmatched
+  untracked new@x.txt + new2*x.txt with status/reconcile -n new@x.txt warn
+  only new@x.txt and emit plain 554769067 argc empty; no-operand status warns
+  both encoded depot paths.
+- stream_creation_tests::usage_lines_are_original_forcecraft_wording
+  streams/copy/merge usage codes and option tokens; assert ForceCraft wording
+  starts and copied vendor syntax (-As/-K/--from, //depotPath1) is absent;
+  missing -S option S and code1 805379522/805379595.
+- stream_creation_tests::tagged_diff2_one_sided_none_fields_match_reference
+  left missing -> client-FstatInfo status "right only", depotFile2, rev2,
+  type2; right missing -> status "left only", depotFile, rev, type.
+- stream_creation_tests::verify_archive_selector_warning_classification_matches_reference
+  extended with #<1,2, #<=1,2, #=head (554768758 digests), #=have (554768760
+  not on client), #=none,2, #=head,2, #=0,2, #=2,3, #2,3 and #2,#none.
 
 Updated existing tests
 ----------------------
@@ -86,14 +110,14 @@ Updated existing tests
 
 Commands and results
 --------------------
-cargo test --locked -p forcecraft (after review follow-up):
+cargo test --locked -p forcecraft (after review follow-up 2):
   lib unittests: 265 passed, 0 failed, 0 ignored
-  server bin tests: 776 passed, 0 failed, 1 ignored
+  server bin tests: 780 passed, 0 failed, 1 ignored
   replication_forward: 23 passed, 0 failed
   server_cli: 5 passed, 0 failed
-  total: 1069 passed, 0 failed, 1 ignored (existing ignored test)
+  total: 1073 passed, 0 failed, 1 ignored (existing ignored test)
   (all previous passing suites remain green; the new focused tests and the
-  updated diff2/metadata/integrate/verify cases passed individually and in the
+  updated diff2/status/stream/verify cases passed individually and in the
   full run)
 
 cargo build --release --locked -p forcecraft: success.
@@ -111,6 +135,7 @@ Changed files:
   Server/src/integrate.rs
   Server/src/annotate.rs
   Server/src/grep.rs
+  Server/src/tagged.rs
   Server/src/main.rs
   docs/decisions/README.md
   docs/decisions/0015-listing-wildcards.md

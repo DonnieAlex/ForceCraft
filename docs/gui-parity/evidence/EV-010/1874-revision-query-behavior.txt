@@ -1,5 +1,5 @@
 Revision specifiers, wildcards and special names (issue #748)
-Date: 2027-01-01; review follow-up verified 2027-01-02
+Date: 2027-01-01; review follow-ups verified 2027-01-02
 Decisions: docs/decisions/0015-listing-wildcards.md,
            docs/decisions/0016-workspace-root-trust.md,
            docs/decisions/0017-depot-name-escaping.md
@@ -208,12 +208,16 @@ reference basic expression grammar including the ! rules above with a
 recursion depth cap, -T sends the filtered canonical fields (including
 computed baseParent/flows/firmerThanParent, separate Access and a
 newline-terminated desc), -u and unknown options return the reference option
-message and usage code, -F/-T/-m/--viewmatch missing arguments return
-822150149 (or 822150177 for a bad -m value), -U returns archived rows or the
-no-such-stream message, the usage text and tokens match the reference,
---meta remains the ForceCraft desktop extension, and a fresh server with no
-streams reports "No such stream." for a plain or filtered list.  Probes with
-matching fixtures showed identical rows/fields.
+message and usage code 805379459, -F/-T/-m/--viewmatch missing arguments
+return 822150149 (or 822150177 for a bad -m value), -U returns archived rows
+or the no-such-stream message, --meta remains the ForceCraft desktop
+extension, and a fresh server with no streams reports "No such stream." for
+a plain or filtered list.  The usage line is ForceCraft's own compact option
+summary with tokens -U, -F filter, -T fields, -m max, -a, --viewmatch
+depotPath and streamPath ...; option tokens, codes and primary error
+sentences match, while the help prose is original clean-room wording (no
+vendor help line copied).  Probes with matching fixtures showed identical
+rows/fields.
 
 merge/copy -S
 -------------
@@ -235,8 +239,11 @@ development //streams/dev (toparent fromparent):
   -r reverses the generated branch view; -P overrides the parent (unknown
     parent gives the unknown-stream refusal); -F bypasses flow checks;
     missing -S/-P argument gives 822150149 and usage 805379522 (copy) or
-    805379595 (merge) with the reference usage prose; -P without -S prints
-    only that usage line and exits 1 (no "Missing/wrong number" line).
+    805379595 (merge) with ForceCraft's own usage line (independent option
+    summary, not reference help text); -P without -S prints only that usage
+    line and exits 1 (no "Missing/wrong number" line).  On a stream client
+    with no -S, ForceCraft keeps this usage error rather than inferring the
+    client's Stream; that remains a recorded residual.
 Target diagnostics and limits (review follow-up):
   - a target operand outside the client root gives 839061543 "Path '<arg>'
     is not under client's root '<root>'." and exits 1.
@@ -305,6 +312,50 @@ Review follow-up: marks, wildcards, verify warnings and diff2
 - diff2 missing-side and both-none behavior (301996253/301996252/554768759/
   554768782/805378144) is described in the diff2 section above.
 
+Review follow-up 2: clean-room usage, hash selectors, tagged diff2, scans
+--------------------------------------------------------------------------
+- Clean-room usage: the streams, copy and merge usage lines are independent
+  ForceCraft option summaries again (streams: -U, -F filter, -T fields, -m
+  max, -a, --viewmatch depotPath, streamPath ...; copy/merge: -n, -f, -c
+  change, -m max, -b branch, -S stream [-P parent], -r, file ...).  Codes
+  805379459/805379522/805379595 and primary option errors are unchanged;
+  no vendor help/prose is copied.  Tests assert codes/options and that the
+  copied reference syntax (-As/-Af/-K/--from, reference bracket layout) is
+  absent.
+- Hash exact/mixed selectors: #=none is an exact miss (files and files -a
+  report 554768782 "no file(s) at that revision.").  #=head selects only the
+  head revision even with -a; #=have selects only the workspace revision even
+  with -a.  Mixed probes: #=none,2 / #=0,2 / #=2,#=3 report 554768782;
+  #=head,2 and #head,2 report 554768788 below; #=head,3 selects #3;
+  #=2,3 / #=1,2 select the exact first revision; #=2,1 reports below;
+  #2,1 and #2,#none report below; #0,2 / #none,2 select #2 (and #2,#1 with
+  -a); #<1,2 reports below; #<=1,2 selects #1; #2,#=head selects #3.
+- verify -q -A hash warnings reorder Lt/Le before range and handle head/have:
+  #<1,2, #<=1,2, #<N, #<=N, plain #N/#none/#0 report 554768788 below;
+  #>N/#>=N and mixed numeric ranges report 554768777 above; #=N/#=0/#=none
+  and mixed exact-leading forms report 554768782 except #=head,N which
+  reports below for a numeric upper bound; #=head/#head report 554768758
+  "file(s) already have digests." (argv-style argc); single #=have/#have
+  report 554768760 "file(s) not on client."; #=head,#=have reports not on
+  client; #=head,=N reports 554768782.
+- Tagged diff2 one-sided <none> records: 301996253 (left missing) becomes
+  client-FstatInfo fields status="right only", depotFile2=right path,
+  rev2=number without #, type2=right type; 301996252 (right missing) becomes
+  status="left only", depotFile, rev, type.  Plain output stays the same
+  ==== header text.  Both directions tested.
+- Foreign status/reconcile special-name warnings are filtered by the typed
+  operand before 553917093: with untracked new@x.txt and new2*x.txt, status
+  new@x.txt and reconcile -n new@x.txt warn only new@x.txt.  A warned exact
+  operand no longer produces "new@x.txt - no file(s) to reconcile."; it
+  yields the plain "No file(s) to reconcile." (argc empty), while unrelated
+  operands still get their own unmatched line and wildcard operands keep the
+  encoded depot path in the warning.
+- Stream-client implicit -P handling remains a residual: ForceCraft returns
+  its copy/merge usage error for -P without -S even when the client spec has
+  a Stream: line; the reference infers the current stream and runs an
+  implicit copy/merge.  The test covers a stream client and extension to
+  match the reference is recorded as out of this change.
+
 Residual boundaries
 -------------------
 - Decision 0016 is recorded only; Client/src/session.rs is off-limits to
@@ -313,14 +364,16 @@ Residual boundaries
 - merge/copy -S implements share/isolate root-relative mappings and common
   flow checks; stream-spec copy (-As/-Af) and full import/exclude/remapped
   stream view generation, and integrate -S, remain outside this change.
+  A stream client with -P and no -S is refused with the usage line instead
+  of inferring the client Stream as the reference does (residual).
 - Stream filter -F covers field truthiness, = patterns with *, parentheses,
   &, whitespace AND and | with reference ! behavior (!Field always false,
   any !(...) makes the expression match nothing) and a recursion depth cap;
   --viewmatch consumes its argument but does not filter.  -U keeps
   ForceCraft's archived row shape.
-- Streams, copy and merge usage prose now matches the reference; other
-  command usage prose remains ForceCraft's clean-room wording where its
-  option/field tokens, primary error sentences and exit statuses match.
+- All usage lines, including streams, copy and merge, are ForceCraft's own
+  original clean-room option summaries; option/field tokens, codes, primary
+  error sentences and exit statuses match the reference.
 - Escaping covers the server's add/reconcile/workspace mapping, the persisted
   escaped_paths marker for new encoded names and stored legacy raw paths;
   snapshots without the marker treat existing names as legacy raw (no

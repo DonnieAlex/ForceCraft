@@ -1,5 +1,5 @@
 Revision query semantics summary (issue #748)
-Date: 2027-01-01; review follow-up verified 2027-01-02
+Date: 2027-01-01; review follow-ups verified 2027-01-02
 
 Acceptance checklist
 --------------------
@@ -33,7 +33,8 @@ Acceptance checklist
 [x] streams -F/-T/-u handling, reference ! semantics and depth cap,
     expression parsing/errors, -m value validation, --viewmatch option token,
     canonical fields, separate Update/Access timestamps, -U/fresh-stream
-    messages and reference usage; --meta retained.
+    messages and original ForceCraft usage wording (codes/tokens matched,
+    vendor prose not copied); --meta retained.
 [x] merge/copy -S mapping/flow/direction/parent/outstanding-merge errors
     (fully covering child is not blocked), root and target/client/branch view
     diagnostics, -P-without-S usage-only errors, target revision limits and
@@ -42,7 +43,12 @@ Acceptance checklist
     messages, diff2 missing-side/both-none/empty-operand behavior and
     adjacent-wildcard refusal across all query commands matched reference
     probes and tests.
-[x] Full server tests 1069 passed, 0 failed, 1 ignored; release build passed;
+[x] Second review follow-up: clean-room usage prose restored independently
+    with option tokens/codes preserved; #=none/#=head/#=have exact and mixed
+    # selectors, verify #<1,2/#<=1,2/#=head/#=have warnings, tagged diff2
+    one-sided <none> fields, and status/reconcile warning filtering with
+    plain unmatched message covered by tests and reference probes.
+[x] Full server tests 1073 passed, 0 failed, 1 ignored; release build passed;
     parity-server 355 passed, 0 failed, 0 known of 355; original-prose,
     evidence-index and git diff --check clean.
 [x] No Client/Gui/GuiGpui, release files, root README, PARITY/Server/PARITY
@@ -56,20 +62,25 @@ Residual differences and boundaries
   until a client follow-up implements the P4CONFIG root-trust rule.
 - merge/copy -S models share/isolate stream paths and common flow checks;
   full stream-spec copy (-As/-Af), complete import/exclude/remapped view
-  generation and integrate -S are not implemented here.
+  generation and integrate -S are not implemented here.  On a stream client
+  with -P but no -S, ForceCraft returns its usage-only error instead of
+  inferring the client's Stream as the reference does (recorded residual;
+  test covers the stream-client case).
 - streams -F supports field truthiness, = patterns with *, parentheses, &,
   whitespace AND and | with reference ! semantics (!Field always false and
   any !(...) makes the expression match nothing) and a recursion depth cap;
   --viewmatch consumes its argument without filtering; -U preserves
-  ForceCraft's archived row shape; streams, copy and merge usage strings match
-  the reference while other usage prose remains original clean-room wording.
+  ForceCraft's archived row shape.  All usage lines including streams, copy
+  and merge are original ForceCraft clean-room wording; option tokens, codes
+  and primary error sentences follow the reference.
 - changes --stream recognises new stream changes by stored stream pointers and
   legacy stream-save/delete records by wording; a user-created ordinary
   changelist with the exact stream-save wording and no files could also be
   classified as a stream change until the storage has an explicit marker.
-- diff2 reports no type labels on a <none> header as the reference does and
-  accepts only single non-range selectors; range/comparison forms are refused
-  with 805378146.
+- diff2 plain reports no type labels on a <none> header as the reference
+  does and accepts only single non-range selectors; range/comparison forms
+  are refused with 805378146.  Tagged one-sided <none> uses status right
+  only/left only with depotFile2/rev2/type2 or depotFile/rev/type fields.
 - Special-name escaping is server-side add/reconcile and workspace mapping
   with the persisted escaped_paths marker; unmarked legacy raw names are not
   rewritten and keep raw local spelling.  Snapshots without the marker treat

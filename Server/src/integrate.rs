@@ -1332,17 +1332,10 @@ pub(super) fn start(
     let word = ["integrate", "merge", "copy"][verb as usize];
     let max = flag_value(&args, "-m").and_then(|max| max.parse().ok()).unwrap_or(usize::MAX);
     if verb != Verb::Integrate {
-        let (usage_code, usage) = if verb == Verb::Copy {
-            (
-                "805379522",
-                "Usage: %'copy [ -c changelist# -f -F -K -m max -n -q -r -s from -v ] [ -b branch to... | [-As | -Af] -S stream [ -P parent ] [ file... ] | from to ]'%",
-            )
-        } else {
-            (
-                "805379595",
-                "Usage: %'merge [ -c changelist# -F -K -m max -n -Ob -q -r -s from -v ] [ -b branch to... | [-As | -Af] -S stream [ -P parent | --from parent ] [ file... ] | from to ]'%",
-            )
-        };
+        let usage_code = if verb == Verb::Copy { "805379522" } else { "805379595" };
+        let usage = format!(
+            "Usage: %'{word} [ -n ] [ -f ] [ -c change ] [ -m max ] [ -b branch ] [ -S stream [ -P parent ] ] [ -r ] [ file ... ]'%"
+        );
         for option in ["-S", "-P"] {
             if args.iter().any(|arg| *arg == option.as_bytes()) && flag_value(&args, option).is_none() {
                 let mut failure = Message::new();
@@ -1350,7 +1343,7 @@ pub(super) fn start(
                     .put("code0", "822150149")
                     .put("fmt0", "Option: -%option% needs argument.")
                     .put("code1", usage_code)
-                    .put("fmt1", usage)
+                    .put("fmt1", usage.as_str())
                     .put("option", &option[1..])
                     .put("func", "client-Message");
                 send(stream, &failure)?;
@@ -1359,7 +1352,7 @@ pub(super) fn start(
             }
         }
         if has("-P") && !has("-S") {
-            send_message_line(stream, usage_code, usage, &[])?;
+            send_message_line(stream, usage_code, &usage, &[])?;
             send_release(stream)?;
             return Ok(Job::default());
         }

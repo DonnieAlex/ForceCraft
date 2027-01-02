@@ -27,8 +27,12 @@ Additional differential probes (not part of the parity matrix):
   print, fstat, sizes, filelog, annotate, grep, changes, sync -n, verify -q,
   diff2, undo -n, cwd-relative operands and refusal commands matched after
   fixes.  The remaining 31 differences were fixture-state differences
-  (reference fixture held extra copyb/stream changes) or intentionally
-  original usage prose; no behavioral divergence remained.
+  (reference fixture held extra copyb/stream changes) or usage prose kept
+  intentionally original ForceCraft wording; copied vendor usage lines are
+  not a compatibility target.  The streams/copy/merge usage lines were
+  restored to independent ForceCraft option summaries after the second
+  review follow-up, while option tokens, codes and primary error sentences
+  follow the reference.
 - Live reference-client checks on the working server reproduced encoded depot
   names (%40 %23 %25 %2A), decoded workspace paths, refusal without -f,
   edit/revert/print/sync of encoded names, changes --stream/--nostream,
@@ -45,3 +49,16 @@ Additional differential probes (not part of the parity matrix):
   special-character workspace-root add; legacy raw %XX/@ local mapping and
   collision refusal.  The full server suite (1069 passed, 1 ignored) and the
   parity rerun above are green after these fixes.
+- Second review follow-up reference probes (2027-01-02): files #=none plain
+  and -a, #=none,2, #=head,2, #=0,2, #=head, #=have, #=head,3, #=head,4,
+  #=1,2, #=2,3, #=2,1, #=2,#=3, #2,#=head, #0,2, #none,2, #2,1, #2,#none,
+  #<1,2 and #<=1,2 selected revisions and warnings; verify -q -A
+  #<1,2/#<=1,2/#=head/#=have and missing-path selector warnings; -ztag diff2
+  one-sided <none> fields status right only/left only, depotFile2/rev2/type2
+  and depotFile/rev/type; status and reconcile -n explicit special-name
+  warnings with an unrelated special file and plain unmatched output;
+  reference stream-client -P behavior recorded as residual while ForceCraft
+  keeps its usage-only error.  The streams/copy/merge usage text was rewritten
+  as original clean-room wording; ./scripts/check-original-prose.sh and
+  manual token checks pass.  Full server suite after follow-up 2: 1073
+  passed, 0 failed, 1 ignored; parity rerun below remains 355/0/0.
