@@ -663,21 +663,26 @@ fn file(
     Ok((lines, authors))
 }
 
+/// Keep wrapped or otherwise extreme tab stops from expanding an unbounded
+/// amount of padding. Ordinary widths (including the tested negative stops)
+/// stay below this cap and are unchanged.
+const MAX_TAB_PADDING: usize = 4096;
+
 fn label_padding(label: &str, tab: i64) -> usize {
-    let modulus = tab.abs();
+    let modulus = tab.saturating_abs();
     if modulus == 0 {
         return 0;
     }
-    (tab - 2 - label.len() as i64).rem_euclid(modulus) as usize
+    (tab.saturating_sub(2 + label.len() as i64).rem_euclid(modulus) as usize).min(MAX_TAB_PADDING)
 }
 
 fn user_padding(user: &str, date: &str, tab: i64) -> usize {
-    let modulus = tab.abs();
+    let modulus = tab.saturating_abs();
     if modulus == 0 {
         return 1;
     }
     let width = (user.len() + 1 + date.len()) as i64;
-    (modulus - width.rem_euclid(modulus)) as usize
+    (modulus - width.rem_euclid(modulus)).min(MAX_TAB_PADDING as i64) as usize
 }
 
 fn plain(
@@ -1623,6 +1628,15 @@ mod tests {
         assert_eq!(parse(&["--tab=-99999999999999999999", "f"]).unwrap().tab, Some(8));
         let asked = Asked { tab: Some(-1), ..Default::default() };
         assert_eq!(plain(&asked, &[line(1, "x\n")], &HashMap::new(), 1), "1: x\n");
+        // A wrapped 32-bit width is kept parse-compatible but padding is
+        // bounded instead of expanding gigabytes of spaces.
+        assert_eq!(parse(&["--tab=2147483648", "f"]).unwrap().tab, Some(-2147483648));
+        let asked = Asked { tab: Some(-2147483648), ..Default::default() };
+        assert_eq!(
+            plain(&asked, &[line(1, "x\n")], &HashMap::new(), 1),
+            format!("{}1: x\n", " ".repeat(MAX_TAB_PADDING))
+        );
+        assert_eq!(user_padding("bob", &date, i64::from(i32::MIN)), MAX_TAB_PADDING);
         assert!(parse(&["-Ii", "f"]).is_err());
     }
 }

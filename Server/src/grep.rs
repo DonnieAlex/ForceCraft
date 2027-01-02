@@ -366,103 +366,62 @@ impl<W: Write> Search<'_, W> {
         let mut waiting: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
         let (mut left, mut last) = (0, None);
         let mut found = false;
-        let mut after_nul = false;
-        let mut seen_newline_after_nul = false;
-        let mut tail: Vec<u8> = Vec::new();
-        let mut pending_tail: Option<Vec<u8>> = None;
         let mut processed = 0usize;
+        let mut offset = 0usize;
+        let mut skip_until: Option<usize> = None;
         loop {
+            let start = offset;
+            let mut raw = Vec::new();
+            if let Err(error) = (&mut body).take(LONGEST as u64).read_until(b'\n', &mut raw) {
+                return self.unreadable(depot, &rev, &error);
+            }
+            if raw.is_empty() {
+                break;
+            }
+            offset += raw.len();
+            let has_newline = raw.last() == Some(&b'\n');
+            if !has_newline && raw.len() == LONGEST {
+                let number = processed + 1;
+                if self.asked.quiet {
+                    return Ok(());
+                }
+                let values = [
+                    ("depotFile", depot),
+                    ("depotRev", &rev),
+                    ("linenumber", &number.to_string()),
+                    ("maxlinelength", &LONGEST.to_string()),
+                ];
+                let text = "%depotFile%%depotRev% - line %linenumber%: maximum line length of %maxlinelength% exceeded";
+                return send_message_line(self.stream, "603986454", text, &values);
+            }
+            if has_newline {
+                let newline_at = start + raw.len() - 1;
+                if let Some(threshold) = skip_until {
+                    if newline_at < threshold {
+                        continue;
+                    }
+                    skip_until = None;
+                }
+            }
             let mut nul_line = false;
-            let line = if let Some(bytes) = pending_tail.take() {
-                after_nul = false;
-                bytes
-            } else if after_nul {
-                let mut raw = Vec::new();
-                if let Err(error) = (&mut body).take(LONGEST as u64).read_until(b'\n', &mut raw) {
-                    return self.unreadable(depot, &rev, &error);
-                }
-                if raw.is_empty() {
-                    if seen_newline_after_nul && !tail.is_empty() {
-                        pending_tail = Some(tail.clone());
-                        continue;
-                    }
-                    break;
-                }
-                let has_newline = raw.last() == Some(&b'\n');
-                if !has_newline && raw.len() == LONGEST {
-                    let number = processed + 1;
-                    if self.asked.quiet {
-                        return Ok(());
-                    }
-                    let values = [
-                        ("depotFile", depot),
-                        ("depotRev", &rev),
-                        ("linenumber", &number.to_string()),
-                        ("maxlinelength", &LONGEST.to_string()),
-                    ];
-                    let text = "%depotFile%%depotRev% - line %linenumber%: maximum line length of %maxlinelength% exceeded";
-                    return send_message_line(self.stream, "603986454", text, &values);
-                }
+            let line = if let Some(nul) = raw.iter().position(|&byte| byte == 0) {
+                nul_line = true;
                 if has_newline {
-                    seen_newline_after_nul = true;
-                    tail.clear();
-                } else {
-                    let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
-                    tail = raw[..end].to_vec();
+                    let newline_at = start + raw.len() - 1;
+                    let block_end = (start / LONGEST + 1) * LONGEST;
+                    let threshold = if newline_at >= block_end { start + LONGEST } else { block_end };
+                    skip_until = Some(threshold);
                 }
-                continue;
+                let prefix = raw[..nul].to_vec();
+                if prefix.is_empty() {
+                    continue;
+                }
+                prefix
+            } else if has_newline {
+                raw.pop();
+                raw
             } else {
-                let mut line = Vec::new();
-                if let Err(error) = (&mut body).take(LONGEST as u64).read_until(b'\n', &mut line) {
-                    return self.unreadable(depot, &rev, &error);
-                }
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(nul) = line.iter().position(|&byte| byte == 0) {
-                    let had_newline = line.last() == Some(&b'\n');
-                    if !had_newline && line.len() == LONGEST {
-                        let number = processed + 1;
-                        if self.asked.quiet {
-                            return Ok(());
-                        }
-                        let values = [
-                            ("depotFile", depot),
-                            ("depotRev", &rev),
-                            ("linenumber", &number.to_string()),
-                            ("maxlinelength", &LONGEST.to_string()),
-                        ];
-                        let text = "%depotFile%%depotRev% - line %linenumber%: maximum line length of %maxlinelength% exceeded";
-                        return send_message_line(self.stream, "603986454", text, &values);
-                    }
-                    after_nul = true;
-                    seen_newline_after_nul = had_newline;
-                    tail.clear();
-                    nul_line = true;
-                    let prefix = line[..nul].to_vec();
-                    if prefix.is_empty() {
-                        continue;
-                    }
-                    prefix
-                } else if line.last() == Some(&b'\n') {
-                    line.pop();
-                    line
-                } else if line.len() == LONGEST {
-                    let number = processed + 1;
-                    if self.asked.quiet {
-                        return Ok(());
-                    }
-                    let values = [
-                        ("depotFile", depot),
-                        ("depotRev", &rev),
-                        ("linenumber", &number.to_string()),
-                        ("maxlinelength", &LONGEST.to_string()),
-                    ];
-                    let text = "%depotFile%%depotRev% - line %linenumber%: maximum line length of %maxlinelength% exceeded";
-                    return send_message_line(self.stream, "603986454", text, &values);
-                } else {
-                    line
-                }
+                raw
             };
             let number = processed + 1;
             processed += 1;
@@ -757,6 +716,100 @@ mod tests {
             shown_lines(&grep_frames(&state, &["-t", "-e", "alpha", "//depot/bin.dat"], false)),
             ["alpha"]
         );
+    }
+
+    #[test]
+    fn nul_lines_resume_search_at_the_next_block_boundary() {
+        let mut data = vec![0, b'\n'];
+        let mut skipped = b"SKIPME".to_vec();
+        skipped.resize(4093, b'f');
+        skipped.push(b'\n');
+        data.extend_from_slice(&skipped);
+        assert_eq!(data.len(), 4096);
+        data.extend_from_slice(b"first\nsecond\nlate\n");
+        let state = grep_state(&[("//depot/multi.txt", "text", &data)]);
+
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "first", "//depot/multi.txt"], false);
+        assert_eq!(shown_lines(&frames), ["first"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("1"));
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "late", "//depot/multi.txt"], false);
+        assert_eq!(shown_lines(&frames), ["late"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("3"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "SKIPME", "//depot/multi.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-n", "-v", "-e", "first", "//depot/multi.txt"], false);
+        assert_eq!(shown_lines(&frames), ["second", "late"]);
+        let numbers: Vec<_> = frames.iter().filter_map(|frame| frame.get_str("linenumber")).collect();
+        assert_eq!(numbers, ["2", "3"]);
+
+        let named = |args: &[&str]| {
+            grep_frames(&state, args, false)
+                .iter()
+                .any(|frame| frame.get_str("code0") == Some("301996564"))
+        };
+        assert!(named(&["-t", "-l", "-e", "first", "//depot/multi.txt"]));
+        assert!(!named(&["-t", "-l", "-e", "SKIPME", "//depot/multi.txt"]));
+        assert!(named(&["-t", "-L", "-e", "SKIPME", "//depot/multi.txt"]));
+        assert!(!named(&["-t", "-L", "-e", "first", "//depot/multi.txt"]));
+
+        let frames = grep_frames(&state, &["-ztag", "-t", "-n", "-e", "late", "//depot/multi.txt"], true);
+        let line = frames.iter().find(|frame| frame.get_str("matchedLine").is_some()).unwrap();
+        assert_eq!(line.get_str("matchedLine"), Some("late"));
+        assert_eq!(line.get_str("line"), Some("3"));
+    }
+
+    #[test]
+    fn nul_crossing_and_contained_lines_choose_their_skip_threshold() {
+        // A NUL line starting in block 0 and ending in block 1 skips through
+        // 4096 bytes from its start, not merely through the next block end.
+        let mut crossing = vec![b'f'; 3999];
+        crossing.push(b'\n');
+        assert_eq!(crossing.len(), 4000);
+        crossing.push(0);
+        crossing.extend(std::iter::repeat(b'x').take(199));
+        crossing.push(b'\n');
+        assert_eq!(crossing.len(), 4201);
+        let mut skipped = b"SKIP2".to_vec();
+        skipped.resize(3894, b'g');
+        skipped.push(b'\n');
+        crossing.extend_from_slice(&skipped);
+        assert_eq!(crossing.len(), 8096);
+        crossing.extend_from_slice(b"resume\n");
+
+        // A contained NUL line resumes at the next block boundary.
+        let mut contained = vec![b'f'; 3999];
+        contained.push(b'\n');
+        contained.push(0);
+        contained.extend(std::iter::repeat(b'x').take(48));
+        contained.push(b'\n');
+        assert_eq!(contained.len(), 4050);
+        let mut skipped_c = b"SKIP3".to_vec();
+        skipped_c.resize(45, b'h');
+        skipped_c.push(b'\n');
+        contained.extend_from_slice(&skipped_c);
+        assert_eq!(contained.len(), 4096);
+        contained.extend_from_slice(b"resumeC\n");
+
+        let mut long_skip = b"\x00\n".to_vec();
+        long_skip.extend(std::iter::repeat(b'z').take(5000));
+        let state = grep_state(&[
+            ("//depot/cross.txt", "text", &crossing),
+            ("//depot/contained.txt", "text", &contained),
+            ("//depot/longskip.txt", "text", &long_skip),
+            ("//depot/tail.txt", "text", b"\x00\ntail"),
+        ]);
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "resume", "//depot/cross.txt"], false);
+        assert_eq!(shown_lines(&frames), ["resume"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("2"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "SKIP2", "//depot/cross.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "resumeC", "//depot/contained.txt"], false);
+        assert_eq!(shown_lines(&frames), ["resumeC"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("2"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "SKIP3", "//depot/contained.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-e", "tail", "//depot/tail.txt"], false);
+        assert_eq!(shown_lines(&frames), ["tail"]);
+        let frames = grep_frames(&state, &["-t", "-e", "z", "//depot/longskip.txt"], false);
+        let error = frames.iter().find(|frame| frame.get_str("code0") == Some("603986454")).expect("long skipped line error");
+        assert_eq!(error.get_str("linenumber"), Some("1"));
     }
 
     #[test]

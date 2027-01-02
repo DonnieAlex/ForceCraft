@@ -5306,17 +5306,21 @@ production or important data.
 Annotate now accepts `-I` (recursive integration chains with change-number
 attribution, shared-merge preservation and tagged chain fields) and
 `-T`/`--tab=N` alignment with the reference padding, zero-width, signed and
-overflow parsing and user-column rules. Repeated-line alignment follows the
-reference split/priority ordering for all curated fixtures and single-line
-probes, and per-revision file types drive annotate, grep, print, describe,
-filelog, files, fstat and shelf unsubmit/resubmit paths. Grep now matches the
-reference NUL/long-line/tail semantics with `-t`, `-l`/`-L` early-stop rules,
-the empty fixed case-folded pattern case, and `-ztag` match-position and
-anchor-window behavior, with unchanged refusal codes and statuses. Every
-release tag remains a testing-only build not for production or important data.
+overflow parsing and user-column rules, with extreme wrapped widths capped at
+4096 spaces per field as a documented safety deviation. Repeated-line
+alignment follows the reference split/priority ordering for all curated
+fixtures and single-line probes; exact duplicate ties in randomized and
+exhaustive small-alphabet histories remain a documented residual pending a
+maintainer decision. Per-revision file types drive annotate, grep, print,
+describe, filelog, files, fstat and shelf unsubmit/resubmit paths. Grep now
+matches the reference block-aware NUL resume/threshold behavior,
+long-line/tail semantics with `-t`, `-l`/`-L` early-stop rules, the empty
+fixed case-folded pattern case, and `-ztag` match-position and anchor-window
+behavior, with unchanged refusal codes and statuses. Every release tag remains
+a testing-only build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1882-annotate-grep-behavior.txt`](1882-annotate-grep-behavior.txt) | #749 | Per-command reference matrix for annotate -I/-T/--tab (signed and overflow parsing), repeated-line alignment, shared merges, chains, multiple files, per-revision types across read commands and shelf type preservation, plus grep NUL/long-line/tail, -t, -F -i -e '', -ztag anchor windows and refusals; before/after behavior, differential counts and residual boundaries. |
-| [`1883-annotate-grep-tests-and-checks.txt`](1883-annotate-grep-tests-and-checks.txt) | #749 | Focused annotate/grep/shelf tests, full server test counts, release build, original-prose, evidence-index and diff checks, with changed files. |
-| [`1884-annotate-grep-parity-run.txt`](1884-annotate-grep-parity-run.txt) | #749 | Final server parity run after the review fixes, retained empty known list, and differential probe summary. |
+| [`1882-annotate-grep-behavior.txt`](1882-annotate-grep-behavior.txt) | #749 | Per-command reference matrix for annotate -I/-T/--tab (signed/overflow parsing and bounded extreme padding), repeated-line alignment and duplicate-tie residual, shared merges, chains, multiple files, per-revision types across read commands and shelf type preservation, plus grep block-aware NUL resume/threshold/long-line/tail, -t, -F -i -e '', -ztag anchor windows and refusals; before/after behavior, differential counts and residual boundaries. |
+| [`1883-annotate-grep-tests-and-checks.txt`](1883-annotate-grep-tests-and-checks.txt) | #749 | Focused annotate/grep/shelf tests (11 annotate, 10 grep), full server 1094-passed/1-ignored counts, 2965-case NUL block differential, release build, original-prose, evidence-index and diff checks, with changed files. |
+| [`1884-annotate-grep-parity-run.txt`](1884-annotate-grep-parity-run.txt) | #749 | Final server parity run 355/0/0/355 after the review fixes, retained empty known list, block-NUL differential and residual summary. |

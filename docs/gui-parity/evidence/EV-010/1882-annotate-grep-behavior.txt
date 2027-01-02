@@ -35,6 +35,14 @@ Align field width                  plain label padding = (tab - 2 - label_len)
 Align user field (-T -u)           user/date block starts after tab - ((user_len
                                    + 1 + date_len) mod tab) spaces following
                                    the colon
+Extreme aligned widths             wrapped 32-bit widths such as
+                                   --tab=2147483648 keep the wrapped parse
+                                   value, but padding is capped at 4096 spaces
+                                   per field instead of expanding gigabytes.
+                                   This is a documented safety deviation from
+                                   the reference for extreme wrapped values
+                                   only; tested normal and negative widths are
+                                   unchanged
 Zero padding with alignment        each numeric label part is zero-padded to the
                                    decimal width of the selected revision/change
                                    (change number when -c/-i/-I applies), e.g.
@@ -70,8 +78,17 @@ Repeated equal lines               old x/y/x/y to new y/x/y/x matches the
                                    reference middle-split duplicate choice.
                                    All 16 curated pair fixtures and all 517
                                    single-line/short tie probes match; residual
-                                   duplicate ties in randomized inputs are
-                                   listed below
+                                   duplicate ties remain. Exhaustive small-
+                                   alphabet oracle probing (all 900 pairs over
+                                   {a,b} lengths 1..4 and all 3844 pairs
+                                   lengths 1..5) confirmed LCS optimality,
+                                   top-level common-prefix matching and a
+                                   new-first-line avoidance property, but did
+                                   not yield a closed split/tie rule; the
+                                   current aligner differs on 76 of the 900
+                                   small pairs and on the randomized residuals
+                                   below. Exact duplicate-tie matching is
+                                   blocked pending a maintainer decision
 Repeated a/a/a                     a/a/a -> a -> a/a matches the reference
                                    rev/gone ordering (`1-3 a, 3-3 a, 1-1 a,
                                    1-1 a` with -a)
@@ -121,34 +138,45 @@ Grep matrix
 Case                               Reference behavior and after #749
 NUL in a line                      bytes before the first NUL are the searchable
                                    prefix; a nonempty line prefix is processed
-                                   truncated at NUL. Subsequent physical lines
-                                   after the first NUL are not matched or
-                                   emitted, except the final unterminated tail
-                                   described below, but all raw post-NUL physical
-                                   lines are still length-checked. A line over
-                                   4096 bytes reports `depotFile#rev - line N:
-                                   maximum line length of 4096 exceeded` with N
-                                   equal to prefix processed lines + 1, even if
-                                   the line is after a NUL. -s suppresses the
-                                   error while keeping already emitted output;
-                                   -v can emit prefix lines before the error
-Unterminated tail after NUL        when the file does not end with a newline and
-                                   a newline occurs after the first NUL, the bytes
-                                   after the last newline are processed as one
-                                   final line, truncated at its first NUL and
-                                   numbered after the prefix lines; an overlong
-                                   final tail also reports the 4096 error. Reading
-                                   is bounded by the maximum line length (no
-                                   unbounded tail drain)
+                                   truncated at NUL. A terminated NUL line skips
+                                   later terminated physical lines until a block
+                                   threshold: the next 4096-byte boundary when
+                                   the NUL line ends in its own 4096-byte block,
+                                   or start_of_nul_line + 4096 when its newline
+                                   crosses the block boundary. Lines skipped
+                                   before the threshold are not matched, emitted
+                                   or counted; scanning resumes on the first
+                                   line whose newline offset reaches the
+                                   threshold, with processed line numbers
+                                   continuing across skipped lines. Every raw
+                                   line, skipped or not, is still length-checked:
+                                   a line over 4096 bytes reports
+                                   `depotFile#rev - line N: maximum line length
+                                   of 4096 exceeded` with N equal to processed
+                                   lines + 1. -s suppresses the error while
+                                   keeping already emitted output; -v can emit
+                                   prefix lines before the error
+Unterminated tail after NUL        when the file does not end with a newline,
+                                   the final unterminated tail is always
+                                   processed even if it starts inside a skipped
+                                   NUL block or after a NUL; it is truncated at
+                                   its first NUL and numbered after processed
+                                   lines. An overlong final tail reports the 4096
+                                   error. Reading is bounded by the maximum line
+                                   length (no unbounded tail drain)
 Trailing-newline case              a file ending with a newline after NUL has no
-                                   final tail line
+                                   final tail line (unless a later block has
+                                   resumed ordinary lines)
 Names modes with long/NUL files    -l/-L stop early after a match on an ordinary
                                    line, so a later long line does not report an
                                    error. A match on a NUL-truncated prefix line
                                    continues scanning the post-NUL content, so a
                                    later overlong raw line still reports its
-                                   error; -l already emitted the filename while
-                                   -L emits nothing
+                                   error even inside a skipped block; -l already
+                                   emitted the filename while -L emits nothing.
+                                   Threshold-resumed lines continue normal
+                                   matching and numbering in -l/-L and tagged
+                                   output
 NUL + -t                           -t enables binary types as well as searching
                                    NUL-bearing text; default binary file reports
                                    `path - no file(s) of type text.` on stderr
@@ -186,10 +214,12 @@ Refusals and exit status            invalid regex/options/flags, missing operand
                                    missing files keep the reference code/status
                                    matrix (all probed matches); missing-file
                                    diagnostics stay on stderr with exit 0
-Before #749                        NUL bytes were searched as content and later
-                                   lines were still visited; -F -i -e '' matched
-                                   every line; tagged rows lacked later match
-                                   pairs.
+Before #749                        NUL bytes were searched as content and only
+                                   an unterminated tail was revisited after a
+                                   terminated NUL line; block thresholds and
+                                   resume numbering/scanning were absent; -F -i
+                                   -e '' matched every line; tagged rows lacked
+                                   later match pairs.
 
 Differential results (reference vs working, normalized run dates/times/paths)
 -----------------------------------------------------------------------------
@@ -204,6 +234,10 @@ Differential results (reference vs working, normalized run dates/times/paths)
 - 1056 grep NUL/tail/pattern/flag/tagged comparisons, 324 grep plain/tagged
   position cases across 18 patterns and -F/-i/-n/-C/-v/-l/-L, and 55 grep
   edge/refusal/exit cases all matched.
+- 2965 NUL block behavior comparisons (multi-block resume, same-block and
+  crossing-block thresholds, multiple NUL lines, empty prefixes, tails,
+  long-line errors, -l/-L/-v/-C and tagged output across 22 boundary specs)
+  all matched.
 - 2325 review-round grep comparisons (2233 NUL/long-line/names cases across
   34 file fixtures and 92 tagged anchor-window cases) all matched.
 - Alignment oracle: all 16 curated repeated-line pair fixtures matched; 148
@@ -216,10 +250,18 @@ Differential results (reference vs working, normalized run dates/times/paths)
 Residual boundaries
 -------------------
 - The recursive alignment matches all curated fixtures, all 517 single-line
-  ranking probes and most randomized duplicate-heavy histories, but duplicate
-  tie selection still differs from the reference on 5 of 76 randomized
-  two-revision pairs (9 of 228 q/qa/qc outputs) and 4 of 30 randomized
-  three-revision triples (4 of 90 q/qa/qc outputs).
+  ranking probes and most randomized duplicate-heavy histories, but exact
+  duplicate tie selection remains unresolved: it differs from the reference
+  on 5 of 76 randomized two-revision pairs (9 of 228 q/qa/qc outputs), 4 of
+  30 randomized three-revision triples (4 of 90 q/qa/qc outputs), and 76 of
+  the 900 exhaustive 4-line small-alphabet pairs. Exhaustive probing through
+  lengths 1..5 established LCS optimality, top-level prefix matching, a
+  precise new-line-0 avoidance property, but no closed
+  deterministic split/tie rule; maintainer decision requested on whether to
+  accept the residual or specify the desired tie-break.
+- Extreme wrapped --tab values are intentionally capped at 4096 spaces per
+  field for safety instead of reproducing unbounded reference padding; normal
+  and tested negative widths remain unchanged.
 - The client-side `retype` command (`user-retype`) remains unimplemented on
   the server; type changes exercised here use `reopen -t` and submit, which
   produces revision records with file_type. Legacy revision rows without a

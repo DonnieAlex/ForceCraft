@@ -9,10 +9,11 @@ Command:
 Result:
   parity-server: 355 passed, 0 failed, 0 known differences, 355 total
   exit status 0
-  kept sandbox: /tmp/forcecraft-parity-server.yVoVvZ
+  kept sandbox: /tmp/forcecraft-parity-server.HVH7ct
   scripts/parity-server.known remains empty; no known labels were added.
   Run on the tree merged with origin/master 364edc9 (issue #752 GPUI and
-  evidence 1878-1881 preserved; #749 evidence renumbered 1882-1884).
+  evidence 1878-1881 preserved; #749 evidence 1882-1884) plus the review
+  follow-up for block-aware NUL grep and bounded extreme tab padding.
 
 Differential probes (reference vs working server through the reference client)
 ------------------------------------------------------------------------------
@@ -25,14 +26,18 @@ Differential probes (reference vs working server through the reference client)
   files, fstat, annotate and grep matched, including text/binary/text history
   and #rev selection. Reference unsubmit showed previous head type restored;
   9 type-bearing shelf comparisons matched and local resubmit type tests pass.
-- Grep: 1056 NUL/tail/pattern/flag/tagged comparisons, 324 match-position
+- Grep: 1056 NUL/tail/pattern/flag/tagged comparisons, 2965 block-aware NUL
+  resume/threshold/names/tail/long-line/tagged comparisons, 324 match-position
   comparisons across 18 patterns and option sets, 55 edge/refusal/exit cases,
   2233 review-round NUL/long-line/names comparisons and 92 tagged anchor-window
   position comparisons all matched.
 - Alignment: 16 curated repeated-line pairs and 517 single-line/order/tie
   probes matched; randomized duplicate-heavy histories matched 219/228
-  two-revision outputs and 86/90 three-revision outputs, with the remaining
-  duplicate tie choices documented as a residual in 1882.
+  two-revision outputs and 86/90 three-revision outputs, while the exhaustive
+  900 small-alphabet pairs retain 76 duplicate-tie differences documented as
+  a residual (with maintainer decision requested) in 1882. Extreme wrapped
+  --tab widths use the documented 4096-space padding cap rather than unbounded
+  reference expansion.
 - Release binary built from merged source; no residual test or parity failures
   in the compared scope beyond the documented alignment tie differences and
   intentional usage wording.
