@@ -30,7 +30,7 @@ Differential probes (reference vs working server through the reference client)
 - Alignment: 16 curated repeated-line pairs and 517 single-line/order/tie
   probes matched; randomized duplicate-heavy histories matched 219/228
   two-revision outputs and 86/90 three-revision outputs, with the remaining
-  duplicate tie choices documented as a residual in 1878.
+  duplicate tie choices documented as a residual in 1882.
 - Release binary built from final source; no residual test or parity failures
   in the compared scope beyond the documented alignment tie differences and
   intentional usage wording.

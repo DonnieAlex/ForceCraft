@@ -21,9 +21,9 @@ Changed files
   tests for shelf types and helper fallback.
 - Server/src/pick.rs, Server/src/tagged.rs: selected-revision types in files
   listings and tagged describe/history.
-- docs/gui-parity/evidence/EV-010/1878-annotate-grep-behavior.txt,
-  1879-annotate-grep-tests-and-checks.txt,
-  1880-annotate-grep-parity-run.txt and README.md.
+- docs/gui-parity/evidence/EV-010/1882-annotate-grep-behavior.txt,
+  1883-annotate-grep-tests-and-checks.txt,
+  1884-annotate-grep-parity-run.txt and README.md.
 
 Focused tests added or extended
 -------------------------------
@@ -84,18 +84,18 @@ Differential probes (reference vs working server through the reference client)
 - Alignment oracle: 16 curated repeated-line pairs matched; 517 single-line/
   order/tie probes matched; randomized duplicate-heavy histories matched 219
   of 228 two-revision outputs and 86 of 90 three-revision outputs; remaining
-  duplicate tie choices are recorded in 1878.
+  duplicate tie choices are recorded in 1882.
 
 Release build and checks
 ------------------------
 - cargo build --release --locked -p forcecraft --bins: passed from final
   source.
 - ./scripts/check-original-prose.sh: original-prose: ok.
-- ./scripts/check-evidence-index.sh: evidence-index: ok: 1880 numbered files,
-  contiguous 1..1880, all indexed.
+- ./scripts/check-evidence-index.sh: evidence-index: ok: 1884 numbered files,
+  contiguous 1..1884, all indexed.
 - git diff --check: clean.
 - scripts/parity-server.sh --keep --timeout 20: 355 passed, 0 failed,
-  0 known differences, 355 total (recorded in 1880).
+  0 known differences, 355 total (recorded in 1884).
 
 Residual boundaries
 -------------------
@@ -103,4 +103,4 @@ Alignment duplicate-tie differences on randomized histories, the unimplemented
 client retype command, legacy revision rows without a stored type falling back
 to head type, content-alignment limits for manually edited conflict lines,
 sorted multi-source integration application, client-driven reference resubmit
-workflow scope, and original usage wording remain as recorded in 1878.
+workflow scope, and original usage wording remain as recorded in 1882.
