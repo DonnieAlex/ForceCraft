@@ -5,7 +5,7 @@ ForceCraft server and a real workspace. The run verifies that the views and
 dialogs render live server state rather than demo rows; it does not replace the
 per-task acceptance checks that need multi-step interaction (noted below).
 
-Index status (2027-01-01): 1873 numbered records, contiguous 1-1873, and every
+Index status (2027-01-02): 1881 numbered records, contiguous 1-1881, and every
 record stays named below. The ranges 1357-1560 are listed by their owningchord, 1583-1593 the fstat paths, 1594-1598 the resource analysis,
 1599-1602 the changes and history-cache fixes, 1603-1604 the empty shelve,
 1605-1608 the sync cost, 1609-1610 the blob investigation, 1611-1613 the
@@ -37,8 +37,10 @@ semantics, @=N resolution and refusal contracts (#744), 1855-1857 the server
 structured-answer field completion (#741), and 1858-1860 changelist lifecycle
 wording and pending describe (#743), 1861-1863 timezone-aware server date
 rendering (#747), 1864-1866 deleted-file, revert/disk and merge/sync wording
-(#746), 1867-1870 protection visibility and matching semantics (#751), and
-1871-1873 undo first revision, verify `-q` and end-state parity (#745).
+(#746), 1867-1870 protection visibility and matching semantics (#751),
+1871-1873 undo first revision, verify `-q` and end-state parity (#745),
+1874-1877 revision specifiers, wildcards and special names (#748), and
+1878-1881 native-window history, diff, stream and integration workflows (#752).
 The earlier 1-597 records are unchanged. The batch 2adds the per-job-view column design, save/apply, relaunch, malformed,
 removed-id, reset, global-fallback, test, check and summary records 929–938.
 Issue #477 adds the persistent-session lock harness, instrumentation, read,
@@ -5280,3 +5282,21 @@ testing-only build not for production or important data.
 | [`1875-revision-query-tests.txt`](1875-revision-query-tests.txt) | #748 | Original suites plus review-follow-up focused tests (hash exact/mixed/bounded head-have selectors, sync/undo deletion safety, cross-command bounded selector queries, warning filtering, clean-room usage wording, tagged diff2) and updated integrate/diff2/status/stream/verify cases; final full server tests 1075 passed, 0 failed, 1 ignored; release build, original-prose, evidence-index and diff checks; changed files. |
 | [`1876-revision-query-parity.txt`](1876-revision-query-parity.txt) | #748 | Final server parity 355 passed, 0 failed, 0 known of 355 (rerun after bounded head/have follow-up); fresh-server streams empty-list fix history; reference/working differentials and live reference-client probes including selector/bounded head-have/sync-undo/mark/wildcard/diagnostic/tagged/scan matrices and original clean-room usage wording note. |
 | [`1877-revision-query-summary.txt`](1877-revision-query-summary.txt) | #748 | Acceptance checklist including all review follow-up rounds, bounded head/have sync/undo safety, test/build/parity counts and residual boundaries (including stream-client -P/-S residual) for decisions 0015/0016/0017 and stream/integration edges. |
+
+## Native-window history, diff, stream and integration workflows (issue #752, 2027-01-02)
+
+The opt-in native GPUI window now compares any two revisions with the older
+side on the left and shows per-revision line authors; integrates chosen
+revisions, single changes, submitted changelists within their listed scope,
+branch specifications and stream copies/merges with a server plan before
+confirmation; and creates, edits and deletes streams. Refusals, stale-form
+checks and cancellation states stay visible, and every action holds the exact
+shown selection. Every release tag remains a testing-only build not for
+production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1878-gpui-history-streams-workflow.txt`](1878-gpui-history-streams-workflow.txt) | #752 | Workflow behaviour and scripted interaction notes: older-left compare, per-revision authors, exact revision/change/changelist/branch/stream integration with plans and cancels, stream create/edit/delete/child templates, copy/merge directions and refusals. |
+| [`1879-gpui-history-streams-reference.txt`](1879-gpui-history-streams-reference.txt) | #752 | Same client operations exercised against fresh ForceCraft and reference servers: stream read/template/save/edit/stale/delete, copy refusal, merge plans/actual, branch/revision/change plans, change-number and -o protocol findings, and wording residuals. |
+| [`1880-gpui-history-streams-tests.txt`](1880-gpui-history-streams-tests.txt) | #752 | First commit 63 passed (8 new), review hardening adds 13 focused tests (path safety, duplicate/stale saves, target pinning, all form fields, close/delete states, folder/plan invalidation, refresh isolation, navigation cleanup): 76 passed total from 55 baseline; desktop build, prose, diff and evidence checks; changed files. |
+| [`1881-gpui-history-streams-summary.txt`](1881-gpui-history-streams-summary.txt) | #752 | Acceptance checklist, residual reference wording/merge behavior, stream editor and stale-save bounds, missing display screenshots note, and testing-only caveat. |
