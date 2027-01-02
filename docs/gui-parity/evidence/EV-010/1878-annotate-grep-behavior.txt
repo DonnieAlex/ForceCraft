@@ -1,0 +1,161 @@
+Annotate and grep fidelity (issue #749)
+Date: 2027-01-02
+Reference server/client 2026.2 build 3151160, observed from outside only.
+
+Reference probes ran against disposable roots/workspaces on loopback ports;
+all fixtures below were created through ordinary client add/edit/reopen/move/
+copy/integrate/resolve/submit operations. No vendor help prose is copied into
+this tree; ForceCraft usage wording stays original.
+
+Annotate option and output matrix
+---------------------------------
+Case or form                       Reference behavior and after #749
+-I                                 accepted; implies -c; follows branch, copy,
+                                   move and merge integrations recursively
+-I + -i                            refused with exit 1 and the usage line only
+-T                                 accepted; aligns the plain line field to tab
+                                   stop 8
+--tab=N                            accepted; implies alignment and sets N; the
+                                   first of -T/--tab sets the width (later one
+                                   ignored)
+--tab=N range                      N=1..80 accepted; 0, non-numeric, negative
+                                   and >80 fall back to 8; bare --tab uses 8
+Align field width                  plain label padding = (tab - 2 - label_len)
+                                   mod tab, so font-line labels can wrap for
+                                   very small tabs
+Align user field (-T -u)           user/date block starts after tab - ((user_len
+                                   + 1 + date_len) mod tab) spaces following
+                                   the colon
+Zero padding with alignment        each numeric label part is zero-padded to the
+                                   decimal width of the selected revision/change
+                                   (change number when -c/-i/-I applies), e.g.
+                                   `    09:` and `01-12:`; without alignment the
+                                   numbers are unpadded
+Tagged header with -q              tagged rows still carry depotFile/rev/change/
+                                   action/type/time; plain -q suppresses only the
+                                   text header
+Tagged -I chain                    fields follow data in the same line record:
+                                   depotFile0/upper0/lower0, depotFile1/...;
+                                   suffix 0 is the annotated file, then each
+                                   integration source recursively; upper/lower
+                                   are revision numbers within each file
+Repeated equal lines               old x/y/x/y to new y/x/y/x pairs the earliest
+                                   old lines with the latest new lines:
+                                   reference `2: y, 1: x, 1: y, 1: x` and
+                                   -a `2-2 y, 1-2 x, 1-2 y, 1-2 x, 1-1 y`;
+                                   before #749 ForceCraft paired the latest old
+                                   lines and produced the mirror attribution
+Repeated a/a/a                     a/a/a -> a -> a/a matches the reference
+                                   rev/gone ordering (`1-3 a, 3-3 a, 1-1 a,
+                                   1-1 a` with -a)
+Moves, branches, merges            -i follows branch/move source history;
+                                   -I additionally follows merges/copies and
+                                   attributes each line to its origin change; copy
+                                   chains and two-level branch/merge fixtures
+                                   match plain, -a, -q, -u and tagged output
+Multiple files                     one header per file in operand order, then
+                                   that file's lines; -q omits only headers;
+                                   missing operands report `path - no such
+                                   file(s).` on stderr and later files still
+                                   run with exit 0
+Empty and deleted files            empty file emits its header only; default
+                                   deleted file emits nothing; -a emits the delete
+                                   header and `1-1` gone lines; -I -a keeps the
+                                   chain from when each gone line existed
+Type per revision                  a file changed from text to binary via
+                                   reopen -t and submit reports `(text)` for #1
+                                   (and prints lines) and `(binary)` for #2;
+                                   default #2 prints `(... files differ ...)`,
+                                   -t prints the binary lines; tagged type field
+                                   follows the selected revision. Stores a
+                                   revision file_type on submit/reopen paths and
+                                   falls back to head_type for legacy records.
+Before #749                      -I and -T were refused; repeated-line
+                                   alignment used the opposite tie-break;
+                                   per-revision type was always head_type;
+                                   tagged -q dropped header fields.
+
+Grep matrix
+-----------
+Case                               Reference behavior and after #749
+NUL in a line                      bytes before the first NUL of the file form
+                                   the searchable prefix; a nonempty line prefix
+                                   before that NUL is processed truncated at NUL,
+                                   and the rest of the line/file is ignored
+Unterminated tail after NUL        when the file does not end with a newline and
+                                   a newline occurs after the first NUL, the bytes
+                                   after the last newline are processed as one
+                                   final line, truncated at its first NUL and
+                                   numbered after the prefix lines
+Trailing-newline case              a file ending with a newline after NUL has no
+                                   final tail line
+NUL + -t                           -t enables binary types as well as searching
+                                   NUL-bearing text; default binary file reports
+                                   `path - no file(s) of type text.` on stderr
+                                   with exit 0 and no tagged rows
+-F -i -e ''                        matches nothing (exit 0): no plain rows, no
+                                   tagged rows, -l lists no file, -L lists the
+                                   file, -v prints every line with no match
+                                   positions; -F -i with a nonempty pattern is
+                                   case-insensitive literal matching; -G -e ''
+                                   and -F -e '' still match every line
+-ztag match fields                 order is depotFile, rev, optional line (-n),
+                                   optional type (context), matchedLine, then
+                                   matchBegin0/matchEnd0, matchBegin1/matchEnd1,
+                                   ...; context adds type before/match/after
+                                   only when after+before > 0
+-ztag position iteration           after a match at [b,e), the next search
+                                   starts at e+1; empty matches advance by one:
+                                   a on aaaa -> (0,1),(2,3); ab on ababab ->
+                                   (0,2),(4,6); empty pattern -> all 0..len
+                                   positions; -i reports original-line offsets;
+                                   -v and context non-match rows have no
+                                   positions; before #749 only matchBegin0/End0
+                                   at the first place were emitted
+Refusals and exit status            invalid regex/options/flags, missing operand
+                                   or empty filename, context over 1000 and
+                                   missing files keep the reference code/status
+                                   matrix (all probed matches); missing-file
+                                   diagnostics stay on stderr with exit 0
+Before #749                        NUL bytes were searched as content and later
+                                   lines were still visited; -F -i -e '' matched
+                                   every line; tagged rows lacked later match
+                                   pairs.
+
+Differential results (reference vs working, normalized run dates/times only)
+----------------------------------------------------------------------------
+- 98 annotate scenarios (basic, repeated lines, -a, -q, -u, -c, tags, -T,
+  --tab variants and ordering, -I branch/move/copy/chain/limit/deleted/tagged,
+  type changes, multiple files): all matched except intentional original
+  usage prose on the -I+-i refusal.
+- 16 extra annotate chain/no-trailing-newline/tagged cases: all matched.
+- 19 zero-padding/tab/user cases: content matched (only raw epoch seconds
+  differed between sequential servers in one tagged case).
+- 72 randomized repeated-line scenarios over a/b/c with -q/-qa/-qc/-d: all
+  matched.
+- 1056 grep NUL/tail/pattern/flag/tagged comparisons: all matched.
+- 324 grep plain/tagged position cases across 18 patterns and -F/-i/-n/-C/-v/
+  -l/-L: all matched.
+- 55 grep edge/refusal/exit cases: all matched. The annotate/grep
+  error-option matrix matched codes and exit statuses throughout; the only
+  text differences were ForceCraft's original usage lines on annotate option
+  refusals, kept clean-room as required.
+- 0 known labels added; scripts/parity-server.known stays empty.
+
+Residual boundaries
+-------------------
+- `filelog` still reports the head file type on older revisions of a
+  type-changed file; #749 scoped the type report to `annotate` and stores the
+  per-revision type needed for it.
+- The client-side `retype` command (`user-retype`) remains unimplemented on
+  the server; type changes exercised here use `reopen -t` and submit, which
+  produces revision records with file_type. Legacy revision rows without a
+  stored type fall back to the head type.
+- `-I` maps integrated lines by content alignment against the integrated
+  source revisions, skipping ignored/delete/undid credits; a manually edited
+  conflict line that no longer matches the source is attributed to the target
+  change. Multiple sources integrated in one revision apply in sorted source
+  order.
+- Usage lines keep ForceCraft's own clean-room wording (with the option tokens
+  updated for -I/-T) rather than the reference prose; codes and exit statuses
+  match.

@@ -365,6 +365,10 @@ struct Revision {
     content_size: u64,
     #[serde(default)]
     content_digest: String,
+    /// The file type this revision was submitted with when it differs from
+    /// older records that only kept the head type.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    file_type: String,
 }
 
 /// A depot file's head revision (what `files`/`fstat` report) plus its history.
@@ -414,6 +418,7 @@ impl FileRecord {
             content_id: self.content_id.clone(),
             content_size: self.content_size,
             content_digest: self.content_digest.clone(),
+            file_type: self.head_type.clone(),
         }
     }
 
@@ -11847,6 +11852,7 @@ fn commit_forwarded_content(
                 record.content_id = snapshot.content_id.clone();
                 record.content_size = snapshot.content_size;
                 record.content_digest = snapshot.content_digest.clone();
+                let kind = record.head_type.clone();
                 record.revisions.push(Revision {
                     rev: next_rev,
                     action,
@@ -11856,6 +11862,7 @@ fn commit_forwarded_content(
                     content_id: snapshot.content_id.clone(),
                     content_size: snapshot.content_size,
                     content_digest: snapshot.content_digest.clone(),
+                    file_type: kind,
                 });
             } else {
                 st.files.insert(
@@ -11881,6 +11888,7 @@ fn commit_forwarded_content(
                             content_id: snapshot.content_id.clone(),
                             content_size: snapshot.content_size,
                             content_digest: snapshot.content_digest.clone(),
+                            file_type: "text".to_string(),
                         }],
                         history_lazy: false,
                     },
@@ -13141,6 +13149,7 @@ fn install_journal_content_rows(
         entry.content_id = snapshot.content_id.clone();
         entry.content_size = snapshot.content_size;
         entry.content_digest = snapshot.content_digest.clone();
+        let kind = entry.head_type.clone();
         entry.revisions.push(Revision {
             rev: next_rev,
             action,
@@ -13150,6 +13159,7 @@ fn install_journal_content_rows(
             content_id: snapshot.content_id.clone(),
             content_size: snapshot.content_size,
             content_digest: snapshot.content_digest.clone(),
+            file_type: kind,
         });
     } else {
         state.files.insert(
@@ -13175,6 +13185,7 @@ fn install_journal_content_rows(
                     content_id: snapshot.content_id.clone(),
                     content_size: snapshot.content_size,
                     content_digest: snapshot.content_digest.clone(),
+                    file_type: "text".to_string(),
                 }],
                 history_lazy: false,
             },
@@ -24337,6 +24348,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         content_id: data.content_id.clone(),
                                         content_size: data.content_size,
                                         content_digest: data.content_digest.clone(),
+                                        file_type: ftype.clone(),
                                     }],
                                     history_lazy: false,
                                 },
@@ -25374,12 +25386,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         content_id: sf.content_id.clone(),
                                         content_size: sf.content_size,
                                         content_digest: sf.content_digest.clone(),
+                                        file_type: "text".to_string(),
                                     }],
                                     history_lazy: false,
                                 },
                             );
                         } else if let Some(f) = st.files.get_mut(&sf.depot_file) {
                             let rev = f.head_rev + 1;
+                            let kind = if sf.file_type.is_empty() { f.head_type.clone() } else { sf.file_type.clone() };
                             f.head_rev = rev;
                             f.head_action = sf.action.clone();
                             f.head_change = c.number;
@@ -25398,6 +25412,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 content_id: sf.content_id.clone(),
                                 content_size: sf.content_size,
                                 content_digest: sf.content_digest.clone(),
+                                file_type: kind,
                             });
                         }
                     }
@@ -30578,6 +30593,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                     content_id: snapshot.content_id.clone(),
                                     content_size: snapshot.content_size,
                                     content_digest: snapshot.content_digest.clone(),
+                                    file_type: submitted_type.clone(),
                                 });
                                 if let Some(keep) = retention {
                                     if !prune_blocked {
@@ -30622,6 +30638,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                             content_id: snapshot.content_id.clone(),
                                             content_size: snapshot.content_size,
                                             content_digest: snapshot.content_digest.clone(),
+                                            file_type: submitted_type.clone(),
                                         }],
                                         history_lazy: false,
                                     },
@@ -38004,7 +38021,7 @@ fn send_shelf_print(
                 let synthetic = FileRecord {
                     head_rev: rev,
                     head_action: file.action.clone(),
-                    head_type: kind,
+                    head_type: kind.clone(),
                     head_time: 0,
                     head_change: change,
                     head_mod_time: 0,
@@ -38019,6 +38036,7 @@ fn send_shelf_print(
                     content_id: file.content_id.clone(),
                     content_size: file.content_size,
                     content_digest: file.content_digest.clone(),
+                    file_type: kind,
                 };
                 if !send_print_revision(
                     stream,
@@ -44821,6 +44839,7 @@ mod lock_enforcement_tests {
                 content_id: String::new(),
                 content_size: content.len() as u64,
                 content_digest: digest,
+                file_type: String::new(),
             }],
             history_lazy: false,
         }
@@ -47000,6 +47019,7 @@ mod stream_creation_tests {
                     content_id,
                     content_size: body.len() as u64,
                     content_digest: digest,
+                    file_type: String::new(),
                 }],
                 history_lazy: false,
                 ..Default::default()
@@ -51774,6 +51794,7 @@ mod stream_creation_tests {
                             content_id: blob_one.clone(),
                             content_size: 4,
                             content_digest: md5_hex(b"one\n"),
+                            file_type: String::new(),
                         },
                         Revision {
                             rev: 2,
@@ -51784,6 +51805,7 @@ mod stream_creation_tests {
                             content_id: blob_two.clone(),
                             content_size: 4,
                             content_digest: md5_hex(b"two\n"),
+                            file_type: String::new(),
                         },
                     ],
                     ..Default::default()
@@ -51811,6 +51833,7 @@ mod stream_creation_tests {
                         content_id: String::new(),
                         content_size: 7,
                         content_digest: "ABCDEF0123456789ABCDEF0123456789".into(),
+                        file_type: String::new(),
                     }],
                     ..Default::default()
                 },
@@ -57220,6 +57243,7 @@ mod stream_creation_tests {
                     content_id: write_blob(&root_s, b"body\n").unwrap(),
                     content_size: 5,
                     content_digest: md5_hex(b"body\n"),
+                    file_type: String::new(),
                 }],
                 history_lazy: false,
                 ..Default::default()
@@ -59421,6 +59445,7 @@ mod storage_blob_tests {
                     content_id: String::new(),
                     content_size: 0,
                     content_digest: String::new(),
+                    file_type: String::new(),
                 }],
                 history_lazy: false,
             },
@@ -59953,6 +59978,7 @@ mod storage_blob_tests {
                     content_id: String::new(),
                     content_size: 0,
                     content_digest: String::new(),
+                    file_type: String::new(),
                 }],
                 history_lazy: false,
             },
@@ -62013,6 +62039,7 @@ mod resolve_tests {
                 content_id: String::new(),
                 content_size: 0,
                 content_digest: String::new(),
+                file_type: String::new(),
             }],
             history_lazy: false,
         }
@@ -67907,6 +67934,7 @@ mod server_2026_surface_tests {
                 content_id: String::new(),
                 content_size: body.len() as u64,
                 content_digest: md5_hex(body),
+                file_type: String::new(),
             })
             .collect();
         state.write_ok().files.insert(
@@ -68098,6 +68126,7 @@ mod server_2026_surface_tests {
                 content_id: String::new(),
                 content_size: *size,
                 content_digest: String::new(),
+                file_type: String::new(),
             })
             .collect();
         let head = revisions.last().cloned().unwrap_or_default();
@@ -68500,6 +68529,7 @@ mod metadata_read_tests {
                 content_id,
                 content_size: text.len() as u64,
                 content_digest: format!("{rev:032X}"),
+                file_type: String::new(),
             });
         }
         let head = revisions.last().cloned().expect("at least one version");
@@ -69905,6 +69935,7 @@ mod lazy_write_tests {
                 content_id,
                 content_size,
                 content_digest,
+                file_type: String::new(),
             }],
             history_lazy: false,
         }
@@ -71658,6 +71689,7 @@ mod lazy_write_tests {
                 content_id: two_id,
                 content_size: 3,
                 content_digest: md5_hex(b"two"),
+                file_type: String::new(),
             });
             state.files.insert(depot.to_string(), record);
             state.opened.open(OpenedFile {
@@ -73348,6 +73380,7 @@ mod download_resume_tests {
                     content_id: content_id.to_string(),
                     content_size: size,
                     content_digest: digest.to_string(),
+                    file_type: String::new(),
                 }],
                 ..Default::default()
             },
@@ -73648,6 +73681,7 @@ mod download_resume_tests {
                 content_id,
                 content_size,
                 content_digest,
+                file_type: String::new(),
             });
         }
         let head = revisions.last().cloned().expect("at least one revision");
@@ -75134,6 +75168,7 @@ mod admin_surface_tests {
                 content_id: String::new(),
                 content_size: content.len() as u64,
                 content_digest: digest,
+                file_type: String::new(),
             }],
             history_lazy: false,
         }
@@ -76342,6 +76377,7 @@ mod charset_protocol_tests {
                 content_id,
                 content_size: content.len() as u64,
                 content_digest: md5_hex(content),
+                file_type: String::new(),
             }],
             history_lazy: false,
             ..Default::default()

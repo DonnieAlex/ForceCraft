@@ -1,0 +1,25 @@
+Annotate and grep parity run (issue #749)
+Date: 2027-01-02
+
+Command:
+  P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
+  P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
+  scripts/parity-server.sh --keep --timeout 20
+
+Result:
+  parity-server: 355 passed, 0 failed, 0 known differences, 355 total
+  exit status 0
+  kept sandbox: /tmp/forcecraft-parity-server.dG2R3d
+  scripts/parity-server.known remains empty; no known labels were added.
+
+Differential probes (reference vs working server through the reference client)
+------------------------------------------------------------------------------
+- Annotate: 98 scenario matrix + 16 chain/no-newline + 19 zero/tab/user +
+  72 randomized repeated-line comparisons matched; only intentional original
+  usage wording differed on option refusals, and one raw tagged epoch second
+  differed between sequential server setups before normalization.
+- Grep: 1056 NUL/tail/pattern/flag/tagged comparisons, 324 match-position
+  comparisons across 18 patterns and option sets, 55 edge/refusal/exit cases
+  and the grep error/option cases matched.
+- Release binary built from final source; no residual test or parity failures
+  in the compared scope. Remaining boundaries are recorded in 1878.

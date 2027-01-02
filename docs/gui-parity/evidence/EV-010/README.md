@@ -5280,3 +5280,20 @@ testing-only build not for production or important data.
 | [`1875-revision-query-tests.txt`](1875-revision-query-tests.txt) | #748 | Original suites plus review-follow-up focused tests (hash exact/mixed/bounded head-have selectors, sync/undo deletion safety, cross-command bounded selector queries, warning filtering, clean-room usage wording, tagged diff2) and updated integrate/diff2/status/stream/verify cases; final full server tests 1075 passed, 0 failed, 1 ignored; release build, original-prose, evidence-index and diff checks; changed files. |
 | [`1876-revision-query-parity.txt`](1876-revision-query-parity.txt) | #748 | Final server parity 355 passed, 0 failed, 0 known of 355 (rerun after bounded head/have follow-up); fresh-server streams empty-list fix history; reference/working differentials and live reference-client probes including selector/bounded head-have/sync-undo/mark/wildcard/diagnostic/tagged/scan matrices and original clean-room usage wording note. |
 | [`1877-revision-query-summary.txt`](1877-revision-query-summary.txt) | #748 | Acceptance checklist including all review follow-up rounds, bounded head/have sync/undo safety, test/build/parity counts and residual boundaries (including stream-client -P/-S residual) for decisions 0015/0016/0017 and stream/integration edges. |
+
+## Annotate and grep fidelity (issue #749, 2027-01-02)
+
+Annotate now accepts `-I` (recursive integration chains with change-number
+attribution and tagged chain fields) and `-T`/`--tab=N` alignment with the
+reference padding, zero-width and user-column rules, matches the reference
+tie-break for repeated equal lines, and reports the file type of the selected
+revision. Grep now matches the reference NUL prefix/tail semantics with `-t`,
+the empty fixed case-folded pattern case, and every `-ztag` match-position
+pair, with unchanged refusal codes and statuses. Every release tag remains a
+testing-only build not for production or important data.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| [`1878-annotate-grep-behavior.txt`](1878-annotate-grep-behavior.txt) | #749 | Per-command reference matrix for annotate -I/-T/--tab, repeated lines, moves, multiple files, type changes and tagged chains, plus grep NUL/tail, -t, -F -i -e '', -ztag match positions and refusals; before/after behavior, differential counts and residual boundaries. |
+| [`1879-annotate-grep-tests-and-checks.txt`](1879-annotate-grep-tests-and-checks.txt) | #749 | Focused annotate/grep tests, full server test counts, release build, original-prose, evidence-index and diff checks, with changed files. |
+| [`1880-annotate-grep-parity-run.txt`](1880-annotate-grep-parity-run.txt) | #749 | Final server parity run after the fixes, retained empty known list, and differential probe summary. |

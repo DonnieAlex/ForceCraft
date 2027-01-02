@@ -1,0 +1,74 @@
+Annotate and grep tests and checks (issue #749)
+Date: 2027-01-02
+
+Changed files
+-------------
+- Server/src/annotate.rs: -I and -T/--tab parsing, repeated-line tie-break,
+  file type per selected revision, alignment/zero-width/user padding, tagged
+  header quiet handling and same-record -I chain fields, recursive integration
+  annotator, and focused tests.
+- Server/src/grep.rs: NUL prefix/tail streaming, -F -i empty pattern handling,
+  all -ztag match-position pairs, and focused tests.
+- Server/src/main.rs: Revision.file_type storage on submit/reopen/archive/
+  branch/shelf revision paths and fallback head type for legacy revisions;
+  test revision initializers.
+- docs/gui-parity/evidence/EV-010/1878-annotate-grep-behavior.txt,
+  1879-annotate-grep-tests-and-checks.txt,
+  1880-annotate-grep-parity-run.txt and README.md.
+
+Focused tests added
+-------------------
+Annotate (annotate::tests):
+- repeated_equal_lines_take_the_earlier_old_lines
+- follow_all_attributes_branch_and_merge_lines_and_emits_chains
+- revision_type_follows_each_selected_revision
+- multiple_files_emit_each_header_and_lines
+- tab_alignment_pads_labels_and_users_and_parses_options
+Grep (grep::tests):
+- nul_lines_truncate_stop_the_file_and_keep_the_unterminated_tail
+- fixed_fold_empty_pattern_matches_nothing
+- tagged_match_positions_find_every_reference_place
+- grep_options_refuse_bad_operands_and_flags
+
+Targeted tests
+--------------
+- cargo test --locked -p forcecraft annotate: 11 passed, 0 failed.
+- cargo test --locked -p forcecraft grep: 8 passed, 0 failed.
+
+Full server suite
+-----------------
+- cargo test --locked -p forcecraft:
+  lib 265 passed, 0 failed; main 791 passed, 0 failed, 1 ignored;
+  replication_forward 23 passed; server_cli 5 passed.
+  Total 1084 passed, 0 failed, 1 ignored.
+
+Differential probes (reference vs working server through the reference client)
+------------------------------------------------------------------------------
+- 98 annotate scenarios: matched except intentional clean-room usage prose on
+  the -I+-i refusal (exit status and codes matched).
+- 16 extra annotate chain/no-newline cases: all matched.
+- 19 zero-padding/tab/user cases: content matched (one tagged epoch second
+  differed between sequential servers).
+- 72 randomized repeated-line scenarios: all matched.
+- 1056 grep NUL/tail/pattern/flag/tagged comparisons: all matched.
+- 324 grep match-position scenarios: all matched.
+- 55 grep edge/refusal/exit cases: all matched.
+
+Release build and checks
+------------------------
+- cargo build --release -p forcecraft --bins: passed from final source.
+- ./scripts/check-original-prose.sh: original-prose: ok.
+- ./scripts/check-evidence-index.sh: evidence-index: ok: 1880 numbered files,
+  contiguous 1..1880, all indexed.
+- git diff --check: clean.
+- scripts/parity-server.sh --keep --timeout 20: 355 passed, 0 failed,
+  0 known differences, 355 total (recorded in 1880).
+
+Residual boundaries
+-------------------
+Filelog still reports head type for older revisions of a type-changed file;
+the revision type field is now stored and used by annotate. The client retype
+command (user-retype) is still unimplemented; type changes use reopen -t and
+submit. Legacy revisions without a stored type fall back to head type. -I
+maps lines by content alignment against integrated source revisions and skips
+ignored/delete/undid credits. Usage wording stays original ForceCraft prose.
