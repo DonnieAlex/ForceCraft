@@ -656,12 +656,206 @@ pub(super) struct Request {
     /// Only these sources and targets, when there are any.
     sources: Vec<String>,
     targets: Vec<String>,
+    /// Target operands as typed, for diagnostics that name the operand.
+    target_names: Vec<String>,
     /// Whether the command named an exact source rather than expanding a
     /// wildcard or a branch view.
     explicit_source: bool,
     /// Whether the paths came from a branch mapping (`-b`) rather than being
     /// named directly.
     from_branch: bool,
+    /// Whether the mapping came from a stream (`-S`).
+    from_stream: bool,
+}
+
+fn stream_branch_mappings(
+    child: &StreamRecord,
+    parent: &StreamRecord,
+    reverse: bool,
+) -> Vec<Mapping> {
+    let mut out = Vec::new();
+    let child_root = child.name.as_str();
+    let parent_root = parent.name.as_str();
+    for line in child.paths.lines() {
+        let mut words = line.split_whitespace();
+        let kind = words.next().unwrap_or_default();
+        let path = words.next().unwrap_or("...");
+        if matches!(kind, "exclude") || matches!(kind, "import" | "import+") {
+            continue;
+        }
+        let path = path.trim_start_matches("./").trim_matches('/');
+        let rel = path.trim_end_matches("...").trim_matches('/');
+        let (from_root, to_root) = if reverse {
+            (parent_root, child_root)
+        } else {
+            (child_root, parent_root)
+        };
+        let join = |root: &str| match rel.is_empty() {
+            true => format!("{root}/..."),
+            false => format!("{root}/{rel}/..."),
+        };
+        out.push(Mapping {
+            exclude: false,
+            from: join(from_root),
+            to: join(to_root),
+        });
+    }
+    if out.is_empty() {
+        let (from_root, to_root) = if reverse {
+            (parent_root, child_root)
+        } else {
+            (child_root, parent_root)
+        };
+        out.push(Mapping {
+            exclude: false,
+            from: format!("{from_root}/..."),
+            to: format!("{to_root}/..."),
+        });
+    }
+    out
+}
+
+/// A copy or merge whose view is generated from a stream and its parent.
+fn request_stream(
+    st: &State,
+    cwd: &str,
+    args: &[&[u8]],
+    verb: Verb,
+) -> Result<Request, (&'static str, String)> {
+    let raw_stream = flag_value(args, "-S").unwrap_or_default();
+    let Some(stream_key) = stored_key(&st.streams, &raw_stream) else {
+        return Err((
+            "855775267",
+            format!("Stream '{raw_stream}' unknown - use 'stream' command to create it."),
+        ));
+    };
+    let stream = st.streams[&stream_key].clone();
+    let raw_parent = flag_value(args, "-P");
+    let parent_key = match &raw_parent {
+        Some(name) => match stored_key(&st.streams, name) {
+            Some(key) => Some(key),
+            None => {
+                return Err((
+                    "855775267",
+                    format!("Stream '{name}' unknown - use 'stream' command to create it."),
+                ))
+            }
+        },
+        None => {
+            let parent = stream.parent.as_str();
+            if parent.is_empty() || parent == "none" {
+                None
+            } else {
+                stored_key(&st.streams, parent)
+            }
+        }
+    };
+    let Some(parent_key) = parent_key else {
+        return Err((
+            "822220069",
+            format!("Stream '{}' has no parent, therefore (command not allowed).", stream.name),
+        ));
+    };
+    let parent = st.streams[&parent_key].clone();
+    let reverse = args.iter().any(|arg| *arg == b"-r");
+    let forced = args.iter().any(|arg| *arg == b"-F");
+    let options: Vec<&str> = stream.options.split_whitespace().collect();
+    let to_parent = !reverse;
+    if !forced {
+        let allowed = if to_parent {
+            options.contains(&"toparent")
+        } else {
+            options.contains(&"fromparent")
+        };
+        if !allowed {
+            return Err((
+                "822220069",
+                format!(
+                    "Stream {} not configured to 'copy' or 'merge' changes in this direction.",
+                    stream.name
+                ),
+            ));
+        }
+        let expected = if to_parent {
+            match stream.kind.as_str() {
+                "release" | "sparserel" => "merge",
+                _ => "copy",
+            }
+        } else {
+            match stream.kind.as_str() {
+                "release" | "sparserel" => "copy",
+                _ => "merge",
+            }
+        };
+        let actual = if verb == Verb::Copy { "copy" } else { "merge" };
+        if actual != expected {
+            return Err((
+                "822220069",
+                format!(
+                    "Stream {} needs '{expected}' not '{actual}' in this direction.",
+                    stream.name
+                ),
+            ));
+        }
+        if to_parent && verb == Verb::Copy && options.contains(&"fromparent") {
+            let child_maps = stream_branch_mappings(&stream, &parent, false);
+            let outstanding = child_maps.iter().any(|mapping| {
+                st.files.keys().any(|parent_file| {
+                    let Some(child_file) = map_path(&mapping.to, &mapping.from, parent_file) else {
+                        return false;
+                    };
+                    if st.files.get(parent_file).is_none() {
+                        return false;
+                    }
+                    match st.files.get(&child_file) {
+                        None => true,
+                        Some(_) => {
+                            let links = links(st, "", parent_file, &child_file);
+                            missing(st, &links, parent_file, Limits::default(), false)
+                                .is_some_and(|(left, _, _)| !left.is_empty())
+                        }
+                    }
+                })
+            });
+            if outstanding {
+                return Err((
+                    "822220069",
+                    format!("Stream {} cannot 'copy' over outstanding 'merge' changes.", stream.name),
+                ));
+            }
+        }
+    }
+    let mappings = stream_branch_mappings(&stream, &parent, reverse);
+    let named = file_operands(args, VALUE_FLAGS);
+    let depot = |arg: &str| match VIEW_CTX.with(|v| v.borrow().allows_local(arg, cwd)) {
+        true => Ok(depot_for(cwd, arg)),
+        false => {
+            let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+            Err(("839061543", format!("Path '{arg}' is not under client's root '{root}'.")))
+        }
+    };
+    let mut limits = Limits::default();
+    let mut targets = Vec::new();
+    let mut target_names = Vec::new();
+    for name in named {
+        let (path, asked) = split_limits(&name);
+        if asked != Limits::default() {
+            limits = asked;
+        }
+        targets.push(depot(path)?);
+        target_names.push(name);
+    }
+    Ok(Request {
+        name: String::new(),
+        limits,
+        map: mappings,
+        sources: Vec::new(),
+        targets,
+        target_names,
+        explicit_source: false,
+        from_branch: true,
+        from_stream: true,
+    })
 }
 
 /// Reads the paths of an integration command. The error is its answer.
@@ -701,8 +895,10 @@ pub(super) fn request(
             map: vec![map],
             sources,
             targets,
+            target_names: Vec::new(),
             explicit_source,
             from_branch: false,
+            from_stream: false,
         });
     };
     let Some(spec) = stored_get(&st.branches, &branch) else {
@@ -735,8 +931,10 @@ pub(super) fn request(
         map,
         sources,
         targets,
+        target_names: Vec::new(),
         explicit_source,
         from_branch: true,
+        from_stream: false,
     })
 }
 
@@ -1133,7 +1331,38 @@ pub(super) fn start(
     };
     let word = ["integrate", "merge", "copy"][verb as usize];
     let max = flag_value(&args, "-m").and_then(|max| max.parse().ok()).unwrap_or(usize::MAX);
-    let request = match request(&state.read_ok(), cwd, &args, VALUE_FLAGS) {
+    if verb != Verb::Integrate {
+        let usage_code = if verb == Verb::Copy { "805379522" } else { "805379595" };
+        let usage = format!(
+            "Usage: %'{word} [ -n ] [ -f ] [ -c change ] [ -m max ] [ -b branch ] [ -S stream [ -P parent ] ] [ -r ] [ file ... ]'%"
+        );
+        for option in ["-S", "-P"] {
+            if args.iter().any(|arg| *arg == option.as_bytes()) && flag_value(&args, option).is_none() {
+                let mut failure = Message::new();
+                failure
+                    .put("code0", "822150149")
+                    .put("fmt0", "Option: -%option% needs argument.")
+                    .put("code1", usage_code)
+                    .put("fmt1", usage.as_str())
+                    .put("option", &option[1..])
+                    .put("func", "client-Message");
+                send(stream, &failure)?;
+                send_release(stream)?;
+                return Ok(Job::default());
+            }
+        }
+        if has("-P") && !has("-S") {
+            send_message_line(stream, usage_code, &usage, &[])?;
+            send_release(stream)?;
+            return Ok(Job::default());
+        }
+    }
+    let request = if flag_value(&args, "-S").is_some() && verb != Verb::Integrate {
+        request_stream(&state.read_ok(), cwd, &args, verb)
+    } else {
+        request(&state.read_ok(), cwd, &args, VALUE_FLAGS)
+    };
+    let request = match request {
         Ok(request) => request,
         Err((code, text)) => {
             if code == "805372935" {
@@ -1145,24 +1374,73 @@ pub(super) fn start(
             return Ok(Job::default());
         }
     };
-    if let [Mapping { to, .. }] = request.map.as_slice() {
-        if !to_is_mapped(to) {
-            let to = file_operands(&args, VALUE_FLAGS).pop().unwrap_or_default();
-            let text = "%path% - must refer to client '%client%' or a depot.";
-            send_message_line(stream, "838994444", text, &[("path", &to), ("client", client)])?;
-            send_release(stream)?;
-            return Ok(Job::default());
+    if !request.from_stream {
+        if let [Mapping { to, .. }] = request.map.as_slice() {
+            if !to_is_mapped(to) {
+                let to = file_operands(&args, VALUE_FLAGS).pop().unwrap_or_default();
+                let text = "%path% - must refer to client '%client%' or a depot.";
+                send_message_line(stream, "838994444", text, &[("path", &to), ("client", client)])?;
+                send_release(stream)?;
+                return Ok(Job::default());
+            }
         }
     }
     let mut pairs = request.pairs(&state.read_ok());
     let found = pairs.len();
     pairs.retain(|(_, to)| VIEW_CTX.with(|v| v.borrow().in_view(to)));
     if pairs.is_empty() {
-        let (code, text) = match found {
-            0 => (missing_code(), "[%argc% - no|No] such file(s)."),
-            _ => ("805379477", "%argc% - its target is not in the view of this workspace."),
-        };
-        send_message_line(stream, code, text, &[("argc", &request.name)])?;
+        if request.from_stream {
+            let branch_target_in_view = request
+                .map
+                .iter()
+                .any(|mapping| !mapping.exclude && to_is_mapped(&mapping.to));
+            if request.target_names.is_empty() {
+                if found == 0 && branch_target_in_view {
+                    send_message_line(stream, missing_code(), "No such file(s).", &[])?;
+                } else {
+                    send_message_line(
+                        stream,
+                        "571545968",
+                        "[%argc% - no|No] target file(s) in both client and branch view.",
+                        &[("argc", "")],
+                    )?;
+                }
+            } else {
+                let mapped = request.targets.first().map(String::as_str).unwrap_or("");
+                let in_client = to_is_mapped(mapped);
+                let in_branch = request
+                    .map
+                    .iter()
+                    .any(|mapping| !mapping.exclude && depot_matches(&mapping.to, mapped));
+                let (code, text) = if !in_client {
+                    (
+                        "571546077",
+                        "[%argc% - file(s)|File(s)] not in client view.",
+                    )
+                } else if !in_branch {
+                    (
+                        "571546079",
+                        "[%argc% - no|No] target file(s) in branch view.",
+                    )
+                } else {
+                    send_message_line(stream, missing_code(), "No such file(s).", &[])?;
+                    send_release(stream)?;
+                    return Ok(Job::default());
+                };
+                let argc = if verb == Verb::Copy {
+                    ""
+                } else {
+                    request.target_names.first().map(String::as_str).unwrap_or("")
+                };
+                send_message_line(stream, code, text, &[("argc", argc)])?;
+            }
+        } else {
+            let (code, text) = match found {
+                0 => (missing_code(), "[%argc% - no|No] such file(s)."),
+                _ => ("805379477", "%argc% - its target is not in the view of this workspace."),
+            };
+            send_message_line(stream, code, text, &[("argc", &request.name)])?;
+        }
         send_release(stream)?;
         return Ok(Job::default());
     }
@@ -1546,6 +1824,11 @@ pub(super) fn integrated(
 ) -> std::io::Result<()> {
     let args = msg.args();
     let named = file_operands(&args, &["-b", "-s"]);
+    for name in &named {
+        if let Some(refusal) = pick::refuses_operand(&state.read_ok(), cwd, name) {
+            return pick::refuse(stream, &refusal);
+        }
+    }
     let st = state.read_ok();
     let pairs = match flag_value(&args, "-b").map(|_| request(&st, cwd, &args, VALUE_FLAGS)) {
         Some(Err((code, text))) => {
@@ -1659,8 +1942,10 @@ impl Request {
             map: vec![map],
             sources: vec![],
             targets: vec![],
+            target_names: Vec::new(),
             explicit_source: false,
             from_branch: true,
+            from_stream: false,
         }
     }
 
@@ -1759,6 +2044,128 @@ mod tests {
 
     fn took(how: &str, start: u32, end: u32, file: &str) -> Credit {
         Credit { how: how.into(), file: file.into(), file_start: start, file_end: end, ..Default::default() }
+    }
+
+    #[test]
+    fn stream_copy_and_merge_directions_and_mappings_match_reference() {
+        let stream = |name: &str, kind: &str, parent: &str, options: &str| StreamRecord {
+            name: name.into(),
+            kind: kind.into(),
+            parent: parent.into(),
+            options: options.into(),
+            paths: "share ...".into(),
+            parent_view: "inherit".into(),
+            ..Default::default()
+        };
+        let mut st = default_state();
+        st.streams.insert(
+            "//streams/main".into(),
+            stream("//streams/main", "mainline", "none", "allsubmit unlocked notoparent nofromparent mergedown"),
+        );
+        st.streams.insert(
+            "//streams/dev".into(),
+            stream("//streams/dev", "development", "//streams/main", "allsubmit unlocked toparent fromparent mergedown"),
+        );
+        st.streams.insert(
+            "//streams/blocked".into(),
+            stream("//streams/blocked", "development", "//streams/main", "allsubmit unlocked notoparent nofromparent mergedown"),
+        );
+        st.streams.insert(
+            "//streams/rel".into(),
+            stream("//streams/rel", "release", "//streams/main", "allsubmit unlocked toparent fromparent mergedown"),
+        );
+        st.files.insert("//streams/main/s.txt".into(), file(&["add 1"]));
+        let message = |st: &State, verb: Verb, items: &[&str]| {
+            let owned: Vec<Vec<u8>> = items.iter().map(|item| item.as_bytes().to_vec()).collect();
+            let args: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            match request_stream(st, "/ws", &args, verb) {
+                Ok(request) => format!("ok {} {}", request.map[0].from, request.map[0].to),
+                Err((_, text)) => text,
+            }
+        };
+        let targeted: [&[u8]; 4] = [
+            b"-S".as_slice(),
+            b"//streams/dev".as_slice(),
+            b"-r".as_slice(),
+            b"//streams/dev/d.txt#1".as_slice(),
+        ];
+        let limited = request_stream(&st, "/ws", &targeted, Verb::Merge).expect("limited request");
+        assert_eq!(limited.limits, split_limits("x#1").1);
+        assert_eq!(limited.targets, ["//streams/dev/d.txt"]);
+        assert_eq!(limited.target_names, ["//streams/dev/d.txt#1"]);
+        let targeted: [&[u8]; 4] = [
+            b"-S".as_slice(),
+            b"//streams/dev".as_slice(),
+            b"-r".as_slice(),
+            b"//streams/dev/d.txt@13".as_slice(),
+        ];
+        let limited = request_stream(&st, "/ws", &targeted, Verb::Merge).expect("change-limited request");
+        assert_eq!(limited.limits, split_limits("x@13").1);
+        assert_eq!(limited.targets, ["//streams/dev/d.txt"]);
+        assert_eq!(limited.target_names, ["//streams/dev/d.txt@13"]);
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev"]),
+            "Stream //streams/dev cannot 'copy' over outstanding 'merge' changes."
+        );
+        // A child that already has every parent revision is not an
+        // outstanding merge; a parent file without a child copy still is.
+        st.files.insert("//streams/dev/s.txt".into(), file(&["branch 1"]));
+        record(&mut st, "//streams/dev/s.txt", 1, took("branch", 1, 1, "//streams/main/s.txt"));
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev"]),
+            "ok //streams/dev/... //streams/main/..."
+        );
+        st.files.insert("//streams/main/t.txt".into(), file(&["add 1"]));
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev"]),
+            "Stream //streams/dev cannot 'copy' over outstanding 'merge' changes."
+        );
+        st.files.remove("//streams/main/t.txt");
+        assert_eq!(
+            message(&st, Verb::Merge, &["-S", "//streams/dev"]),
+            "Stream //streams/dev needs 'copy' not 'merge' in this direction."
+        );
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev", "-r"]),
+            "Stream //streams/dev needs 'merge' not 'copy' in this direction."
+        );
+        assert_eq!(
+            message(&st, Verb::Merge, &["-S", "//streams/dev", "-r"]),
+            "ok //streams/main/... //streams/dev/..."
+        );
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/blocked"]),
+            "Stream //streams/blocked not configured to 'copy' or 'merge' changes in this direction."
+        );
+        assert_eq!(
+            message(&st, Verb::Merge, &["-S", "//streams/main"]),
+            "Stream '//streams/main' has no parent, therefore (command not allowed)."
+        );
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/none"]),
+            "Stream '//streams/none' unknown - use 'stream' command to create it."
+        );
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev", "-P", "//streams/none"]),
+            "Stream '//streams/none' unknown - use 'stream' command to create it."
+        );
+        assert_eq!(
+            message(&st, Verb::Merge, &["-S", "//streams/rel"]),
+            "ok //streams/rel/... //streams/main/..."
+        );
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/rel", "-r"]),
+            "ok //streams/main/... //streams/rel/..."
+        );
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/rel"]),
+            "Stream //streams/rel needs 'merge' not 'copy' in this direction."
+        );
+        st.files.remove("//streams/main/s.txt");
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev"]),
+            "ok //streams/dev/... //streams/main/..."
+        );
     }
 
     #[test]

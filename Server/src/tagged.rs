@@ -73,6 +73,14 @@ const RULES: &[(&str, &str)] = &[
     ),
     ("335550683", "depotFile clientFile=localPath rev=depotRev type=+type"),
     ("369105118", "status=@word depotFile rev=depotRev type depotFile2 rev2=depotRev2 type2"),
+    (
+        "301996253",
+        "status=+status depotFile2=depotFile rev2=depotRev type2=+type2",
+    ),
+    (
+        "301996252",
+        "status=+status depotFile rev=depotRev type=+type",
+    ),
     ("318773544", "depotFile clientFile=@local:depotFile workRev action type=+type"),
     ("335551148", "depotFile clientFile=@local:depotFile localFile=localfile workRev action type=+type"),
     (
