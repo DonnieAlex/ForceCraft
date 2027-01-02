@@ -5,7 +5,7 @@ use crate::integrate::{self, Request, Verb};
 use crate::path_input::{self, PathEvent, PathInput};
 use crate::preview::text_of;
 use crate::query::{self, Kind, Listing, Row};
-use crate::shell::{button, labelled};
+use crate::shell::{button, labelled, Connection};
 use crate::streams;
 use crate::{Browser, BORDER, PANEL};
 use forcecraft_client::net::CANCELLED;
@@ -51,6 +51,15 @@ impl PartialEq for Target {
 }
 
 impl Eq for Target {}
+
+/// What the running worker is doing, so a field edit only cancels the matching
+/// integration instead of unrelated loads or refreshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunningKind {
+    Other,
+    Branch,
+    Stream,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Task {
@@ -322,9 +331,19 @@ impl Browser {
         self.start(Task::Integrate(request, trial), cx);
     }
 
+    pub fn integration_pending(&self) -> bool {
+        self.from.is_some()
+            || matches!(
+                &self.ask,
+                Some(Ask::Integrate(_)) | Some(Ask::Folder(_, Task::Integrate(_, _)))
+            )
+    }
+
     pub fn stop_integration(&mut self, cx: &mut Context<Self>) {
         let said = match &self.ask {
-            Some(Ask::Integrate(request)) => request.stop_message(),
+            Some(Ask::Integrate(request)) | Some(Ask::Folder(_, Task::Integrate(request, _))) => {
+                request.stop_message()
+            }
             _ => "Not integrated",
         };
         self.from = None;
@@ -345,22 +364,25 @@ impl Browser {
         if matches!(event, PathEvent::PasteRefused) {
             return self.refuse(path_input::paste_refused(), cx);
         }
-        if let Some(token) = &self.running {
-            token.cancel();
+        let message = "Branch spec changed. Press Integrate branch to look again";
+        if self.running.is_some() && self.running_kind == RunningKind::Branch {
+            if let Some(token) = &self.running {
+                token.cancel();
+            }
             self.stale = Some("Branch spec changed");
-        } else if matches!(self.ask, Some(Ask::Integrate(ref r)) if r.is_branch()) {
+            return;
+        }
+        let pending = match &self.ask {
+            Some(Ask::Integrate(request)) | Some(Ask::Folder(_, Task::Integrate(request, _))) => {
+                request.is_branch()
+            }
+            _ => false,
+        };
+        if pending {
             self.ask = None;
             self.preview = None;
-            self.say(
-                "Branch spec changed. Press Integrate branch to look again",
-                cx,
-            );
-        } else {
-            self.say(
-                "Branch spec changed. Press Integrate branch to look again",
-                cx,
-            );
         }
+        self.say(message, cx);
     }
 
     pub(crate) fn parent_event(
@@ -375,22 +397,25 @@ impl Browser {
         if matches!(event, PathEvent::PasteRefused) {
             return self.refuse(path_input::paste_refused(), cx);
         }
-        if let Some(token) = &self.running {
-            token.cancel();
+        let message = "Parent stream changed. Press copy or merge to look again";
+        if self.running.is_some() && self.running_kind == RunningKind::Stream {
+            if let Some(token) = &self.running {
+                token.cancel();
+            }
             self.stale = Some("Parent stream changed");
-        } else if matches!(self.ask, Some(Ask::Integrate(ref r)) if r.is_stream()) {
+            return;
+        }
+        let pending = match &self.ask {
+            Some(Ask::Integrate(request)) | Some(Ask::Folder(_, Task::Integrate(request, _))) => {
+                request.is_stream()
+            }
+            _ => false,
+        };
+        if pending {
             self.ask = None;
             self.preview = None;
-            self.say(
-                "Parent stream changed. Press copy or merge to look again",
-                cx,
-            );
-        } else {
-            self.say(
-                "Parent stream changed. Press copy or merge to look again",
-                cx,
-            );
         }
+        self.say(message, cx);
     }
 
     /// Starts a branch integration from the branch field, or confirms its plan.
@@ -982,6 +1007,11 @@ impl Browser {
             Task::Submit(_) => ("Submitting…", true),
         };
         let (cancel, proxy) = (self.occupy(status, cx), self.proxy.clone());
+        self.running_kind = match &task {
+            Task::Integrate(request, _) if request.is_branch() => RunningKind::Branch,
+            Task::Integrate(request, _) if request.is_stream() => RunningKind::Stream,
+            _ => RunningKind::Other,
+        };
         self.acting = true;
         self.moving = None;
         let (doing, listed) = (task.clone(), self.listed.clone());
@@ -1103,7 +1133,13 @@ impl Browser {
                 this.acting = false;
                 this.ask = None;
                 // The connection may have been edited; its rows are gone then.
-                let same = this.fields.read(cx) == shown;
+                let target_same = match &task {
+                    Task::StreamSave { cfg, .. } | Task::StreamDelete { cfg, .. } => {
+                        Connection::of(&cfg.0) == this.fields.read(cx)
+                    }
+                    _ => true,
+                };
+                let same = this.fields.read(cx) == shown && target_same;
                 match this.settle(result, cx) {
                     Some(Step::Folder(root)) if same => {
                         let question = format!(
@@ -1147,6 +1183,17 @@ impl Browser {
                                 this.from = None;
                             }
                             this.relist(listing, cx);
+                        }
+                        if matches!(
+                            task,
+                            Task::StreamSave { .. } | Task::StreamDelete { .. }
+                        ) && !target_same
+                        {
+                            return this.refuse(
+                                "Connection changed while this stream was open. Close it and open it again"
+                                    .into(),
+                                cx,
+                            );
                         }
                         let submit = matches!(task, Task::Submit(_));
                         match said {
@@ -1395,20 +1442,24 @@ fn target_buttons(browser: &Browser, cx: &mut Context<Browser>) -> Div {
 }
 
 fn allow_integration_folder(browser: &Browser, cx: &mut Context<Browser>) -> Option<Div> {
-    let Some(Ask::Folder(_, task)) = &browser.ask else {
+    let Some(Ask::Folder(_, Task::Integrate(request, _))) = &browser.ask else {
         return None;
     };
-    if !matches!(task, Task::Integrate(..)) {
-        return None;
-    }
-    let allow = button("act", "Allow this folder", browser.running.is_none()).on_click(
-        cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+    let idle = browser.running.is_none();
+    let allow = button("act", "Allow this folder", idle).on_click(cx.listener(
+        |this, event: &gpui::ClickEvent, _, cx| {
             if event.click_count() < 2 {
                 this.press(cx);
             }
-        }),
-    );
-    Some(div().flex().items_end().gap_3().child(allow))
+        },
+    ));
+    let mut row = div().flex().items_end().gap_3().child(allow);
+    if browser.from.is_none() {
+        let stop = button("integrate-stop", request.stop_label(), idle)
+            .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx)));
+        row = row.child(stop);
+    }
+    Some(row)
 }
 
 fn pending_integration(browser: &Browser, cx: &mut Context<Browser>) -> Option<Div> {
@@ -1797,15 +1848,32 @@ pub fn bar(browser: &Browser, cx: &mut Context<Browser>) -> Div {
             }
         }),
     );
+    let folder_stop = match &browser.ask {
+        Some(Ask::Folder(_, Task::Integrate(request, _))) if browser.from.is_none() => {
+            Some(request.stop_label())
+        }
+        _ => None,
+    };
     let buttons = match browser.from.is_some() {
         true => buttons.child(target_buttons(browser, cx)),
         // An open text needs the room more.
-        false => buttons.when(browser.listed.is_some() && browser.preview.is_none(), |s| {
-            s.child(from)
-                .child(from_all)
-                .child(label_file)
-                .child(label_all)
-        }),
+        false => buttons
+            .when(folder_stop.is_some(), |s| {
+                s.child(
+                    button(
+                        "integrate-stop",
+                        folder_stop.unwrap_or("Do not integrate"),
+                        idle,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_integration(cx))),
+                )
+            })
+            .when(browser.listed.is_some() && browser.preview.is_none(), |s| {
+                s.child(from)
+                    .child(from_all)
+                    .child(label_file)
+                    .child(label_all)
+            }),
     };
     let branch_controls = (browser.from.is_none()
         && browser.listed.is_some()

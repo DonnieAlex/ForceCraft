@@ -5,7 +5,7 @@
 //! meanwhile, and sends the changed form back.
 
 use crate::path_input::{self, PathEvent, PathInput};
-use crate::shell::{button, labelled};
+use crate::shell::{button, labelled, Connection};
 use crate::{Browser, BORDER, MUTED, PANEL};
 use forcecraft_client::net::{CancelToken, ProxyConfig};
 use forcecraft_client::query::display;
@@ -15,6 +15,29 @@ use gpui::{div, prelude::*, rgb, App, Context, Div, Entity, Role, Stateful, Wind
 use std::ops::Range;
 
 const MAX_FORM: usize = 64 * 1024;
+
+/// A depot stream path that cannot be read as an option by the server.
+pub(crate) fn valid_stream_path(name: &str) -> bool {
+    name.starts_with("//")
+        && name.len() > 2
+        && name.trim() == name
+        && !name.contains(char::is_whitespace)
+        && !name.contains(char::is_control)
+}
+
+pub(crate) fn check_stream_path(name: &str) -> Result<(), String> {
+    match valid_stream_path(name) {
+        true => Ok(()),
+        false => Err("Stream: enter a depot path such as //streams/dev".into()),
+    }
+}
+
+fn check_parent_path(parent: &str) -> Result<(), String> {
+    match valid_stream_path(parent) {
+        true => Ok(()),
+        false => Err("Parent stream: enter a depot path such as //st/main".into()),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -148,13 +171,7 @@ impl Spec {
         if original.exists && self.stream != original.stream {
             return Err("Stream path cannot be changed here; use fcc stream".into());
         }
-        if !self.stream.starts_with("//")
-            || self.stream.len() <= 2
-            || self.stream.contains(char::is_whitespace)
-            || self.stream.contains(char::is_control)
-        {
-            return Err("Stream: enter a depot path such as //streams/dev".into());
-        }
+        check_stream_path(&self.stream)?;
         for (label, text) in [
             ("Name", self.name.as_str()),
             ("Parent", self.parent.as_str()),
@@ -301,6 +318,7 @@ pub fn read(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Spec, String> {
+    check_stream_path(name)?;
     form(cfg, &["-o", name], cancel, proxy)
 }
 
@@ -310,6 +328,7 @@ pub fn template_mainline(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Spec, String> {
+    check_stream_path(name)?;
     form(cfg, &["-o", "-t", "mainline", name], cancel, proxy)
 }
 
@@ -320,6 +339,8 @@ pub fn template_child(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<Spec, String> {
+    check_parent_path(parent)?;
+    check_stream_path(name)?;
     form(
         cfg,
         &["-o", "-t", "development", "-P", parent, name],
@@ -350,6 +371,14 @@ pub fn save(
                 original.stream
             ));
         }
+    } else {
+        let now = read(cfg, &updated.stream, cancel, proxy)?;
+        if now.exists {
+            return Err(format!(
+                "Stream {} already exists; nothing saved. Select it and press Edit stream",
+                updated.stream
+            ));
+        }
     }
     let mut cfg = cfg.clone();
     cfg.input_spec = Some(updated.render());
@@ -364,14 +393,8 @@ pub fn delete(
     cancel: &CancelToken,
     proxy: Option<&ProxyConfig>,
 ) -> Result<String, String> {
-    if !name.starts_with("//")
-        || name.len() <= 2
-        || name.trim() != name
-        || name.contains(char::is_control)
-        || name.contains(char::is_whitespace)
-    {
-        return Err("Stream: this path cannot be deleted safely; use fcc".into());
-    }
+    check_stream_path(name)
+        .map_err(|_| "Stream: this path cannot be deleted safely; use fcc".to_string())?;
     let (_, said) = run(cfg, &["-d", name], true, cancel, proxy)?;
     Ok(said.unwrap_or_else(|| format!("Stream {name} deleted.")))
 }
@@ -534,6 +557,9 @@ impl Browser {
                 cx,
             );
         }
+        if let Err(reason) = check_stream_path(&name) {
+            return self.refuse(reason, cx);
+        }
         let parent = child.then(|| {
             self.listing
                 .rows
@@ -546,6 +572,11 @@ impl Browser {
             (true, _) => return self.refuse("Choose the parent stream first".into(), cx),
             (false, _) => None,
         };
+        if let Some(parent) = &parent {
+            if let Err(reason) = check_stream_path(parent) {
+                return self.refuse(reason, cx);
+            }
+        }
         let (cancel, proxy) = (
             self.occupy("Reading the stream form…", cx),
             self.proxy.clone(),
@@ -563,6 +594,15 @@ impl Browser {
                 let Some((cfg, spec)) = this.settle(result, cx) else {
                     return;
                 };
+                if spec.exists {
+                    return this.refuse(
+                        format!(
+                            "Stream {} exists; select it and press Edit stream",
+                            spec.stream
+                        ),
+                        cx,
+                    );
+                }
                 match Editor::new(cfg, spec, false, cx) {
                     Ok(editor) => {
                         let focus = editor.stream.read(cx).focus().clone();
@@ -622,9 +662,32 @@ impl Browser {
         cx.notify();
     }
 
+    fn refuse_stream_target(&mut self, what: &str, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.stream_editor {
+            editor.armed = None;
+        }
+        self.refuse(
+            format!(
+                "Connection changed while this stream was open. {what}; close it and open it again"
+            ),
+            cx,
+        );
+    }
+
+    fn stream_target_changed(&self, cfg: &Config, cx: &App) -> bool {
+        Connection::of(cfg) != self.fields.read(cx)
+    }
+
     pub fn save_stream_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
+        }
+        let Some(editor) = &self.stream_editor else {
+            return;
+        };
+        let target = editor.cfg.clone();
+        if self.stream_target_changed(&target, cx) {
+            return self.refuse_stream_target("Nothing saved", cx);
         }
         let Some(editor) = &mut self.stream_editor else {
             return;
@@ -662,8 +725,16 @@ impl Browser {
         let Some(editor) = &self.stream_editor else {
             return;
         };
+        let target = editor.cfg.clone();
+        if self.stream_target_changed(&target, cx) {
+            return self.refuse_stream_target("Nothing deleted", cx);
+        }
         let (cfg, name) = (editor.cfg.clone(), editor.stream_changed(cx));
-        let question = format!("Delete stream {name} from the server? Press Confirm delete");
+        let conn = Connection::of(&cfg);
+        let question = format!(
+            "Delete stream {name} from {} on {}? Press Confirm delete",
+            conn.user, conn.server
+        );
         if self.confirmed_stream(Armed::Delete, question, cx) {
             if let Some(editor) = &mut self.stream_editor {
                 editor.armed = None;
@@ -716,7 +787,14 @@ pub fn render(editor: &Editor, busy: bool, cx: &mut Context<Browser>) -> Statefu
             .child(text.to_string())
     };
     let verb = if editor.exists { "Edit" } else { "New" };
-    let title = format!("{verb} stream {}", editor.original.stream);
+    let shown = editor.stream_changed(cx);
+    let shown = if shown.is_empty() {
+        editor.original.stream.clone()
+    } else {
+        shown
+    };
+    let conn = Connection::of(&editor.cfg);
+    let title = format!("{verb} stream {shown} of {} on {}", conn.user, conn.server);
     let (deleting, closing) = (
         editor.armed == Some(Armed::Delete),
         editor.armed == Some(Armed::Close),
@@ -795,4 +873,44 @@ pub fn render(editor: &Editor, busy: bool, cx: &mut Context<Browser>) -> Statefu
         .min_h_0()
         .child(form)
         .child(actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::tests::test_config;
+
+    #[test]
+    fn stream_paths_are_validated_before_any_request() {
+        for good in ["//st/dev", "//streams/main"] {
+            assert!(valid_stream_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-d",
+            "-t",
+            "//",
+            "//st/dev extra",
+            "//st/dev\n",
+            "//st/dev\t",
+            " //st/dev",
+            "//st/dev ",
+            "st/dev",
+        ] {
+            assert!(!valid_stream_path(bad), "{bad:?}");
+            assert!(check_stream_path(bad).is_err(), "{bad:?}");
+        }
+        let cfg = test_config(1);
+        let cancel = CancelToken::new();
+        assert!(template_mainline(&cfg, "-d", &cancel, None).is_err());
+        assert!(template_child(&cfg, "//st/main", "-d", &cancel, None).is_err());
+        assert!(read(&cfg, "-d", &cancel, None).is_err());
+        assert!(delete(&cfg, "-d", &cancel, None).is_err());
+        let parent = template_child(&cfg, "-d", "//st/new", &cancel, None).unwrap_err();
+        assert!(parent.contains("Parent stream"), "{parent}");
+        let child = template_child(&cfg, "//st/main", "-d", &cancel, None).unwrap_err();
+        assert!(child.contains("Stream:"), "{child}");
+        let delete = delete(&cfg, "//st/dev extra", &cancel, None).unwrap_err();
+        assert!(delete.contains("cannot be deleted safely"), "{delete}");
+    }
 }
