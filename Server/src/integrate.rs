@@ -656,6 +656,8 @@ pub(super) struct Request {
     /// Only these sources and targets, when there are any.
     sources: Vec<String>,
     targets: Vec<String>,
+    /// Target operands as typed, for diagnostics that name the operand.
+    target_names: Vec<String>,
     /// Whether the command named an exact source rather than expanding a
     /// wildcard or a branch view.
     explicit_source: bool,
@@ -809,7 +811,8 @@ fn request_stream(
                         None => true,
                         Some(_) => {
                             let links = links(st, "", parent_file, &child_file);
-                            missing(st, &links, parent_file, Limits::default(), false).is_some()
+                            missing(st, &links, parent_file, Limits::default(), false)
+                                .is_some_and(|(left, _, _)| !left.is_empty())
                         }
                     }
                 })
@@ -824,19 +827,31 @@ fn request_stream(
     }
     let mappings = stream_branch_mappings(&stream, &parent, reverse);
     let named = file_operands(args, VALUE_FLAGS);
-    let targets: Vec<String> = named
-        .iter()
-        .map(|name| {
-            let (path, _) = split_limits(name);
-            depot_for(cwd, path)
-        })
-        .collect();
+    let depot = |arg: &str| match VIEW_CTX.with(|v| v.borrow().allows_local(arg, cwd)) {
+        true => Ok(depot_for(cwd, arg)),
+        false => {
+            let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+            Err(("839061543", format!("Path '{arg}' is not under client's root '{root}'.")))
+        }
+    };
+    let mut limits = Limits::default();
+    let mut targets = Vec::new();
+    let mut target_names = Vec::new();
+    for name in named {
+        let (path, asked) = split_limits(&name);
+        if asked != Limits::default() {
+            limits = asked;
+        }
+        targets.push(depot(path)?);
+        target_names.push(name);
+    }
     Ok(Request {
         name: String::new(),
-        limits: Limits::default(),
+        limits,
         map: mappings,
         sources: Vec::new(),
         targets,
+        target_names,
         explicit_source: false,
         from_branch: true,
         from_stream: true,
@@ -880,6 +895,7 @@ pub(super) fn request(
             map: vec![map],
             sources,
             targets,
+            target_names: Vec::new(),
             explicit_source,
             from_branch: false,
             from_stream: false,
@@ -915,6 +931,7 @@ pub(super) fn request(
         map,
         sources,
         targets,
+        target_names: Vec::new(),
         explicit_source,
         from_branch: true,
         from_stream: false,
@@ -1315,16 +1332,24 @@ pub(super) fn start(
     let word = ["integrate", "merge", "copy"][verb as usize];
     let max = flag_value(&args, "-m").and_then(|max| max.parse().ok()).unwrap_or(usize::MAX);
     if verb != Verb::Integrate {
+        let (usage_code, usage) = if verb == Verb::Copy {
+            (
+                "805379522",
+                "Usage: %'copy [ -c changelist# -f -F -K -m max -n -q -r -s from -v ] [ -b branch to... | [-As | -Af] -S stream [ -P parent ] [ file... ] | from to ]'%",
+            )
+        } else {
+            (
+                "805379595",
+                "Usage: %'merge [ -c changelist# -F -K -m max -n -Ob -q -r -s from -v ] [ -b branch to... | [-As | -Af] -S stream [ -P parent | --from parent ] [ file... ] | from to ]'%",
+            )
+        };
         for option in ["-S", "-P"] {
             if args.iter().any(|arg| *arg == option.as_bytes()) && flag_value(&args, option).is_none() {
-                let usage = format!(
-                    "Usage: %'{word} [ -n ] [ -f ] [ -c change ] [ -m max ] [ -b branch ] [ -S stream [ -P parent ] ] [ -r ] [ file ... ]'%"
-                );
                 let mut failure = Message::new();
                 failure
                     .put("code0", "822150149")
                     .put("fmt0", "Option: -%option% needs argument.")
-                    .put("code1", "805379522")
+                    .put("code1", usage_code)
                     .put("fmt1", usage)
                     .put("option", &option[1..])
                     .put("func", "client-Message");
@@ -1332,6 +1357,11 @@ pub(super) fn start(
                 send_release(stream)?;
                 return Ok(Job::default());
             }
+        }
+        if has("-P") && !has("-S") {
+            send_message_line(stream, usage_code, usage, &[])?;
+            send_release(stream)?;
+            return Ok(Job::default());
         }
     }
     let request = if flag_value(&args, "-S").is_some() && verb != Verb::Integrate {
@@ -1367,12 +1397,50 @@ pub(super) fn start(
     pairs.retain(|(_, to)| VIEW_CTX.with(|v| v.borrow().in_view(to)));
     if pairs.is_empty() {
         if request.from_stream {
-            let text = if found == 0 {
-                "No such file(s)."
+            let branch_target_in_view = request
+                .map
+                .iter()
+                .any(|mapping| !mapping.exclude && to_is_mapped(&mapping.to));
+            if request.target_names.is_empty() {
+                if found == 0 && branch_target_in_view {
+                    send_message_line(stream, missing_code(), "No such file(s).", &[])?;
+                } else {
+                    send_message_line(
+                        stream,
+                        "571545968",
+                        "[%argc% - no|No] target file(s) in both client and branch view.",
+                        &[("argc", "")],
+                    )?;
+                }
             } else {
-                "No target file(s) in both client and branch view."
-            };
-            send_message_line(stream, missing_code(), text, &[])?;
+                let mapped = request.targets.first().map(String::as_str).unwrap_or("");
+                let in_client = to_is_mapped(mapped);
+                let in_branch = request
+                    .map
+                    .iter()
+                    .any(|mapping| !mapping.exclude && depot_matches(&mapping.to, mapped));
+                let (code, text) = if !in_client {
+                    (
+                        "571546077",
+                        "[%argc% - file(s)|File(s)] not in client view.",
+                    )
+                } else if !in_branch {
+                    (
+                        "571546079",
+                        "[%argc% - no|No] target file(s) in branch view.",
+                    )
+                } else {
+                    send_message_line(stream, missing_code(), "No such file(s).", &[])?;
+                    send_release(stream)?;
+                    return Ok(Job::default());
+                };
+                let argc = if verb == Verb::Copy {
+                    ""
+                } else {
+                    request.target_names.first().map(String::as_str).unwrap_or("")
+                };
+                send_message_line(stream, code, text, &[("argc", argc)])?;
+            }
         } else {
             let (code, text) = match found {
                 0 => (missing_code(), "[%argc% - no|No] such file(s)."),
@@ -1764,7 +1832,7 @@ pub(super) fn integrated(
     let args = msg.args();
     let named = file_operands(&args, &["-b", "-s"]);
     for name in &named {
-        if let Some(refusal) = pick::refuses_revision_spec(&state.read_ok(), cwd, name) {
+        if let Some(refusal) = pick::refuses_operand(&state.read_ok(), cwd, name) {
             return pick::refuse(stream, &refusal);
         }
     }
@@ -1881,6 +1949,7 @@ impl Request {
             map: vec![map],
             sources: vec![],
             targets: vec![],
+            target_names: Vec::new(),
             explicit_source: false,
             from_branch: true,
             from_stream: false,
@@ -2021,10 +2090,44 @@ mod tests {
                 Err((_, text)) => text,
             }
         };
+        let targeted: [&[u8]; 4] = [
+            b"-S".as_slice(),
+            b"//streams/dev".as_slice(),
+            b"-r".as_slice(),
+            b"//streams/dev/d.txt#1".as_slice(),
+        ];
+        let limited = request_stream(&st, "/ws", &targeted, Verb::Merge).expect("limited request");
+        assert_eq!(limited.limits, split_limits("x#1").1);
+        assert_eq!(limited.targets, ["//streams/dev/d.txt"]);
+        assert_eq!(limited.target_names, ["//streams/dev/d.txt#1"]);
+        let targeted: [&[u8]; 4] = [
+            b"-S".as_slice(),
+            b"//streams/dev".as_slice(),
+            b"-r".as_slice(),
+            b"//streams/dev/d.txt@13".as_slice(),
+        ];
+        let limited = request_stream(&st, "/ws", &targeted, Verb::Merge).expect("change-limited request");
+        assert_eq!(limited.limits, split_limits("x@13").1);
+        assert_eq!(limited.targets, ["//streams/dev/d.txt"]);
+        assert_eq!(limited.target_names, ["//streams/dev/d.txt@13"]);
         assert_eq!(
             message(&st, Verb::Copy, &["-S", "//streams/dev"]),
             "Stream //streams/dev cannot 'copy' over outstanding 'merge' changes."
         );
+        // A child that already has every parent revision is not an
+        // outstanding merge; a parent file without a child copy still is.
+        st.files.insert("//streams/dev/s.txt".into(), file(&["branch 1"]));
+        record(&mut st, "//streams/dev/s.txt", 1, took("branch", 1, 1, "//streams/main/s.txt"));
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev"]),
+            "ok //streams/dev/... //streams/main/..."
+        );
+        st.files.insert("//streams/main/t.txt".into(), file(&["add 1"]));
+        assert_eq!(
+            message(&st, Verb::Copy, &["-S", "//streams/dev"]),
+            "Stream //streams/dev cannot 'copy' over outstanding 'merge' changes."
+        );
+        st.files.remove("//streams/main/t.txt");
         assert_eq!(
             message(&st, Verb::Merge, &["-S", "//streams/dev"]),
             "Stream //streams/dev needs 'copy' not 'merge' in this direction."

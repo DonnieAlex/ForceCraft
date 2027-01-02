@@ -1079,10 +1079,12 @@ struct ShelvedSpec {
 /// Interpret a submitted stream specification. The field names and order stay
 /// compatible; the sentences around them are ForceCraft's own.
 fn stream_record_from_spec(spec: &str, user: &str, client: &str) -> StreamRecord {
+    let now = unix_now();
     StreamRecord {
         name: spec_field(spec, "Stream").unwrap_or_default(),
         owner: spec_field(spec, "Owner").unwrap_or_else(|| user.to_string()),
-        time: unix_now(),
+        time: now,
+        access: now,
         description: spec_field(spec, "Description").unwrap_or_default(),
         kind: spec_field(spec, "Type").unwrap_or_else(|| "development".to_string()),
         parent: spec_field(spec, "Parent").unwrap_or_else(|| "none".to_string()),
@@ -1401,6 +1403,9 @@ struct ViewCtx {
     root: String,
     rules: Vec<ViewRule>,
     excludes: Vec<String>,
+    /// Depot paths created by escaping local names, whose workspace spelling
+    /// decodes the four percent escapes. Legacy raw paths stay untouched.
+    escaped_paths: HashSet<String>,
 }
 
 thread_local! {
@@ -2668,29 +2673,61 @@ impl ViewCtx {
         map_pattern(&rule.depot, &rule.client, depot)
     }
 
-    fn depot_to_local(&self, depot: &str) -> Option<String> {
+    fn depot_to_local_with(&self, depot: &str, decode: bool) -> Option<String> {
         let rule = self.matching_rule(depot)?;
         let cp = map_pattern(&rule.depot, &rule.client, depot)?;
         let prefix = format!("//{}/", self.client);
         if let Some(rest) = cp.strip_prefix(&prefix) {
-            return Some(format!("{}/{}", self.root, depot_names::decode(rest)));
+            let rest = if decode { depot_names::decode(rest) } else { rest.to_string() };
+            return Some(format!("{}/{}", self.root, rest));
         }
         if cp == format!("//{}", self.client) {
             return Some(self.root.clone());
         }
         None
     }
+
+    fn depot_to_local(&self, depot: &str) -> Option<String> {
+        self.depot_to_local_with(depot, self.escaped_paths.contains(depot))
+    }
+
+    /// The workspace spelling this depot path would have if it were escaped.
+    fn depot_to_local_escaped(&self, depot: &str) -> Option<String> {
+        self.depot_to_local_with(depot, true)
+    }
+}
+
+fn depot_is_escaped(depot: &str) -> bool {
+    VIEW_CTX.with(|view| view.borrow().escaped_paths.contains(depot))
+}
+
+fn decoded_rel(depot: &str, rel: &str) -> String {
+    if depot_is_escaped(depot) {
+        depot_names::decode(rel)
+    } else {
+        rel.to_string()
+    }
 }
 
 /// Rebuild the per-connection view context from the client and stream specs.
 fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
     if client.is_empty() {
-        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        let escaped_paths = state.read_ok().escaped_paths.clone();
+        VIEW_CTX.with(|v| {
+            *v.borrow_mut() = ViewCtx {
+                escaped_paths,
+                ..Default::default()
+            }
+        });
         return;
     }
-    let (spec, streams) = {
+    let (spec, streams, escaped_paths) = {
         let st = state.read_ok();
-        (stored_get(&st.clients, client).cloned(), st.streams.clone())
+        (
+            stored_get(&st.clients, client).cloned(),
+            st.streams.clone(),
+            st.escaped_paths.clone(),
+        )
     };
     let root = spec
         .as_ref()
@@ -2737,6 +2774,7 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
             root,
             rules,
             excludes,
+            escaped_paths,
         }
     });
 }
@@ -2832,6 +2870,8 @@ struct StreamRecord {
     owner: String,
     #[serde(default)]
     time: i64,
+    #[serde(default)]
+    access: i64,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -3399,6 +3439,10 @@ struct State {
     clients: DirtyMap<String, String>,
     #[serde(default)]
     files: DirtyMap<String, FileRecord>,
+    /// Depot paths whose local names were escaped by this server. Absent in
+    /// older snapshots so their raw percent-looking names stay raw.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    escaped_paths: HashSet<String>,
     /// False when the flag-on load deferred the file/revision map to the store.
     /// A fallback query materializes it from `metadata.db` exactly once. Never
     /// serialized, so snapshots and the meta row keep their existing shape.
@@ -7145,6 +7189,7 @@ fn default_state() -> State {
     State {
         clients: DirtyMap::new(),
         files: DirtyMap::new(),
+        escaped_paths: HashSet::new(),
         files_loaded: true,
         changes: DirtyMap::new(),
         opened: DirtyMap::new(),
@@ -10236,10 +10281,12 @@ fn resolve_stream_parent_name(
 }
 
 fn new_mainline_record(depot: &str, depth: usize, user: &str) -> StreamRecord {
+    let now = unix_now();
     StreamRecord {
         name: default_mainline_name(depot, depth),
         owner: user.to_string(),
-        time: unix_now(),
+        time: now,
+        access: now,
         description: format!("Created by {user}."),
         kind: "mainline".to_string(),
         parent: "none".to_string(),
@@ -10262,11 +10309,12 @@ fn spec_list_block(raw: &str) -> String {
 
 /// Render a stream record in the same spec shape used by `p4 stream -o`.
 fn stream_spec_text(stream: &StreamRecord) -> String {
+    let access = if stream.access > 0 { stream.access } else { stream.time };
     format!(
         "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
         stream.name,
         fmt_date_time(stream.time),
-        fmt_date_time(stream.time),
+        fmt_date_time(access),
         stream.owner,
         stream.name.rsplit('/').next().unwrap_or(""),
         if stream.parent.is_empty() {
@@ -10593,7 +10641,10 @@ fn stream_fields(s: &StreamRecord) -> Vec<(&'static str, String)> {
     let mut values = HashMap::new();
     values.insert("Stream", s.name.clone());
     values.insert("Update", s.time.to_string());
-    values.insert("Access", s.time.to_string());
+    values.insert(
+        "Access",
+        if s.access > 0 { s.access } else { s.time }.to_string(),
+    );
     values.insert("Owner", s.owner.clone());
     values.insert("Name", title);
     values.insert("Parent", parent.clone());
@@ -10615,16 +10666,20 @@ fn stream_fields(s: &StreamRecord) -> Vec<(&'static str, String)> {
 }
 
 enum StreamFilter {
+    Never,
     Field(String),
     Eq(String, String),
     And(Vec<StreamFilter>),
     Or(Vec<StreamFilter>),
-    Not(Box<StreamFilter>),
 }
+
+const MAX_STREAM_FILTER_DEPTH: usize = 64;
 
 struct StreamFilterParser<'a> {
     text: &'a str,
     at: usize,
+    depth: usize,
+    negated_group: bool,
 }
 
 impl<'a> StreamFilterParser<'a> {
@@ -10651,6 +10706,9 @@ impl<'a> StreamFilterParser<'a> {
         self.skip_space();
         if self.at < self.text.len() {
             return Err(self.rest());
+        }
+        if self.negated_group {
+            return Ok(StreamFilter::Never);
         }
         Ok(filter)
     }
@@ -10691,14 +10749,39 @@ impl<'a> StreamFilterParser<'a> {
 
     fn parse_unary(&mut self) -> Result<StreamFilter, &'a str> {
         self.skip_space();
+        if self.depth >= MAX_STREAM_FILTER_DEPTH {
+            return Err("...");
+        }
         match self.peek() {
             Some('!') => {
                 self.at += 1;
-                Ok(StreamFilter::Not(Box::new(self.parse_unary()?)))
+                self.skip_space();
+                if self.peek() == Some('(') {
+                    self.at += 1;
+                    self.depth += 1;
+                    let _ = self.parse_or()?;
+                    self.depth -= 1;
+                    self.skip_space();
+                    if self.peek() != Some(')') {
+                        return Err(self.rest());
+                    }
+                    self.at += 1;
+                    self.negated_group = true;
+                    Ok(StreamFilter::Never)
+                } else if matches!(self.peek(), None | Some(')') | Some('|') | Some('&')) {
+                    Ok(StreamFilter::Never)
+                } else {
+                    self.depth += 1;
+                    let _ = self.parse_unary()?;
+                    self.depth -= 1;
+                    Ok(StreamFilter::Never)
+                }
             }
             Some('(') => {
                 self.at += 1;
+                self.depth += 1;
                 let inner = self.parse_or()?;
+                self.depth -= 1;
                 self.skip_space();
                 if self.peek() != Some(')') {
                     return Err(self.rest());
@@ -10778,16 +10861,16 @@ fn stream_filter_matches(filter: &StreamFilter, fields: &[(&'static str, String)
             .map(|(_, value)| value.as_str())
     };
     match filter {
+        StreamFilter::Never => false,
         StreamFilter::Field(name) => value(name).is_some_and(|text| !text.is_empty()),
         StreamFilter::Eq(name, pattern) => value(name).is_some_and(|text| stream_glob(pattern, text)),
         StreamFilter::And(parts) => parts.iter().all(|part| stream_filter_matches(part, fields)),
         StreamFilter::Or(parts) => parts.iter().any(|part| stream_filter_matches(part, fields)),
-        StreamFilter::Not(part) => !stream_filter_matches(part, fields),
     }
 }
 
 fn streams_usage() -> &'static str {
-    "Usage: %'streams [ -U ] [ -F filter ] [ -T fields ] [ -m max ] [ -a ] [ streamPath ... ]'%"
+    "Usage: %'streams [ -U -F filter -T fields -m max -a ] [ --viewmatch //depotPath1 [ [ --viewmatch //depotPathN ] ... ] ] ] [ streamPath... ]'%"
 }
 
 fn streams_option_error(stream: &mut impl Write, code: &str, text: &str, values: &[(&str, String)]) -> std::io::Result<()> {
@@ -18449,6 +18532,14 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                if !pattern.contains("...") {
+                    let checked = format!("{}/...", pattern.trim_end_matches('/'));
+                    if let Some(refusal) = pick::wildcard_juxtaposition(&checked) {
+                        pick::refuse(&mut stream, &refusal)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 let pattern = if revision::find_mark(&pattern).is_some() {
                     match pick::Pick::parse(&state.read_ok(), &client, &cwd, &pattern) {
                         Ok(pick) => pick.pattern,
@@ -19235,7 +19326,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let operands = file_operands(&msg.args(), &["-c", "-C", "-m", "-u"]);
                 let refusal = {
                     let st = state.read_ok();
-                    operands.iter().find_map(|operand| pick::refuses_revision_spec(&st, &cwd, operand))
+                    operands.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
                 };
                 if let Some(refusal) = refusal {
                     pick::refuse(&mut stream, &refusal)?;
@@ -19249,7 +19340,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let operands = file_operands(&msg.args(), &[]);
                 let refusal = {
                     let st = state.read_ok();
-                    operands.iter().find_map(|operand| pick::refuses_revision_spec(&st, &cwd, operand))
+                    operands.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
                 };
                 if let Some(refusal) = refusal {
                     pick::refuse(&mut stream, &refusal)?;
@@ -19263,7 +19354,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let operands = listing_operands(&msg, &[]);
                 let refusal = {
                     let st = state.read_ok();
-                    operands.iter().find_map(|operand| pick::refuses_revision_spec(&st, &cwd, operand))
+                    operands.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
                 };
                 if let Some(refusal) = refusal {
                     pick::refuse(&mut stream, &refusal)?;
@@ -19490,7 +19581,11 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 opening = 0;
                 for arg in files {
-                    if is_foreign(&prog) && !forced && arg.contains(['@', '#', '%', '*']) {
+                    let checked_name = VIEW_CTX.with(|view| {
+                        let root = view.borrow().root.trim_end_matches('/').to_string();
+                        arg.strip_prefix(&format!("{root}/")).unwrap_or(&arg).to_string()
+                    });
+                    if is_foreign(&prog) && !forced && checked_name.contains(['@', '#', '%', '*']) {
                         refuse_wildcards(&mut stream, &arg)?;
                         continue;
                     }
@@ -19500,7 +19595,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
                         continue;
                     }
+                    let raw_depot = depot_for(&cwd, &arg);
                     let depot = depot_for_add(&cwd, &arg);
+                    let escaped_name = raw_depot != depot;
                     let local = local_for(&cwd, &arg);
                     let (hidden, allowed) = {
                         let st = state.write_ok();
@@ -19519,14 +19616,26 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     // Add is only for a path that is not in the depot and is
                     // not already open. Never turn a checked-out file into an
-                    // add, and never add over a tracked file.
-                    let (tracked, open_action) = {
+                    // add, and never add over a tracked file. An escaped name
+                    // also collides with a raw legacy name for the same local
+                    // spelling at either depot spelling.
+                    let (existing_depot, open_action) = {
                         let st = state.write_ok();
-                        (
-                            stored_get(&st.files, &depot).is_some_and(|rec| {
+                        let active = |key: &str| {
+                            stored_get(&st.files, key).is_some_and(|rec| {
                                 !deletes_file(&rec.head_action)
-                                    || (case_insensitive() && !st.files.contains_key(&depot))
-                            }),
+                                    || (case_insensitive() && !st.files.contains_key(key))
+                            })
+                        };
+                        let existing = if active(&depot) {
+                            Some(depot.clone())
+                        } else if escaped_name && active(&raw_depot) {
+                            Some(raw_depot.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            existing,
                             st.opened
                                 .values()
                                 .find(|opened| {
@@ -19541,12 +19650,15 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         true => ("301996326", "318773535"),
                         false => ("805379477", "805379477"),
                     };
-                    if tracked && !(is_foreign(&prog) && open_action.is_some()) {
+                    if existing_depot.is_some() && !(is_foreign(&prog) && open_action.is_some()) {
                         send_message_line(
                             &mut stream,
                             refused.0,
                             "%depotFile% - can't add existing file",
-                            &[("depotFile", &depot)],
+                            &[(
+                                "depotFile",
+                                existing_depot.as_deref().unwrap_or(&depot),
+                            )],
                         )?;
                         continue;
                     }
@@ -19655,6 +19767,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 file_type: filetype.clone(),
                             },
                         );
+                        if escaped_name {
+                            st.escaped_paths.insert(depot.clone());
+                        }
                     }
                     let token = new_token();
                     let workrec = make_work_rec(&client, &user, &local, &depot);
@@ -21079,6 +21194,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 let mut flush = Message::new();
                 flush.put("func", "client-ReconcileFlush");
                 send(&mut stream, &flush)?;
+                let mut reconcile_adds: Vec<(String, String, bool)> = Vec::new();
+                for path in &adds {
+                    let raw_depot = depot_for(&cwd, path);
+                    let depot = depot_for_add(&cwd, path);
+                    let escaped = raw_depot != depot;
+                    if escaped && is_foreign(&prog) && !scan.force {
+                        let shown = if scan.names.is_empty() {
+                            depot.clone()
+                        } else {
+                            let relative = relative_to(&cwd, path);
+                            if relative.is_empty() || relative.starts_with("//") {
+                                depot.clone()
+                            } else {
+                                relative
+                            }
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "553917093",
+                            "%file% - can't reconcile filename with wildcards [@#%*]. Use -f to force reconcile.",
+                            &[("file", &shown)],
+                        )?;
+                        continue;
+                    }
+                    reconcile_adds.push((path.clone(), depot, escaped));
+                }
                 let changed: HashMap<&str, &str> = reconcile_seen
                     .iter()
                     .filter(|(_, status)| status != "same")
@@ -21106,19 +21247,30 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         plan.push((depot.to_string(), local.clone(), rev, action));
                     }
                     plan.sort_by(|a, b| a.1.cmp(&b.1));
-                    for path in &adds {
-                        let depot = depot_for_add(&cwd, path);
+                    for (path, depot, escaped) in &reconcile_adds {
                         // A reconcile add must not turn a tracked path into a
                         // second add. `stored_get` applies the active case rule,
                         // so `//depot/A.txt` cannot be added beside `a.txt`.
-                        let rec = stored_get(&st.files, &depot);
+                        // An escaped name must also not duplicate a raw legacy
+                        // file with the same local spelling.
+                        let rec = stored_get(&st.files, depot);
                         if rec.is_some_and(|rec| {
-                            !deletes_file(&rec.head_action) || !st.files.contains_key(&depot)
+                            !deletes_file(&rec.head_action) || !st.files.contains_key(depot)
                         }) {
                             continue;
                         }
+                        let raw_depot = depot_for(&cwd, path);
+                        if *escaped
+                            && raw_depot != *depot
+                            && stored_get(&st.files, &raw_depot).is_some_and(|rec| {
+                                !deletes_file(&rec.head_action)
+                                    || (case_insensitive() && !st.files.contains_key(&raw_depot))
+                            })
+                        {
+                            continue;
+                        }
                         let rev = rec.map_or(1, |rec| rec.head_rev + 1);
-                        plan.push((depot, path.clone(), rev, "add"));
+                        plan.push((depot.clone(), path.clone(), rev, "add"));
                     }
                     plan.retain(|(depot, local, _, action)| {
                         let open = st.opened.get(&open_key(&client, local));
@@ -21218,6 +21370,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         )?;
                         continue;
                     }
+                    let escaped_add = action == "add" && depot_for(&cwd, &local) != depot;
                     let mut st = state.write_ok();
                     let key = open_key(&client, &local);
                     if let Some(open) = st.opened.get_mut(&key) {
@@ -21233,6 +21386,9 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         let kind = st.files.get(&depot).map(|rec| rec.head_type.as_str());
                         (String::new(), kind.is_some_and(filetype_is_exclusive))
                     };
+                    if escaped_add {
+                        st.escaped_paths.insert(depot.clone());
+                    }
                     st.opened.insert(
                         key,
                         OpenedFile {
@@ -22989,23 +23145,32 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 if left.none || right.none {
                     if left.none && right.none {
                         let fields = [("argc", left.spec.as_str())];
-                        send_message_line(
-                            &mut stream,
-                            "554768782",
-                            "[%argc% - no|No] file(s) at that revision.",
-                            &fields,
-                        )?;
+                        if left.missing_file {
+                            send_message_line(
+                                &mut stream,
+                                "554768759",
+                                "[%argc% - no|No] such file(s).",
+                                &fields,
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "554768782",
+                                "[%argc% - no|No] file(s) at that revision.",
+                                &fields,
+                            )?;
+                        }
                     } else if left.none {
                         send_message_line(
                             &mut stream,
-                            "369105118",
-                            "==== <none> - %depotFile2%%depotRev2% ====",
-                            &[("depotFile2", &right.path), ("depotRev2", &right.rev)],
+                            "301996253",
+                            "==== <none> - %depotFile%%depotRev% ====",
+                            &[("depotFile", &right.path), ("depotRev", &right.rev)],
                         )?;
                     } else {
                         send_message_line(
                             &mut stream,
-                            "369105118",
+                            "301996252",
                             "==== %depotFile%%depotRev% - <none> ===",
                             &[("depotFile", &left.path), ("depotRev", &left.rev)],
                         )?;
@@ -24539,7 +24704,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     .collect();
                 let refusal = {
                     let st = state.read_ok();
-                    patterns.iter().find_map(|operand| pick::refuses_revision_spec(&st, &cwd, operand))
+                    patterns.iter().find_map(|operand| pick::refuses_operand(&st, &cwd, operand))
                 };
                 if let Some(refusal) = refusal {
                     pick::refuse(&mut stream, &refusal)?;
@@ -28245,7 +28410,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             break;
                         }
                         "-F" | "-T" | "-m" | "--viewmatch" => {
-                            let option = arg.trim_start_matches('-');
+                            let option = arg.strip_prefix('-').unwrap_or(arg);
                             let Some(value) = args.get(at + 1).cloned() else {
                                 streams_option_error(
                                     &mut stream,
@@ -28270,7 +28435,20 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 }
                                 "-m" => {
                                     if most.is_none() {
-                                        most = value.parse::<usize>().ok().or(Some(usize::MAX));
+                                        match value.parse::<usize>() {
+                                            Ok(max) => most = Some(max),
+                                            Err(_) => {
+                                                streams_option_error(
+                                                    &mut stream,
+                                                    "822150177",
+                                                    "Option: -%option% needs a non-negative integer argument.",
+                                                    &[("option", "m".to_string())],
+                                                )?;
+                                                send_release(&mut stream)?;
+                                                bad_option = true;
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -28297,14 +28475,40 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 }
                 if unloaded {
                     let archived = state.read_ok().archived_streams.clone_inner();
-                    send_archived_streams(&mut stream, &archived)?;
+                    if archived.is_empty() {
+                        let last = patterns.last().map(String::as_str).unwrap_or("");
+                        send_message_line(
+                            &mut stream,
+                            "554768892",
+                            "[%argc% - no|No] such stream.",
+                            &[("argc", last)],
+                        )?;
+                    } else {
+                        send_archived_streams(&mut stream, &archived)?;
+                    }
                     send_release(&mut stream)?;
                     continue;
                 }
                 let filter = match filter_text.as_deref() {
-                    Some(text) => match (StreamFilterParser { text, at: 0 }).parse() {
+                    Some(text) => match (StreamFilterParser {
+                        text,
+                        at: 0,
+                        depth: 0,
+                        negated_group: false,
+                    })
+                    .parse()
+                    {
                         Ok(filter) => Some(filter),
                         Err(line) => {
+                            let line = if line.len() > 200 {
+                                let mut end = 200;
+                                while !line.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                &line[..end]
+                            } else {
+                                line
+                            };
                             send_message_line(
                                 &mut stream,
                                 "822153257",
@@ -28323,6 +28527,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                         .collect()
                 });
                 let streams = { state.read_ok().streams.clone() };
+                let any_streams = !streams.is_empty();
                 let matches_pattern = |s: &StreamRecord| {
                     patterns.is_empty() || patterns.iter().any(|pattern| depot_matches(pattern, &s.name))
                 };
@@ -28338,7 +28543,10 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                 list.sort_by(|a, b| a.name.cmp(&b.name));
                 list.truncate(most.filter(|most| *most > 0).unwrap_or(usize::MAX));
                 if list.is_empty() {
-                    if filter.is_none() || (!patterns.is_empty() && !pattern_matched) {
+                    if !any_streams
+                        || filter.is_none()
+                        || (!patterns.is_empty() && !pattern_matched)
+                    {
                         let last = patterns.last().map(String::as_str).unwrap_or("");
                         send_message_line(
                             &mut stream,
@@ -28541,7 +28749,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
                             s.name,
                             fmt_date_time(s.time),
-                            fmt_date_time(s.time),
+                            fmt_date_time(if s.access > 0 { s.access } else { s.time }),
                             s.owner,
                             s.name.rsplit('/').next().unwrap_or(""),
                             if s.parent.is_empty() { "none" } else { &s.parent },
@@ -28658,10 +28866,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 global: false,
                             },
                         );
+                        let access = st
+                            .streams
+                            .get(&name)
+                            .map(|old| if old.access > 0 { old.access } else { old.time })
+                            .unwrap_or(record.time);
                         st.streams.insert(
                             name.clone(),
                             StreamRecord {
                                 change: n,
+                                access,
                                 ..record
                             },
                         );
@@ -30394,6 +30608,16 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         history_lazy: false,
                                     },
                                 );
+                                if depot.contains('%')
+                                    && !st.escaped_paths.contains(depot)
+                                    && VIEW_CTX.with(|view| {
+                                        view.borrow()
+                                            .depot_to_local_escaped(depot)
+                                            .is_some_and(|path| path == *local)
+                                    })
+                                {
+                                    st.escaped_paths.insert(depot.clone());
+                                }
                             }
                             let opened = st.opened.remove(&open_key(&client, local));
                             let moved_from = opened
@@ -31288,6 +31512,8 @@ struct Scan {
     restricted: bool,
     /// Show files from the current folder on.
     relative: bool,
+    /// `-f`: allow filenames that contain wildcard or revision characters.
+    force: bool,
     add: bool,
     edit: bool,
     delete: bool,
@@ -31495,6 +31721,7 @@ fn start_scan(
         // `m` only saves work and `l` only names files: neither changes which.
         let known = |flag| match flag {
             'n' if !status => true,
+            'f' if !clean => true,
             'a' | 'e' | 'd' | 'm' | 'l' => true,
             's' | 'A' if status => true,
             _ => false,
@@ -31510,6 +31737,7 @@ fn start_scan(
         summary |= flags.contains('s');
         scan.preview |= flags.contains('n');
         scan.relative |= flags.contains('l');
+        scan.force |= flags.contains('f');
         scan.summary |= flags.contains('s');
         scan.restricted |= flags.contains(['a', 'e', 'd', 'A']);
         scan.add |= flags.contains('a') || flags.contains('A');
@@ -31565,7 +31793,12 @@ fn start_scan(
             (view.allows_local(name, cwd), view.root.clone())
         });
         if inside {
-            scan.names.push((name.clone(), depot_for(cwd, name)));
+            let depot = if name.starts_with("//") || is_pattern(name) {
+                depot_for(cwd, name)
+            } else {
+                depot_for_add(cwd, name)
+            };
+            scan.names.push((name.clone(), depot));
         } else {
             send_message_line(stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", name), ("root", &root)])?;
         }
@@ -36133,81 +36366,60 @@ fn verify_archive_selector_warning(
     typed: &str,
     selector: &str,
 ) -> std::io::Result<()> {
-    if let Some(revisions) = selector.strip_prefix('#') {
-        if revisions.contains(',') {
-            return verify_warning(
-                stream,
-                "554768777",
-                "[%argc% - no|No] revision(s) above that revision.",
-                typed,
-            );
-        }
-        return verify_warning(
-            stream,
-            "554768788",
-            "[%argc% - no|No] revision(s) below that revision.",
-            typed,
-        );
-    }
-    if let Some(at) = selector.strip_prefix('@') {
-        if let Some(rest) = at.strip_prefix('=') {
-            let first = rest.split(',').next().unwrap_or(rest);
-            if first == "0" || pick::selector_date_seconds(first).is_some() {
-                return verify_warning(
-                    stream,
-                    "554768779",
-                    "[%argc% - no|No] file(s) as of that date.",
-                    typed,
-                );
+    use revision::{Compare, SelectorKind};
+    let Some(shape) = revision::selector_shape(selector) else {
+        return verify_warning(stream, "554768759", "[%argc% - no|No] such file(s).", typed);
+    };
+    let date_warning = |op: Option<Compare>| match op {
+        Some(Compare::Lt) => (
+            "554768785",
+            "[%argc% - no|No] revision(s) before that date.",
+        ),
+        Some(Compare::Gt | Compare::Ge) => (
+            "554768774",
+            "[%argc% - no|No] revision(s) after that date.",
+        ),
+        _ => ("554768779", "[%argc% - no|No] file(s) as of that date."),
+    };
+    let warning = match shape.kind {
+        SelectorKind::Rev => {
+            if shape.op == Some(Compare::Eq) {
+                ("554768782", "[%argc% - no|No] file(s) at that revision.")
+            } else if shape.range || matches!(shape.op, Some(Compare::Gt | Compare::Ge)) {
+                ("554768777", "[%argc% - no|No] revision(s) above that revision.")
+            } else {
+                ("554768788", "[%argc% - no|No] revision(s) below that revision.")
             }
-            return verify_warning(
-                stream,
+        }
+        SelectorKind::Time if shape.op.is_none() && shape.range => (
+            "554768774",
+            "[%argc% - no|No] revision(s) after that date.",
+        ),
+        SelectorKind::Time => date_warning(shape.op),
+        SelectorKind::Change => match shape.op {
+            Some(Compare::Lt) => (
+                "554768784",
+                "[%argc% - no|No] revision(s) below those at that changelist number.",
+            ),
+            Some(Compare::Gt | Compare::Ge) => (
+                "554768773",
+                "[%argc% - no|No] revision(s) above those at that changelist number.",
+            ),
+            Some(Compare::Eq | Compare::Le) => (
                 "554768778",
                 "[%argc% - no|No] file(s) at that changelist number.",
-                typed,
-            );
-        }
-        let parts: Vec<&str> = at.split(',').collect();
-        if parts.len() <= 1 {
-            if at == "0" || pick::selector_date_seconds(at).is_some() {
-                return verify_warning(
-                    stream,
-                    "554768779",
-                    "[%argc% - no|No] file(s) as of that date.",
-                    typed,
-                );
-            }
-            return verify_warning(
-                stream,
+            ),
+            None if shape.range && !shape.equal_range => (
+                "554768773",
+                "[%argc% - no|No] revision(s) above those at that changelist number.",
+            ),
+            None => (
                 "554768778",
                 "[%argc% - no|No] file(s) at that changelist number.",
-                typed,
-            );
-        }
-        if parts[0] == "0" {
-            return verify_warning(
-                stream,
-                "554768774",
-                "[%argc% - no|No] revision(s) after that date.",
-                typed,
-            );
-        }
-        if parts[0] == parts[1] {
-            return verify_warning(
-                stream,
-                "554768778",
-                "[%argc% - no|No] file(s) at that changelist number.",
-                typed,
-            );
-        }
-        return verify_warning(
-            stream,
-            "554768773",
-            "[%argc% - no|No] revision(s) above those at that changelist number.",
-            typed,
-        );
-    }
-    verify_warning(stream, "554768759", "[%argc% - no|No] such file(s).", typed)
+            ),
+        },
+    };
+    verify_warning(stream, warning.0, warning.1, typed)
 }
 
 fn verify_archive_operand(
@@ -38014,6 +38226,10 @@ fn send_files(
     let mut left = max;
     let mut selected = 0usize;
     for operand in operands {
+        if let Some(refusal) = pick::wildcard_juxtaposition(&operand) {
+            pick::refuse(stream, &refusal)?;
+            continue;
+        }
         let warning = {
             let st = state.read_ok();
             if operand.is_empty() || is_super_user(&st, user) {
@@ -38268,7 +38484,7 @@ fn fstat_emit_record(
     clients: &HashMap<String, String>,
     moved_revs: &HashMap<String, u32>,
 ) -> std::io::Result<()> {
-    let rel = depot_names::decode(depot_path.trim_start_matches("//depot/"));
+    let rel = decoded_rel(depot_path, depot_path.trim_start_matches("//depot/"));
     let local = VIEW_CTX
         .with(|v| v.borrow().depot_to_local(depot_path))
         .unwrap_or_else(|| format!("{}/{}", cwd, rel));
@@ -38420,6 +38636,9 @@ fn send_fstat(
     msg: &Message,
     allow_local_io: bool,
 ) -> std::io::Result<()> {
+    if let Some(refusal) = pick::wildcard_juxtaposition(pattern) {
+        return pick::refuse(stream, &refusal);
+    }
     let parsed_pattern;
     let pattern = if revision::find_mark(pattern).is_some() {
         match pick::Pick::parse(&state.read_ok(), client, cwd, pattern) {
@@ -39977,6 +40196,7 @@ struct DiffSide {
     /// `None` if it is binary or too large to compare.
     text: Option<String>,
     none: bool,
+    missing_file: bool,
     spec: String,
 }
 
@@ -39991,7 +40211,11 @@ fn diff_side(
 ) -> Result<DiffSide, pick::Refusal> {
     let path_part = revision::split_mark(spec).map_or(spec, |(path, _, _)| path);
     if path_part.is_empty() {
-        return Err(("822220069", "%path% - no such file(s).", vec![("path", spec.to_string())]));
+        return Err((
+            "805378144",
+            "An empty string is not allowed as a file name.",
+            Vec::new(),
+        ));
     }
     if let Some((_, _, selector)) = revision::split_mark(spec) {
         if revision::selector_is_range(selector) {
@@ -40018,7 +40242,18 @@ fn diff_side(
     };
     let record = match record {
         Some(record) => record,
-        None => return Err(("822220069", "%path% - no such file(s).", vec![("path", spec.to_string())])),
+        None => {
+            return Ok(DiffSide {
+                path,
+                rev: String::new(),
+                kind: String::new(),
+                digest: String::new(),
+                text: None,
+                none: true,
+                missing_file: true,
+                spec: spec.to_string(),
+            })
+        }
     };
     let number = if pick.marked {
         let st = state.read_ok();
@@ -40034,6 +40269,7 @@ fn diff_side(
             digest: String::new(),
             text: None,
             none: true,
+            missing_file: false,
             spec: spec.to_string(),
         });
     };
@@ -40051,6 +40287,7 @@ fn diff_side(
                 digest: String::new(),
                 text: None,
                 none: true,
+                missing_file: false,
                 spec: spec.to_string(),
             })
         }
@@ -40072,6 +40309,7 @@ fn diff_side(
         text,
         path,
         none: false,
+        missing_file: false,
         spec: spec.to_string(),
     })
 }
@@ -40998,6 +41236,12 @@ fn send_print(
     let quiet = args.iter().any(|a| a == "-q");
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    for pattern in &patterns {
+        if let Some(refusal) = pick::wildcard_juxtaposition(pattern) {
+            pick::refuse(stream, &refusal)?;
+            return send_release(stream);
+        }
+    }
     // All revisions, an explicit `#rev` or a label need the history rows. A
     // bare head print reconstructs the head from the record fields instead.
     let needs_history = all_revs
@@ -41314,6 +41558,9 @@ fn send_filelog(
     client: &str,
     cwd: &str,
 ) -> std::io::Result<()> {
+    if let Some(refusal) = pick::wildcard_juxtaposition(pattern) {
+        return pick::refuse(stream, &refusal);
+    }
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
@@ -42462,7 +42709,7 @@ fn send_where(
             .unwrap_or_else(|| format!("//{}/{}", client, rel));
         let local = VIEW_CTX
             .with(|v| v.borrow().depot_to_local(&depot))
-            .unwrap_or_else(|| format!("{}/{}", cwd, depot_names::decode(rel)));
+            .unwrap_or_else(|| format!("{}/{}", cwd, decoded_rel(&depot, rel)));
         send_message_line(
             stream,
             "335550828",
@@ -42642,7 +42889,14 @@ fn depot_for_add(cwd: &str, arg: &str) -> String {
     if arg.starts_with("//") {
         return depot_for(cwd, arg);
     }
-    depot_for(cwd, &depot_names::encode(arg))
+    let raw = depot_for(cwd, arg);
+    let Some(rest) = raw.strip_prefix("//") else {
+        return depot_names::encode(&raw);
+    };
+    match rest.split_once('/') {
+        Some((depot, rel)) => format!("//{depot}/{}", depot_names::encode(rel)),
+        None => raw,
+    }
 }
 
 /// Convert a command file argument (client or depot path) to a local path.
@@ -42654,9 +42908,9 @@ fn local_for(cwd: &str, arg: &str) -> String {
             return mapped;
         }
         if let Some(rest) = arg.strip_prefix("//depot/") {
-            return format!("{}/{}", cwd, depot_names::decode(rest));
+            return format!("{}/{}", cwd, decoded_rel(&depot, rest));
         }
-        return format!("{}/{}", cwd, depot_names::decode(basename(arg)));
+        return format!("{}/{}", cwd, decoded_rel(&depot, basename(arg)));
     }
     let path = if arg.starts_with('/') {
         arg.to_string()
@@ -44184,6 +44438,10 @@ fn send_sizes_at(
         return send_release(stream);
     }
     for typed in patterns {
+        if let Some(refusal) = pick::wildcard_juxtaposition(&typed) {
+            pick::refuse(stream, &refusal)?;
+            continue;
+        }
         if all_revs || revision::find_mark(&typed).is_some() {
             send_sizes_fold(stream, state, root, user, client, cwd, &typed, summary, all_revs)?;
             continue;
@@ -45850,6 +46108,200 @@ mod stream_creation_tests {
     }
 
     #[test]
+    fn streams_filter_negation_and_depth_match_reference() {
+        let root = scratch("streams-filter-negation");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let rows = |args: &[&str]| -> usize {
+            run(&root, &state, &[with_args("user-streams", args)])
+                .into_iter()
+                .filter(|frame| {
+                    frame.func() == Some("client-Message")
+                        && frame
+                            .get_str("fmt0")
+                            .map(|fmt| fmt.starts_with("Stream "))
+                            .unwrap_or(false)
+                })
+                .count()
+        };
+        for false_only in [
+            "!Type=mainline",
+            "!(Type=mainline)",
+            "!Name=dev",
+            "!Owner",
+            "!Type=development",
+            "!Owner=probe",
+            "!(Name=dev) | Type=mainline",
+            "Type=development | !(Type=mainline)",
+            "Type=mainline | !(Name=dev)",
+        ] {
+            assert_eq!(rows(&["-F", false_only]), 0, "{false_only}");
+        }
+        assert_eq!(rows(&["-F", "!Name=dev | Type=mainline"]), 1);
+        assert_eq!(rows(&["-F", "Type=mainline | !Type=mainline"]), 1);
+        assert_eq!(rows(&["-F", "Type=development | !Name=nobody"]), 1);
+        assert_eq!(rows(&["-F", "(Type=development) | Name=main"]), 2);
+        for nested in [
+            format!("{}{}", "(".repeat(500), ")".repeat(500)),
+            format!("{}Name=dev", "!".repeat(500)),
+        ] {
+            let frames = run(
+                &root,
+                &state,
+                &[with_args("user-streams", &["-F", &nested])],
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("code0") == Some("822153257")),
+                "{frames:#?}"
+            );
+            assert!(!frames.iter().any(|frame| frame.get_str("stream").is_some()));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_option_errors_update_and_access_match_reference() {
+        let root = scratch("streams-options-access");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let usage = streams_usage();
+        for (args, option) in [
+            (&["-m", "x"][..], "m"),
+            (&["-m", "-1"][..], "m"),
+        ] {
+            let frames = run(&root, &state, &[with_args("user-streams", args)]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("822150177")
+                        && frame.get_str("fmt0")
+                            == Some("Option: -%option% needs a non-negative integer argument.")
+                        && frame.get_str("option") == Some(option)
+                        && frame.get_str("fmt1") == Some(usage)
+                }),
+                "{args:?}: {frames:#?}"
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["--viewmatch"])],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("822150149")
+                    && frame.get_str("fmt0") == Some("Option: -%option% needs argument.")
+                    && frame.get_str("option") == Some("-viewmatch")
+                    && frame.get_str("fmt1") == Some(usage)
+            }),
+            "{frames:#?}"
+        );
+
+        // A stream's creation time stays in Access when Update changes.
+        {
+            let mut st = state.write_ok();
+            let record = st.streams.get_mut(&"//proj/dev".to_string()).unwrap();
+            record.time = 100;
+            record.access = 100;
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let record = state.read_ok().streams["//proj/dev"].clone();
+        assert_eq!(record.access, 100);
+        assert_ne!(record.time, 100);
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-T", "Stream Update Access", "//proj/dev"])],
+        );
+        let row = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-FstatInfo"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        let update = record.time.to_string();
+        assert_eq!(row.get_str("Update"), Some(update.as_str()));
+        assert_eq!(row.get_str("Access"), Some("100"));
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-o", "//proj/dev"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains(&format!("Update:\t{}", fmt_date_time(record.time))), "{spec}");
+        assert!(spec.contains(&format!("Access:\t{}", fmt_date_time(100))), "{spec}");
+
+        // A server with no streams at all reports the miss; a filter that
+        // matches none of the existing streams stays quiet.
+        let empty_root = scratch("streams-none");
+        let empty = admin_state();
+        for args in [&["-U"][..], &["-F", "Owner=nobody"]] {
+            let frames = run(&empty_root, &empty, &[with_args("user-streams", args)]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("554768892")
+                        && frame.get_str("argc") == Some("")
+                }),
+                "{args:?}: {frames:#?}"
+            );
+        }
+        let frames = run(&root, &state, &[with_args("user-streams", &["-U"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768892")
+                    && frame.get_str("argc") == Some("")
+            }),
+            "{frames:#?}"
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-F", "Owner=nobody"])],
+        );
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("554768892")));
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-streams", &["-F", "Owner=nobody", "//proj/none"])],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768892")
+                    && frame.get_str("argc") == Some("//proj/none")
+            }),
+            "{frames:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty_root);
+    }
+
+    #[test]
     fn mainline_template_defaults_to_the_depot_main_path() {
         let root = scratch("mainline-template");
         let state = admin_state();
@@ -46878,6 +47330,11 @@ mod stream_creation_tests {
             .any(|open| open.depot_file == "//depot/new%40x.txt"
                 && open.local_file == format!("{ws}/new@x.txt")));
 
+        {
+            let st = state.read_ok();
+            assert!(st.escaped_paths.contains("//depot/a%40b.txt"), "{:?}", st.escaped_paths);
+            assert!(st.escaped_paths.contains("//depot/new%40x.txt"), "{:?}", st.escaped_paths);
+        }
         let mapped = VIEW_CTX.with(|view| {
             *view.borrow_mut() = ViewCtx {
                 client: "ws".into(),
@@ -46886,13 +47343,42 @@ mod stream_creation_tests {
                     depot: "//depot/...".into(),
                     client: "//ws/...".into(),
                 }],
+                escaped_paths: ["//depot/a%40b.txt".to_string()].into_iter().collect(),
                 ..Default::default()
             };
-            view.borrow().depot_to_local("//depot/a%40b.txt")
+            let decoded = view.borrow().depot_to_local("//depot/a%40b.txt");
+            let legacy = view.borrow().depot_to_local("//depot/legacy%40raw.txt");
+            (decoded, legacy)
         });
-        assert_eq!(mapped, Some(format!("{ws}/a@b.txt")));
+        assert_eq!(mapped.0, Some(format!("{ws}/a@b.txt")));
+        assert_eq!(mapped.1, Some(format!("{ws}/legacy%40raw.txt")));
 
+        seed_source_file(&root, &state, "//depot/legacy%40raw.txt", b"percent\n", "add");
         seed_source_file(&root, &state, "//depot/legacy@raw", b"old\n", "add");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args(
+                "user-where",
+                &ws,
+                &["//depot/a%40b.txt", "//depot/legacy%40raw.txt", "//depot/legacy@raw"],
+            )],
+        );
+        let local = |depot: &str| {
+            frames
+                .iter()
+                .find(|frame| frame.get_str("depotFile") == Some(depot))
+                .and_then(|frame| frame.get_str("localPath"))
+                .map(str::to_string)
+        };
+        assert_eq!(local("//depot/a%40b.txt"), Some(format!("{ws}/a@b.txt")), "{frames:#?}");
+        assert_eq!(
+            local("//depot/legacy%40raw.txt"),
+            Some(format!("{ws}/legacy%40raw.txt")),
+            "{frames:#?}"
+        );
+        assert_eq!(local("//depot/legacy@raw"), Some(format!("{ws}/legacy@raw")), "{frames:#?}");
+
         let mut legacy = cwd_args("user-files", &ws, &["//depot/legacy@raw"]);
         legacy.put("prog", "p4");
         let frames = run(&root, &state, &[legacy]);
@@ -46902,6 +47388,441 @@ mod stream_creation_tests {
                 .any(|frame| frame.get_str("depotFile") == Some("//depot/legacy@raw")),
             "{frames:#?}"
         );
+        let root_s = root.to_string_lossy().into_owned();
+        metadata::save(&root_s, &mut state.write_ok()).unwrap();
+        let loaded = metadata::load(&root_s).expect("reload state");
+        assert!(loaded.escaped_paths.contains("//depot/a%40b.txt"));
+        assert!(!loaded.escaped_paths.contains("//depot/legacy%40raw.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn special_depot_names_do_not_overwrite_legacy_raw_names() {
+        let (root, state, ws) = ft_workspace(
+            "special-legacy-collision",
+            &[("legacy@raw.txt", b"new\n"), ("legacy@raw", b"newraw\n")],
+        );
+        seed_source_file(&root, &state, "//depot/legacy%40raw.txt", b"old\n", "add");
+        seed_source_file(&root, &state, "//depot/legacy@raw", b"oldraw\n", "add");
+        let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["legacy@raw.txt"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("%depotFile% - can't add existing file")
+                    && frame.get_str("depotFile") == Some("//depot/legacy%40raw.txt")
+            }),
+            "{frames:#?}"
+        );
+        let frames = run(&root, &state, &[cwd_args("user-add", &ws, &["legacy@raw"])]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("fmt0") == Some("%depotFile% - can't add existing file")
+                    && frame.get_str("depotFile") == Some("//depot/legacy@raw")
+            }),
+            "{frames:#?}"
+        );
+        let st = state.read_ok();
+        assert!(st.opened.is_empty());
+        assert!(st.escaped_paths.is_empty(), "{:?}", st.escaped_paths);
+        assert_eq!(st.files["//depot/legacy%40raw.txt"].content_digest, md5_hex(b"old\n"));
+        assert_eq!(st.files["//depot/legacy@raw"].content_digest, md5_hex(b"oldraw\n"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn special_depot_names_encode_inside_a_special_workspace_root() {
+        let root = scratch("special-workspace-root");
+        let workspace = root.join("ws @#%*");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("a@b.txt"), b"at\n").unwrap();
+        std::fs::write(workspace.join("plain.txt"), b"plain\n").unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let state = admin_state();
+        state.write_ok().clients.insert(
+            "wsa".to_string(),
+            format!(
+                "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t//depot/... //wsa/...\n"
+            ),
+        );
+        let absolute = format!("{ws}/a@b.txt");
+        let frames = run(
+            &root,
+            &state,
+            &[cwd_args("user-add", &ws, &[absolute.as_str()])],
+        );
+        assert!(
+            state
+                .read_ok()
+                .opened
+                .values()
+                .any(|open| open.depot_file == "//depot/a%40b.txt"
+                    && open.local_file == absolute),
+            "{frames:#?}"
+        );
+        assert!(state.read_ok().escaped_paths.contains("//depot/a%40b.txt"));
+        let plain = format!("{ws}/plain.txt");
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-add", &ws, &[plain.as_str()])],
+        );
+        assert!(
+            !frames.iter().any(|frame| frame.get_str("code0") == Some("805378130")),
+            "{frames:#?}"
+        );
+        assert!(
+            state
+                .read_ok()
+                .opened
+                .values()
+                .any(|open| open.depot_file == "//depot/plain.txt"
+                    && open.local_file == plain),
+            "{frames:#?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pick_marks_report_embedded_revision_separators_like_reference() {
+        let (root, state, ws) = ft_workspace("pick-marks", &[]);
+        let go = |spec: &str| run(&root, &state, &[cwd_args("user-files", &ws, &[spec])]);
+        for (spec, arg) in [
+            ("//depot/a.txt#1#2", "1#2"),
+            ("//depot/a.txt@1#2", "1#2"),
+            ("//depot/a.txt@1@2", "1@2"),
+            ("//depot/a.txt#1,2#3", "2#3"),
+            ("//depot/a.txt@1,2@3", "2@3"),
+            ("//depot/a.txt@#2", ""),
+            ("//depot/a.txt##2", ""),
+            ("//depot/a.txt@@2", "@2"),
+        ] {
+            let frames = go(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("822155366")
+                        && frame.get_str("arg") == Some(arg)
+                        && frame.get_str("fmt0")
+                            == Some("Unintelligible revision specification '%arg%'.")
+                }),
+                "{spec}: {frames:#?}"
+            );
+        }
+        for (spec, rev) in [("//depot/a.txt#1@2", "1@2"), ("//depot/a.txt#@2", "@2")] {
+            let frames = go(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("822155281")
+                        && frame.get_str("rev") == Some(rev)
+                }),
+                "{spec}: {frames:#?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adjacent_wildcards_are_refused_across_commands() {
+        let (root, state, ws) = case_workspace("wildcard-juxtaposition");
+        seed_source_file(&root, &state, "//depot/a.txt", b"one\n", "add");
+        let check = |func: &str, args: &[&str], arg: &str| {
+            let frames = run(&root, &state, &[p4_args(func, &ws, args)]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("824643658")
+                        && frame.get_str("fmt0")
+                            == Some("Senseless juxtaposition of wildcards in '%arg%'.")
+                        && frame.get_str("arg") == Some(arg)
+                }),
+                "{func} {args:?}: {frames:#?}"
+            );
+        };
+        for (func, args) in [
+            ("user-files", &["//depot/**/*.txt#1"][..]),
+            ("user-files", &["//depot/**"][..]),
+            ("user-files", &["//depot/*..."][..]),
+            ("user-files", &["//depot/...*"][..]),
+            ("user-files", &["//depot/a**b"][..]),
+            ("user-print", &["//depot/**/*.txt"][..]),
+            ("user-fstat", &["//depot/**/*.txt"][..]),
+            ("user-sizes", &["//depot/**/*.txt"][..]),
+            ("user-changes", &["//depot/**/*.txt"][..]),
+            ("user-sync", &["-n", "//depot/**/*.txt"][..]),
+            ("user-filelog", &["//depot/**/*.txt"][..]),
+            ("user-annotate", &["//depot/**/*.txt"][..]),
+            ("user-grep", &["-e", "x", "//depot/**/*.txt"][..]),
+            ("user-have", &["//depot/**/*.txt"][..]),
+            ("user-where", &["//depot/**/*.txt"][..]),
+            ("user-opened", &["//depot/**/*.txt"][..]),
+            ("user-integrated", &["//depot/**/*.txt"][..]),
+        ] {
+            let expected = if args[0].contains('#') {
+                args[0].split('#').next().unwrap()
+            } else {
+                args[args.len() - 1]
+            };
+            check(func, args, expected);
+        }
+        check("user-dirs", &["//depot/**"], "//depot/**/...");
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-files", &ws, &["//depot/... ..."])],
+        );
+        assert!(
+            !frames.iter().any(|frame| frame.get_str("code0") == Some("824643658")),
+            "{frames:#?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_and_reconcile_refuse_foreign_special_names_without_force() {
+        let (root, state, ws) = ft_workspace("reconcile-special-names", &[("new@x.txt", b"new\n")]);
+        let local = format!("{ws}/new@x.txt");
+        let mut adds = Message::new();
+        adds.put("func", "server-ReconcileAdds")
+            .put("dir", ws.as_str())
+            .put("file0", local.as_str())
+            .put("type0", "text");
+        let warning = |frames: &[Message], file: &str| {
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("553917093")
+                    && frame.get_str("fmt0")
+                        == Some("%file% - can't reconcile filename with wildcards [@#%*]. Use -f to force reconcile.")
+                    && frame.get_str("file") == Some(file)
+            })
+        };
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &[]), adds.clone()],
+        );
+        assert!(warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+        assert!(!state.read_ok().files.contains_key("//depot/new%40x.txt"));
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &["new@x.txt"]), adds.clone()],
+        );
+        assert!(warning(&frames, "new@x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-n", "-a"]), adds.clone()],
+        );
+        assert!(warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-a"]), adds.clone()],
+        );
+        assert!(warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-status", &ws, &["-f", "new@x.txt"]), adds.clone()],
+        );
+        assert!(!warning(&frames, "new@x.txt"), "{frames:#?}");
+        let preview = frames
+            .iter()
+            .find(|frame| frame.get_str("fmt0") == Some("%localfile% - reconcile to %action% %depotFile%%workRev%"))
+            .unwrap_or_else(|| panic!("{frames:#?}"));
+        assert_eq!(preview.get_str("localfile"), Some("new@x.txt"));
+        assert_eq!(preview.get_str("depotFile"), Some("//depot/new%40x.txt"));
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-n", "-f", "-a", "new@x.txt"]), adds.clone()],
+        );
+        assert!(!warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("318773544")
+                    && frame.get_str("depotFile") == Some("//depot/new%40x.txt")
+            }),
+            "{frames:#?}"
+        );
+        assert!(state.read_ok().opened.is_empty());
+
+        let frames = run(
+            &root,
+            &state,
+            &[p4_args("user-reconcile", &ws, &["-f", "-a"]), adds.clone()],
+        );
+        assert!(!warning(&frames, "//depot/new%40x.txt"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(st.opened.values().any(|open| open.depot_file == "//depot/new%40x.txt"
+            && open.action == "add"
+            && open.local_file == local));
+        assert!(st.escaped_paths.contains("//depot/new%40x.txt"));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_copy_and_merge_diagnostics_match_reference() {
+        let (root, state, ws) = case_workspace("stream-copy-diagnostics");
+        let set_view = |view: &str| {
+            state.write_ok().clients.insert(
+                "wsa".to_string(),
+                format!(
+                    "# A ForceCraft Client Specification.\n\nClient:\twsa\n\nOwner:\talice\n\nRoot:\t{ws}\n\nView:\n\t{view} //wsa/...\n"
+                ),
+            );
+        };
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//streams/main".to_string(),
+                StreamRecord {
+                    name: "//streams/main".to_string(),
+                    owner: "alice".to_string(),
+                    kind: "mainline".to_string(),
+                    parent: "none".to_string(),
+                    parent_view: "inherit".to_string(),
+                    options: "allsubmit unlocked notoparent nofromparent mergedown".to_string(),
+                    paths: "share ...".to_string(),
+                    ..Default::default()
+                },
+            );
+            st.streams.insert(
+                "//streams/dev".to_string(),
+                StreamRecord {
+                    name: "//streams/dev".to_string(),
+                    owner: "alice".to_string(),
+                    kind: "development".to_string(),
+                    parent: "//streams/main".to_string(),
+                    parent_view: "inherit".to_string(),
+                    options: "allsubmit unlocked toparent fromparent mergedown".to_string(),
+                    paths: "share ...".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let go = |func: &str, args: &[&str]| run(&root, &state, &[p4_args(func, &ws, args)]);
+        let has_code = |frames: &[Message], code: &str| {
+            frames.iter().any(|frame| frame.get_str("code0") == Some(code))
+        };
+        let frame_with = |frames: &[Message], code: &str| -> Message {
+            frames
+                .iter()
+                .find(|frame| frame.get_str("code0") == Some(code))
+                .cloned()
+                .unwrap_or_else(|| panic!("{frames:#?}"))
+        };
+
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "/tmp/not-in-view"],
+        );
+        let refused = frame_with(&frames, "839061543");
+        let expected_path =
+            format!("Path '/tmp/not-in-view' is not under client's root '{ws}'.");
+        assert_eq!(refused.get_str("message"), Some(expected_path.as_str()));
+
+        set_view("//streams/dev/...");
+        let frames = go("user-copy", &["-n", "-S", "//streams/dev"]);
+        let missing = frame_with(&frames, "571545968");
+        assert_eq!(missing.get_str("argc"), Some(""));
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "//streams/dev/x.txt"],
+        );
+        let branch = frame_with(&frames, "571546079");
+        assert_eq!(branch.get_str("argc"), Some(""));
+
+        set_view("//streams/main/...");
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "//streams/main/x.txt"],
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768759")
+                    && frame.get_str("fmt0") == Some("No such file(s).")
+            }),
+            "{frames:#?}"
+        );
+        let frames = go("user-copy", &["-n", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "554768759"), "{frames:#?}");
+        let frames = go("user-merge", &["-n", "-r", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "571545968"), "{frames:#?}");
+        let frames = go(
+            "user-merge",
+            &["-n", "-r", "-S", "//streams/dev", "//streams/dev/x.txt"],
+        );
+        let not_client = frame_with(&frames, "571546077");
+        assert_eq!(not_client.get_str("argc"), Some("//streams/dev/x.txt"));
+
+        set_view("//streams/dev/...");
+        let frames = go("user-merge", &["-n", "-r", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "554768759"), "{frames:#?}");
+        let frames = go(
+            "user-merge",
+            &["-n", "-r", "-S", "//streams/dev", "//streams/dev/x.txt"],
+        );
+        assert!(has_code(&frames, "554768759"), "{frames:#?}");
+        let frames = go(
+            "user-copy",
+            &["-n", "-S", "//streams/dev", "//streams/main/x.txt"],
+        );
+        let not_client = frame_with(&frames, "571546077");
+        assert_eq!(not_client.get_str("argc"), Some(""));
+
+        seed_source_file(&root, &state, "//streams/main/s.txt", b"s\n", "add");
+        set_view("//streams/main/...");
+        let frames = go("user-merge", &["-n", "-r", "-S", "//streams/dev"]);
+        assert!(has_code(&frames, "571545968"), "{frames:#?}");
+        let frames = go(
+            "user-merge",
+            &["-n", "-r", "-S", "//streams/dev", "//streams/main/s.txt"],
+        );
+        let branch = frame_with(&frames, "571546079");
+        assert_eq!(branch.get_str("argc"), Some("//streams/main/s.txt"));
+
+        // A target operand above the view root is refused before any request.
+        let frames = go("user-copy", &["-n", "-P", "//streams/main"]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379522")
+                    && frame.get_str("fmt0").is_some_and(|fmt| {
+                        fmt.contains("copy [ -c changelist# -f -F -K -m max -n -q -r -s from -v ]")
+                    })
+            }),
+            "{frames:#?}"
+        );
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("805372935")));
+        let frames = go("user-merge", &["-n", "-P", "//streams/main"]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("805379595")
+                    && frame.get_str("fmt0").is_some_and(|fmt| {
+                        fmt.contains("merge [ -c changelist# -F -K -m max -n -Ob -q -r -s from -v ]")
+                    })
+            }),
+            "{frames:#?}"
+        );
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("805372935")));
+        let frames = go("user-copy", &["-n", "-S", "//streams/dev", "-P"]);
+        assert!(
+            frames.iter().any(|frame| {
+                frame.get_str("code0") == Some("822150149")
+                    && frame.get_str("option") == Some("P")
+                    && frame.get_str("code1") == Some("805379522")
+            }),
+            "{frames:#?}"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -49472,6 +50393,82 @@ mod stream_creation_tests {
                 [format!("//depot/file.txt{arg} - no file(s) as of that date.")]
             );
             assert!(files.iter().any(|frame| frame.get_str("code0") == Some("554768779")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_archive_selector_warning_classification_matches_reference() {
+        let (root, state, ws) = case_workspace("verify-selector-table");
+        state.write_ok().case_insensitive = false;
+        let go = |typed: &str| {
+            run(
+                &root,
+                &state,
+                &[verify_reference_args(
+                    "user-verify",
+                    &ws,
+                    &["-q", "-A", typed],
+                )],
+            )
+        };
+        let cases = [
+            ("#=2", "554768782", "no file(s) at that revision."),
+            ("#=0", "554768782", "no file(s) at that revision."),
+            ("#=none", "554768782", "no file(s) at that revision."),
+            ("#1,2", "554768777", "no revision(s) above that revision."),
+            ("#2,#3", "554768777", "no revision(s) above that revision."),
+            ("#1,1", "554768777", "no revision(s) above that revision."),
+            ("#>2", "554768777", "no revision(s) above that revision."),
+            ("#>=2", "554768777", "no revision(s) above that revision."),
+            ("#<2", "554768788", "no revision(s) below that revision."),
+            ("#<=2", "554768788", "no revision(s) below that revision."),
+            ("#0", "554768788", "no revision(s) below that revision."),
+            ("#none", "554768788", "no revision(s) below that revision."),
+            ("#2", "554768788", "no revision(s) below that revision."),
+            ("@>2", "554768773", "no revision(s) above those at that changelist number."),
+            ("@>=2", "554768773", "no revision(s) above those at that changelist number."),
+            ("@1,2", "554768773", "no revision(s) above those at that changelist number."),
+            ("@>1,3", "554768773", "no revision(s) above those at that changelist number."),
+            ("@3,1", "554768773", "no revision(s) above those at that changelist number."),
+            ("@<2", "554768784", "no revision(s) below those at that changelist number."),
+            ("@2", "554768778", "no file(s) at that changelist number."),
+            ("@=2", "554768778", "no file(s) at that changelist number."),
+            ("@<=2", "554768778", "no file(s) at that changelist number."),
+            ("@1,1", "554768778", "no file(s) at that changelist number."),
+            ("@=1,2", "554768778", "no file(s) at that changelist number."),
+            ("@=1,=2", "554768778", "no file(s) at that changelist number."),
+            ("@0", "554768779", "no file(s) as of that date."),
+            ("@=0", "554768779", "no file(s) as of that date."),
+            ("@now", "554768779", "no file(s) as of that date."),
+            ("@=now", "554768779", "no file(s) as of that date."),
+            ("@2026/12/31", "554768779", "no file(s) as of that date."),
+            ("@=2026/12/31", "554768779", "no file(s) as of that date."),
+            ("@<=2026/12/31", "554768779", "no file(s) as of that date."),
+            ("@<2026/12/31", "554768785", "no revision(s) before that date."),
+            ("@<now", "554768785", "no revision(s) before that date."),
+            ("@>2026/12/31", "554768774", "no revision(s) after that date."),
+            ("@>=2026/12/31", "554768774", "no revision(s) after that date."),
+            ("@>now", "554768774", "no revision(s) after that date."),
+            ("@0,1", "554768774", "no revision(s) after that date."),
+            ("@=0,1", "554768779", "no file(s) as of that date."),
+            ("@<0,1", "554768785", "no revision(s) before that date."),
+            ("@<=0,1", "554768779", "no file(s) as of that date."),
+            ("@>0,1", "554768774", "no revision(s) after that date."),
+            ("@>=0,1", "554768774", "no revision(s) after that date."),
+        ];
+        for (selector, code, text) in cases {
+            let typed = format!("//depot/nope{selector}");
+            let frames = go(&typed);
+            assert_eq!(
+                verify_render(&frames),
+                [format!("{typed} - {text}")],
+                "{selector}: {frames:#?}"
+            );
+            assert!(
+                frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                "{selector}: {frames:#?}"
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -56157,7 +57154,6 @@ mod stream_creation_tests {
         for (args, said) in [
             (&["-dw", "//depot/a", "//depot/b"][..], "is not supported"),
             (&["//depot/a"], "exactly two"),
-            (&["//depot/a", "//depot/none"], "no such file"),
             (&["//depot/a@2,3", "//depot/b"], "A revision range cannot be used here."),
             (&["//depot/a#=2", "//depot/b"], "A revision range cannot be used here."),
         ] {
@@ -56171,7 +57167,56 @@ mod stream_creation_tests {
             "{bad_rev:#?}"
         );
         let none_side = ask(&["//depot/a#99", "//depot/b"]);
-        assert!(has_fmt(&none_side, "==== <none> - %depotFile2%%depotRev2% ===="), "{none_side:#?}");
+        assert!(
+            none_side.iter().any(|frame| {
+                frame.get_str("code0") == Some("301996253")
+                    && frame.get_str("depotFile") == Some("//depot/b")
+                    && frame.get_str("depotRev") == Some("#1")
+            }),
+            "{none_side:#?}"
+        );
+        let right_missing = ask(&["//depot/a", "//depot/none"]);
+        assert!(
+            right_missing.iter().any(|frame| {
+                frame.get_str("code0") == Some("301996252")
+                    && frame.get_str("depotFile") == Some("//depot/a")
+                    && frame.get_str("depotRev") == Some("#1")
+            }),
+            "{right_missing:#?}"
+        );
+        let left_missing = ask(&["//depot/none", "//depot/a#1"]);
+        assert!(
+            left_missing.iter().any(|frame| {
+                frame.get_str("code0") == Some("301996253")
+                    && frame.get_str("depotFile") == Some("//depot/a")
+                    && frame.get_str("depotRev") == Some("#1")
+            }),
+            "{left_missing:#?}"
+        );
+        let missing_both = ask(&["//depot/none", "//depot/none2"]);
+        assert!(
+            missing_both.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768759")
+                    && frame.get_str("argc") == Some("//depot/none")
+            }),
+            "{missing_both:#?}"
+        );
+        let left_missing_right_none = ask(&["//depot/none", "//depot/a#0"]);
+        assert!(
+            left_missing_right_none.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768759")
+                    && frame.get_str("argc") == Some("//depot/none")
+            }),
+            "{left_missing_right_none:#?}"
+        );
+        let left_none_right_missing = ask(&["//depot/a#0", "//depot/none"]);
+        assert!(
+            left_none_right_missing.iter().any(|frame| {
+                frame.get_str("code0") == Some("554768782")
+                    && frame.get_str("argc") == Some("//depot/a#0")
+            }),
+            "{left_none_right_missing:#?}"
+        );
         let none_both = ask(&["//depot/a#0", "//depot/a#0"]);
         assert!(
             none_both.iter().any(|frame| {
@@ -56179,6 +57224,14 @@ mod stream_creation_tests {
                     && frame.get_str("argc") == Some("//depot/a#0")
             }),
             "{none_both:#?}"
+        );
+        let empty = ask(&["", "//depot/a"]);
+        assert!(
+            empty.iter().any(|frame| {
+                frame.get_str("code0") == Some("805378144")
+                    && frame.get_str("fmt0") == Some("An empty string is not allowed as a file name.")
+            }),
+            "{empty:#?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -65677,6 +66730,7 @@ mod parity_tests {
                 })
                 .collect(),
             excludes: excludes.iter().map(|value| value.to_string()).collect(),
+            ..Default::default()
         }
     }
 
@@ -66735,9 +67789,10 @@ mod metadata_read_tests {
             let found = side(spec).ok().unwrap();
             assert!(found.none, "{spec}");
         }
-        for spec in ["//depot/none", ""] {
-            assert!(side(spec).is_err(), "{spec}");
-        }
+        let missing = side("//depot/none").ok().unwrap();
+        assert!(missing.none && missing.missing_file, "missing file is an empty side");
+        let empty = side("").err().unwrap();
+        assert_eq!(empty.0, "805378144");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -69224,6 +70279,7 @@ mod lazy_write_tests {
                     name: "//streams/dev".to_string(),
                     owner: "alice".to_string(),
                     time: 1,
+                    access: 1,
                     description: "dev spec".to_string(),
                     kind: "development".to_string(),
                     parent: "//streams/main".to_string(),

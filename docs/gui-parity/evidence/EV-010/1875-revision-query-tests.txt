@@ -1,5 +1,5 @@
 Revision specifier, wildcard and special-name tests and checks (issue #748)
-Date: 2027-01-01
+Date: 2027-01-01; review follow-up verified 2027-01-02
 
 New focused tests
 -----------------
@@ -29,6 +29,46 @@ New focused tests
   fstat/sizes/filelog/annotate/grep/files/sync selected revisions and
   reference messages for @>1, @<2, #=2, #>1, #<2, #0 and invalid forms.
 
+Review follow-up focused tests (2027-01-02)
+-------------------------------------------
+- integrate::tests::stream_copy_and_merge_directions_and_mappings_match_reference
+  updated: fully covering child copy succeeds while missing child still
+  blocks; -S target #rev/@change limits and target operands retained.
+- stream_creation_tests::streams_filter_negation_and_depth_match_reference
+  !Field/!(...) reference no-row behavior, OR combinations, and bounded
+  deep-parenthesis/deep-! expressions returning 822153257.
+- stream_creation_tests::streams_option_errors_update_and_access_match_reference
+  -m x/-m -1 822150177 option m, --viewmatch missing arg option -viewmatch,
+  reference streams usage, fresh/no-archive -U 554768892, filtered empty
+  silent vs explicit pattern message, separate Access/Update timestamps in
+  -T and stream -o spec.
+- stream_creation_tests::verify_archive_selector_warning_classification_matches_reference
+  full reference matrix for #/ @ comparisons, equal/mixed ranges, zero/now/
+  date selectors and codes 554768782/777/788/773/784/778/779/785/774.
+- stream_creation_tests::special_depot_names_escape_decode_and_keep_legacy_paths
+  extended: marker set on add, marked decode vs unmarked raw local spelling in
+  ViewCtx/where, metadata save/load persistence, legacy @ and %40 raw paths.
+- stream_creation_tests::special_depot_names_do_not_overwrite_legacy_raw_names
+  legacy raw %40 and raw @ collisions refused as existing file without
+  overwriting or marking escaped_paths.
+- stream_creation_tests::special_depot_names_encode_inside_a_special_workspace_root
+  absolute operand under a root containing @ # % * and spaces encodes only
+  the depot-relative name; foreign absolute plain add is not refused.
+- stream_creation_tests::pick_marks_report_embedded_revision_separators_like_reference
+  #1#2/@1#2/@1@2/#1,2#3/@1,2@3/##2/@#2/@@2/#@2/#1@2 codes and args.
+- stream_creation_tests::adjacent_wildcards_are_refused_across_commands
+  824643658 across files/print/fstat/sizes/changes/sync/filelog/annotate/
+  grep/have/where/opened/integrated/dirs with selector stripping and
+  //depot/**/... dirs arg; spaced wildcards accepted.
+- stream_creation_tests::status_and_reconcile_refuse_foreign_special_names_without_force
+  status/status -a/reconcile -a/-n warning 553917093 with depot or explicit
+  relative file, no opens, status -f preview, reconcile -n -f -a preview and
+  reconcile -f -a open with escaped_paths marker.
+- stream_creation_tests::stream_copy_and_merge_diagnostics_match_reference
+  out-of-root 839061543, no-pairs/empty-stream 554768759, target view
+  571545968, explicit client/branch view 571546077/571546079 with copy/merge
+  argc, -P without -S copy/merge usage-only errors and missing -P argument.
+
 Updated existing tests
 ----------------------
 - metadata_read_tests::wildcard_and_bare_basename_listings_stream_without_materializing
@@ -37,28 +77,30 @@ Updated existing tests
 - metadata_read_tests::wildcards_match_whole_paths adds one-folder *,
   recursive .../ patterns and encoded literal name cases.
 - stream_creation_tests::diff2_compares_two_revisions_and_refuses_what_it_does_not_know
-  expects <none> sides for missing revisions/#0, both-none warning text,
-  range refusal, invalid #x and the new error paths.
+  expects one-side missing headers 301996253/301996252, both-none left reason
+  554768759 (missing file) vs 554768782 (missing revision/#0), empty operand
+  805378144, range refusal, invalid #x and the new error paths.
 - metadata_read_tests::describe_annotate_and_diff_operands_match_between_store_and_snapshot
-  expects empty diff sides for #99/#0/#have/#none and errors only for missing
-  files/empty operands.
+  expects empty diff sides for #99/#0/#have/#none, a missing-file none side
+  and the empty-operand 805378144 error.
 
 Commands and results
 --------------------
-cargo test --locked -p forcecraft:
+cargo test --locked -p forcecraft (after review follow-up):
   lib unittests: 265 passed, 0 failed, 0 ignored
-  server bin tests: 767 passed, 0 failed, 1 ignored
+  server bin tests: 776 passed, 0 failed, 1 ignored
   replication_forward: 23 passed, 0 failed
   server_cli: 5 passed, 0 failed
-  total: 1060 passed, 0 failed, 1 ignored (existing ignored test)
-  (the previous passing server suites remain green; targeted filters for
-  pick/changes/integrate/streams/diff2/query forms passed individually)
+  total: 1069 passed, 0 failed, 1 ignored (existing ignored test)
+  (all previous passing suites remain green; the new focused tests and the
+  updated diff2/metadata/integrate/verify cases passed individually and in the
+  full run)
 
 cargo build --release --locked -p forcecraft: success.
 
 Checks:
   ./scripts/check-original-prose.sh: ok
-  scripts/check-evidence-index.sh: ok (after adding 1874-1877)
+  scripts/check-evidence-index.sh: ok (after updating 1874-1877)
   git diff --check: clean
 
 Changed files:

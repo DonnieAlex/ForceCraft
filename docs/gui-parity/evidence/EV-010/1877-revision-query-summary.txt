@@ -1,5 +1,5 @@
 Revision query semantics summary (issue #748)
-Date: 2027-01-01
+Date: 2027-01-01; review follow-up verified 2027-01-02
 
 Acceptance checklist
 --------------------
@@ -23,14 +23,26 @@ Acceptance checklist
     ... remains recursive; no accidental widening of wildcard or bare-name
     cases; existing parity wildcard cases preserved.
 [x] Special names containing @ # % * are escaped in depot paths as %40 %23
-    %25 %2A and decoded for workspace paths (decision 0017); foreign add
-    without -f uses the reference refusal; legacy raw names stay reachable;
+    %25 %2A and decoded for workspace paths (decision 0017); escaping applies
+    to the depot-relative portion after cwd/view mapping; a persisted
+    escaped_paths marker distinguishes encoded names from legacy raw names
+    (unmarked legacy names keep raw local spelling, are refused as existing
+    collisions and are never rewritten); foreign add and status/reconcile
+    without -f use the reference refusals; -f allows status/reconcile adds;
     live checks match.
-[x] streams -F/-T/-u handling, expression parsing/errors and canonical
-    fields; --meta retained; empty server streams message preserved.
-[x] merge/copy -S mapping/flow/direction/parent/outstanding-merge errors and
+[x] streams -F/-T/-u handling, reference ! semantics and depth cap,
+    expression parsing/errors, -m value validation, --viewmatch option token,
+    canonical fields, separate Update/Access timestamps, -U/fresh-stream
+    messages and reference usage; --meta retained.
+[x] merge/copy -S mapping/flow/direction/parent/outstanding-merge errors
+    (fully covering child is not blocked), root and target/client/branch view
+    diagnostics, -P-without-S usage-only errors, target revision limits and
     missing-argument refusal; sync revision forms verified.
-[x] Full server tests 1060 passed, 0 failed, 1 ignored; release build passed;
+[x] Review follow-up: verify selector warning matrix, pick embedded mark
+    messages, diff2 missing-side/both-none/empty-operand behavior and
+    adjacent-wildcard refusal across all query commands matched reference
+    probes and tests.
+[x] Full server tests 1069 passed, 0 failed, 1 ignored; release build passed;
     parity-server 355 passed, 0 failed, 0 known of 355; original-prose,
     evidence-index and git diff --check clean.
 [x] No Client/Gui/GuiGpui, release files, root README, PARITY/Server/PARITY
@@ -45,9 +57,12 @@ Residual differences and boundaries
 - merge/copy -S models share/isolate stream paths and common flow checks;
   full stream-spec copy (-As/-Af), complete import/exclude/remapped view
   generation and integrate -S are not implemented here.
-- streams -F supports field truthiness, = patterns with *, !, (), & and
-  whitespace AND, and |; --viewmatch consumes its argument without filtering;
-  -U preserves ForceCraft's archived row shape; usage prose is original.
+- streams -F supports field truthiness, = patterns with *, parentheses, &,
+  whitespace AND and | with reference ! semantics (!Field always false and
+  any !(...) makes the expression match nothing) and a recursion depth cap;
+  --viewmatch consumes its argument without filtering; -U preserves
+  ForceCraft's archived row shape; streams, copy and merge usage strings match
+  the reference while other usage prose remains original clean-room wording.
 - changes --stream recognises new stream changes by stored stream pointers and
   legacy stream-save/delete records by wording; a user-created ordinary
   changelist with the exact stream-save wording and no files could also be
@@ -55,8 +70,11 @@ Residual differences and boundaries
 - diff2 reports no type labels on a <none> header as the reference does and
   accepts only single non-range selectors; range/comparison forms are refused
   with 805378146.
-- Special-name escaping is server-side add/reconcile and workspace mapping;
-  legacy raw names are not rewritten.  Query inputs use encoded depot spellings
-  for escaped files.
+- Special-name escaping is server-side add/reconcile and workspace mapping
+  with the persisted escaped_paths marker; unmarked legacy raw names are not
+  rewritten and keep raw local spelling.  Snapshots without the marker treat
+  stored paths as legacy raw (no automatic decode); extra development
+  encodings created without the marker need an explicit migration.  Query
+  inputs use encoded depot spellings for escaped files.
 - Usage strings remain ForceCraft's original clean-room wording; field/option
   tokens, primary messages and exit statuses follow the reference.

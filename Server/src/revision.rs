@@ -47,6 +47,81 @@ pub(super) fn selector_is_range(selector: &str) -> bool {
     selector.contains(',') || split_compare(selector).0.is_some()
 }
 
+/// Whether two wildcard tokens (`*` or `...`) touch with nothing between them.
+pub(super) fn adjacent_wildcards(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let wildcard_at = |at: usize| -> Option<usize> {
+        if bytes.get(at) == Some(&b'*') {
+            Some(1)
+        } else if bytes[at..].starts_with(b"...") {
+            Some(3)
+        } else {
+            None
+        }
+    };
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(len) = wildcard_at(at) {
+            if wildcard_at(at + len).is_some() {
+                return true;
+            }
+            at += len;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+/// How a selector after its mark is classified for archive verification
+/// warnings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectorKind {
+    Rev,
+    Change,
+    Time,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SelectorShape {
+    pub kind: SelectorKind,
+    pub op: Option<Compare>,
+    pub range: bool,
+    /// A comma range whose parts are all the same number.
+    pub equal_range: bool,
+}
+
+/// Classify a selector including its leading `#` or `@`.
+pub(super) fn selector_shape(selector: &str) -> Option<SelectorShape> {
+    let (mark, body) = selector.split_at_checked(1)?;
+    let (op, rest) = split_compare(body);
+    let range = rest.contains(',');
+    let parts: Vec<&str> = rest.split(',').collect();
+    let equal_range = range && parts.len() > 1 && parts.iter().all(|part| *part == parts[0]);
+    match mark {
+        "#" => Some(SelectorShape {
+            kind: SelectorKind::Rev,
+            op,
+            range: body.contains(','),
+            equal_range: false,
+        }),
+        "@" => {
+            let first = parts.first().copied().unwrap_or(rest);
+            let first_time = first.is_empty()
+                || first == "0"
+                || first == "now"
+                || selector_date_seconds(first).is_some();
+            Some(SelectorShape {
+                kind: if first_time { SelectorKind::Time } else { SelectorKind::Change },
+                op,
+                range,
+                equal_range,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The first revision mark in a typed operand, if any.
 pub(super) fn find_mark(typed: &str) -> Option<(usize, char)> {
     typed.char_indices().find(|(_, ch)| matches!(ch, '#' | '@'))

@@ -75,13 +75,25 @@ fn held_rows(st: &State, client: &str) -> HashMap<String, u32> {
 }
 
 fn mark(st: &State, client: &str, kind: char, text: &str) -> Result<Mark, Refusal> {
-    if text.is_empty() || (kind == '@' && text.contains(['@', '#'])) {
+    if text.is_empty()
+        || (kind == '@' && text.contains(['@', '#']))
+        || (kind == '#' && text.contains('#'))
+    {
         let words = "Unintelligible revision specification '%arg%'.";
-        return Err(("822155366", words, vec![("arg", text.to_string())]));
+        let shown = if text.starts_with('#') { "" } else { text };
+        return Err(("822155366", words, vec![("arg", shown.to_string())]));
     }
     let (comparison, rest) = revision::split_compare(text);
     if kind == '#' {
         if let Some(comparison) = comparison {
+            if comparison == Compare::Eq {
+                match rest {
+                    "head" => return Ok(Mark::Head),
+                    "none" => return Ok(Mark::None),
+                    "have" => return Ok(Mark::Held(held_rows(st, client))),
+                    _ => {}
+                }
+            }
             let number = if rest.is_empty() {
                 Some(0)
             } else {
@@ -170,8 +182,29 @@ pub(super) fn refuses_revision_spec(st: &State, cwd: &str, typed: &str) -> Optio
     ))
 }
 
+/// Adjacent wildcard tokens have no meaning in a depot pattern.
+pub(super) fn wildcard_juxtaposition(typed: &str) -> Option<Refusal> {
+    let path = revision::split_mark(typed).map_or(typed, |(path, _, _)| path);
+    if revision::adjacent_wildcards(path) {
+        return Some((
+            "824643658",
+            "Senseless juxtaposition of wildcards in '%arg%'.",
+            vec![("arg", path.to_string())],
+        ));
+    }
+    None
+}
+
+/// The shared operand checks for commands that take whole files only.
+pub(super) fn refuses_operand(st: &State, cwd: &str, typed: &str) -> Option<Refusal> {
+    wildcard_juxtaposition(typed).or_else(|| refuses_revision_spec(st, cwd, typed))
+}
+
 impl Pick {
     pub fn parse(st: &State, client: &str, cwd: &str, typed: &str) -> Result<Pick, Refusal> {
+        if let Some(refusal) = wildcard_juxtaposition(typed) {
+            return Err(refusal);
+        }
         let (path, marks) = split(st, cwd, typed);
         let (mut low, mut high) = (None, Mark::Head);
         let mut filters: Vec<(bool, Mark)> = Vec::new();

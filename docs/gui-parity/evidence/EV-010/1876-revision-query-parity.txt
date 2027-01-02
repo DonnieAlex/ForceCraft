@@ -1,14 +1,15 @@
 Revision specifier and query parity run (issue #748)
-Date: 2027-01-01
+Date: 2027-01-01; review follow-up verified 2027-01-02
 
 Command:
   P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4d \
   P4BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server/p4 \
   scripts/parity-server.sh --keep --timeout 20
 
-Final result:
+Final result (review follow-up rerun 2027-01-02):
   parity-server: 355 passed, 0 failed, 0 known differences, 355 total
   exit status 0
+  scripts/parity-server.known remains empty; no known labels were added.
 
 History:
 - First run after the implementation: 354 passed, 1 failed, 0 known of 355;
@@ -33,3 +34,14 @@ Additional differential probes (not part of the parity matrix):
   edit/revert/print/sync of encoded names, changes --stream/--nostream,
   streams -F/-T/-u and merge/copy -S direction/blocker/missing-argument
   messages.
+- Review follow-up reference probes used to pin the fixes: verify -q -A
+  warning matrix (#/@ comparisons, equal/mixed ranges, zero/date/now);
+  streams ! terms/groups, -m bad values, --viewmatch missing arg, -U and
+  filtered empty lists, Update/Access timestamps; pick embedded marks; diff2
+  missing-side and both-none reasons/empty operand; adjacent wildcard
+  refusals across all listed commands and dirs arg; copy/merge -S root,
+  target-view/client-view/branch-view diagnostics, empty-stream and target
+  revision limits; foreign status/reconcile wildcard warning and -f add;
+  special-character workspace-root add; legacy raw %XX/@ local mapping and
+  collision refusal.  The full server suite (1069 passed, 1 ignored) and the
+  parity rerun above are green after these fixes.

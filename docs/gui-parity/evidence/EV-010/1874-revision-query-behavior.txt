@@ -1,5 +1,5 @@
 Revision specifiers, wildcards and special names (issue #748)
-Date: 2027-01-01
+Date: 2027-01-01; review follow-up verified 2027-01-02
 Decisions: docs/decisions/0015-listing-wildcards.md,
            docs/decisions/0016-workspace-root-trust.md,
            docs/decisions/0017-depot-name-escaping.md
@@ -74,10 +74,16 @@ fstat, sizes, filelog and diff2
   "no revision(s) below that revision." (554768788).
 - diff2 parses with the shared Pick parser.  Single #N/#head/#have/#none/#0 and
   single @N/@date/@now select a revision; missing revisions and #0 render
-  <none> (both none reports 554768782, exit 0).  Any comma or comparison
-  operator is refused with 805378146 "A revision range cannot be used here."
-  Invalid #x/@nope keep reference messages.  Before, #99 was an error and @
-  forms were ignored or misread.
+  <none>.  A missing file is an empty <none> side, not an error: left missing
+  uses 301996253 "==== <none> - %depotFile%%depotRev% ====", right missing
+  uses 301996252 "==== %depotFile%%depotRev% - <none> ===".  When neither side
+  has a revision the left side supplies the reason: missing file gives
+  554768759 "[%argc% - no|No] such file(s)." and a missing revision/#0 gives
+  554768782 "no file(s) at that revision." (argc is the left typed operand).
+  An empty operand gives 805378144 "An empty string is not allowed as a file
+  name."  Any comma or comparison operator is refused with 805378146 "A
+  revision range cannot be used here."  Invalid #x/@nope keep reference
+  messages.  Before, #99 was an error and @ forms were ignored or misread.
 
 #0 across queries
 -----------------
@@ -134,21 +140,34 @@ Without -f the reference refuses with:
 and exits 1.  A local path with @/# is read as a revision mark; the encoded
 depot spelling (for example //depot/special/a%40b.txt) is the query path.
 
-After #748:
-- add and reconcile-add encode % @ # * (percent first) before the view
-  mapping; the encoded depot name is stored and returned; local paths remain
-  unescaped; work records and sync paths decode the four escapes in one
-  pass so %2540 becomes %40, not @.
+After #748 (updated by the 2027-01-02 review follow-up):
+- add and reconcile-add map the local path through cwd/view to its depot path,
+  then encode only the depot-relative portion (% @ # * as %25 %40 %23 %2A,
+  percent first); workspace-root characters stay unescaped, so an absolute
+  operand under a root/cwd containing @ # % * still maps to //depot/<name>.
+  The encoded depot name is stored and returned; local paths remain
+  unescaped.  The path is recorded in the persisted state `escaped_paths`
+  marker; local path mapping decodes the four escapes in one pass (%2540 ->
+  %40, not @) only for marked encoded paths.
 - the reference refusal wording is emitted for a foreign client without -f;
   ForceCraft's own client keeps its no-f add path and stores the same
-  escaped depot name.
+  escaped depot name.  Foreign status/reconcile on an untracked special name
+  without -f emit code 553917093 "%file% - can't reconcile filename with
+  wildcards [@#%*]. Use -f to force reconcile." (file is the encoded depot
+  path when no operand was typed, otherwise the relative local operand) and
+  open nothing; status/reconcile accept -f and then preview or open the
+  escaped add (e.g. //depot/new%40x.txt#1 - opened for add).
 - fstat clientFile, have, where local path and sync output/write the
-  unescaped local name; depotFile/clientFile-in-depot stay encoded.
+  unescaped local name for marked paths; depotFile/clientFile-in-depot stay
+  encoded.
 - files/print/fstat/filelog/annotate/grep/sizes match encoded names; * is
   still a one-folder wildcard; %2A names the literal * file.
-- a raw legacy depot path already in state (for example //depot/legacy@raw)
-  stays reachable through the existing known-path split and is not rewritten;
-  new encoded names never collide with raw legacy names.
+- a raw legacy depot path already in state (for example //depot/legacy@raw
+  or //depot/legacy%40raw.txt) stays reachable through the existing
+  known-path split, is not rewritten, keeps its raw local spelling (no decode
+  for unmarked paths), and is not overwritten: a new escaped name that
+  collides with an existing legacy raw spelling is refused as an existing
+  file, and markers are not written for refused paths.
 Live checks with the reference client against the working server reproduced
 all encoded names, raw workspace names, refusal wording and print/edit/revert
 behavior.
@@ -157,24 +176,44 @@ Streams -F/-T/-u
 ----------------
 Reference usage accepts -F filter, -T fields, -m max, -a, -U and
 --viewmatch; -u is refused with 822150148 "Invalid option: -u." plus usage
-805379459.  -F takes one expression (space and & mean AND, | means OR, !
-negates, parentheses group, field=pattern matches case-sensitively with *
-wildcards) and parse errors use 822153257 "Expression parse error at
-'%line%'."; a missing argument uses 822150149 "Option: -F needs argument.".
--T prints client-FstatInfo records in canonical field order (Stream, Update,
-Access, Owner, Name, Parent, Type, desc, Options, firmerThanParent,
-changeFlowsToParent, changeFlowsFromParent, baseParent, ParentView), ignoring
-unknown fields and still sending empty records per stream.
+805379459.  -F takes one expression (space and & mean AND, | means OR,
+parentheses group, field=pattern matches case-sensitively with * wildcards)
+and parse errors use 822153257 "Expression parse error at '%line%'."; a
+missing argument uses 822150149 "Option: -F needs argument.".  Reference ! is
+not boolean negation: a !Field term always matches no rows (!Owner,
+!Type=mainline, !Name=dev all return no rows, exit 0); an expression
+containing !(...) anywhere returns no rows, exit 0 (!(Type=mainline),
+!(Name=dev) | Type=mainline); OR still works around !Field terms
+(Type=development | !Name=nobody lists the development streams;
+!Name=dev | Type=mainline lists mainline; Type=mainline | !Type=mainline
+lists mainline).  Deeply nested parentheses or ! prefixes are bounded and
+return the normal 822153257 parse error rather than recursing without limit.
+-m requires a non-negative integer: -m x and -m -1 return 822150177
+"Option: -%option% needs a non-negative integer argument." with option m and
+usage 805379459; a missing --viewmatch argument uses 822150149 with option
+-viewmatch so the rendered message names --viewmatch.  -U with no archived
+streams (including a fresh server with no streams) returns 554768892
+"[%argc% - no|No] such stream."; a fresh server with -F also returns it,
+while a filter matching none of existing active streams is silent.  Update
+and Access are separate timestamps: creation sets both, an update advances
+Update and preserves Access, shown by streams -T Update/Access and the
+stream -o spec.  -T prints client-FstatInfo records in canonical field order
+(Stream, Update, Access, Owner, Name, Parent, Type, desc, Options,
+firmerThanParent, changeFlowsToParent, changeFlowsFromParent, baseParent,
+ParentView), ignoring unknown fields and still sending empty records per
+stream.
 
-After #748 the streams handler parses these options: -F evaluates the same
-basic expression grammar, -T sends the filtered canonical fields (including
-computed baseParent/flows/firmerThanParent and a newline-terminated desc),
--u and unknown options return the reference option message and usage code,
--F/-T/-m missing arguments return 822150149, -U retains the archived list,
+After #748 the streams handler parses these options: -F evaluates the
+reference basic expression grammar including the ! rules above with a
+recursion depth cap, -T sends the filtered canonical fields (including
+computed baseParent/flows/firmerThanParent, separate Access and a
+newline-terminated desc), -u and unknown options return the reference option
+message and usage code, -F/-T/-m/--viewmatch missing arguments return
+822150149 (or 822150177 for a bad -m value), -U returns archived rows or the
+no-such-stream message, the usage text and tokens match the reference,
 --meta remains the ForceCraft desktop extension, and a fresh server with no
-streams still reports "No such stream." for a plain list.  Probes with
-matching fixtures showed identical rows/fields; usage prose is ForceCraft's
-own.
+streams reports "No such stream." for a plain or filtered list.  Probes with
+matching fixtures showed identical rows/fields.
 
 merge/copy -S
 -------------
@@ -195,9 +234,28 @@ development //streams/dev (toparent fromparent):
     'copy' or 'merge' changes in this direction."
   -r reverses the generated branch view; -P overrides the parent (unknown
     parent gives the unknown-stream refusal); -F bypasses flow checks;
-    missing -S/-P argument gives 822150149 and usage 805379522; a target not
-    in the client view reports "No target file(s) in both client and branch
-    view."
+    missing -S/-P argument gives 822150149 and usage 805379522 (copy) or
+    805379595 (merge) with the reference usage prose; -P without -S prints
+    only that usage line and exits 1 (no "Missing/wrong number" line).
+Target diagnostics and limits (review follow-up):
+  - a target operand outside the client root gives 839061543 "Path '<arg>'
+    is not under client's root '<root>'." and exits 1.
+  - no pairs found (found==0) gives 554768759 "No such file(s).", exit 0,
+    even with an explicit target.
+  - found pairs but none in view with no operands gives 571545968
+    "[%argc% - no|No] target file(s) in both client and branch view."
+    (rendered "No target file(s) in both client and branch view."), exit 0.
+  - explicit target not in the client view gives 571546077
+    "[%argc% - file(s)|File(s)] not in client view."; copy argc is empty
+    ("File(s) not in client view."), merge argc is the typed operand.  An
+    explicit target in the client view but outside the branch target mapping
+    gives 571546079 "[%argc% - no|No] target file(s) in branch view." (copy
+    argc empty, merge argc typed).
+  - a #rev/@change limit on a -S target operand is carried into the request
+    and caps the source revisions considered.
+  - the outstanding-merge blocker triggers when a parent file has a missing
+    child copy or child revisions not yet covering the parent; a child that
+    already covers every parent revision no longer blocks a clean copy.
 Before #748, merge/copy -S was refused with a custom message.  After #748,
 request_stream builds mappings from the stream Paths (share/isolate, simple
 root-relative paths), applies the flow/direction checks, parent/unknown
@@ -217,6 +275,36 @@ messages were missing or wrong.  After, the shared parser handles all forms;
 the 24-case selector matrix on sync -n matched the reference, including
 folder and cwd-relative operands and #0 deletion.
 
+Review follow-up: marks, wildcards, verify warnings and diff2
+-----------------------------------------------------------
+- verify -q -A selector warnings are classified by the shared selector shape
+  helper: #=N/#=0/#=none -> 554768782 file(s) at that revision; #>N/#>=N/
+  #1,2/#2,#3/#1,1 -> 554768777 revision(s) above that revision; #<N/#<=N/
+  #0/#none/#N -> 554768788 revision(s) below that revision; @>N/@>=N/
+  @1,2/@>1,3/@3,1 -> 554768773 above those at that changelist number; @<N ->
+  554768784 below those at that changelist number; @N/@=N/@<=N/@1,1/
+  @=1,2/@=1,=2 -> 554768778 file(s) at that changelist number; @0/@=0/@now/
+  @=now/@date/@=date/@<=date and @=0,1/@<=0,1 -> 554768779 file(s) as of
+  that date; @<date/@<now/@<0,1 -> 554768785 before that date; @>date/
+  @>=date/@>now/@0,1/@>0,1/@>=0,1 -> 554768774 revision(s) after that date.
+  Unknown/missing archive paths without a selector keep 554768759.  Pick
+  accepts #=head/#=have/#=none for those selectors.
+- Pick mark parsing reports embedded separators with reference codes:
+  #1#2/@1#2 -> 822155366 "Unintelligible revision specification '1#2'.";
+  @1@2 -> '1@2'; #1,2#3 -> '2#3'; @1,2@3 -> '2@3'; a leading '#' after the
+  first mark (##2, @#2) reports an empty arg; #1@2 and #@2 remain
+  822155281 "Invalid revision number '1@2'." / "'@2'".
+- Adjacent wildcard tokens (* or ... touching with no separator: **, ***,
+  *..., ...*, a**b) are refused with 824643658 "Senseless juxtaposition of
+  wildcards in '%arg%'." where arg excludes the revision selector
+  (//depot/**/*.txt#1 -> //depot/**/*.txt).  This is enforced across files
+  (including send_files), print, fstat, sizes, changes, sync, filelog,
+  annotate, grep, have, where, opened, resolved, integrated and dirs; dirs
+  //depot/** reports arg //depot/**/....  Spaced wildcards such as
+  //depot/... ... remain accepted.
+- diff2 missing-side and both-none behavior (301996253/301996252/554768759/
+  554768782/805378144) is described in the diff2 section above.
+
 Residual boundaries
 -------------------
 - Decision 0016 is recorded only; Client/src/session.rs is off-limits to
@@ -225,10 +313,16 @@ Residual boundaries
 - merge/copy -S implements share/isolate root-relative mappings and common
   flow checks; stream-spec copy (-As/-Af) and full import/exclude/remapped
   stream view generation, and integrate -S, remain outside this change.
-- Stream filter -F covers field truthiness, = patterns with *, !, (), &,
-  whitespace AND and |; --viewmatch consumes its argument but does not
-  filter.  -U keeps ForceCraft's archived row shape.
-- Usage prose is ForceCraft's own clean-room wording; option/field tokens,
-  primary error sentences and exit statuses match the reference.
-- Escaping covers the server's add/reconcile/workspace mapping and stored
-  legacy raw paths; Client/** changes are out of scope.
+- Stream filter -F covers field truthiness, = patterns with *, parentheses,
+  &, whitespace AND and | with reference ! behavior (!Field always false,
+  any !(...) makes the expression match nothing) and a recursion depth cap;
+  --viewmatch consumes its argument but does not filter.  -U keeps
+  ForceCraft's archived row shape.
+- Streams, copy and merge usage prose now matches the reference; other
+  command usage prose remains ForceCraft's clean-room wording where its
+  option/field tokens, primary error sentences and exit statuses match.
+- Escaping covers the server's add/reconcile/workspace mapping, the persisted
+  escaped_paths marker for new encoded names and stored legacy raw paths;
+  snapshots without the marker treat existing names as legacy raw (no
+  automatic decode), and extra development encodings without the marker need
+  an explicit migration.  Client/** changes are out of scope.

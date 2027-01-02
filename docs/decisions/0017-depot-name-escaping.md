@@ -41,16 +41,23 @@ files already stored under raw names remain reachable?
 
 ### A. Encode on add, decode only for workspace paths (chosen)
 
-Complexity: small and server-side. On add and reconcile-add, convert a local
-name to its depot path by escaping `%` first and then `@`, `#` and `*`. Keep
-all stored depot names and depot-facing replies encoded. When mapping a depot
-path to a local workspace path, decode only those four `%XX` sequences in one
-pass. Query patterns match against encoded depot names, so wildcard matching
-is unaffected and literal names can be named with `%XX`. Existing raw names
-are not rewritten; known-path split logic keeps them addressable.
+Complexity: small and server-side. On add and reconcile-add, map the workspace
+path through the cwd and view to a depot path, then escape `%` first and `@`,
+`#` and `*` only in the depot-relative portion. Keep all stored depot names
+and depot-facing replies encoded. Record every path this server escaped in a
+persisted `escaped_paths` state marker; when mapping a marked depot path to a
+local workspace path, decode only those four `%XX` sequences in one pass.
+Unmarked depot paths are legacy raw names and keep their raw local spelling.
+Query patterns match against encoded depot names, so wildcard matching is
+unaffected and literal names can be named with `%XX`. Existing raw names are
+not rewritten; known-path split logic keeps them addressable.
 
 Failure modes: a name whose text already looks like `%40` is escaped again
-(`%2540`) so distinct local names never collide in the depot. Depot paths in
+(`%2540`) so distinct local names never collide in the depot. A legacy raw
+name can spell the same string as a new escaped name (`a@b` locally becomes
+`//depot/a%40b`, which an old server could already hold as a raw `%40` name);
+add refuses the existing tracked file rather than overwriting it, and a raw
+legacy `@`/`#` spelling is checked as the same collision. Depot paths in
 queries must use the escaped spelling for a new file; a raw local path with
 `@` or `#` is still read as a revision specifier, as on the reference.
 
@@ -75,13 +82,23 @@ file; existing references stop resolving.
 ## 4. Decision
 
 - Store new names escaped with uppercase `%25`, `%40`, `%23` and `%2A` in the
-  depot, with `%` escaped first.
-- Keep depot listings and depot-facing fields encoded; map `%XX` back to the
-  original characters for local workspace paths (`clientFile`, `have`,
-  `where` local path, sync/create/delete paths) in a single decoding pass.
+  depot, with `%` escaped first, after mapping the local path to its depot
+  path so workspace-root path components are never escaped as file names.
+  Record the resulting depot paths in the persisted `escaped_paths` state
+  marker (absent in older snapshots means no paths are marked).
+- Keep depot listings and depot-facing fields encoded; for marked paths map
+  `%XX` back to the original characters for local workspace paths
+  (`clientFile`, `have`, `where` local path, sync/create/delete paths) in a
+  single decoding pass. Unmarked legacy raw names keep their raw `%XX` local
+  spelling and are not rewritten.
 - Preserve the reference refusal for a reference client adding such a name
-  without `-f`. ForceCraft's own client keeps its existing no-`-f` add path
-  and gets the same escaped depot name.
+  without `-f`, and for foreign `status`/`reconcile` without `-f` (`553917093`
+  "can't reconcile filename with wildcards ... Use -f to force reconcile.");
+  `status`/`reconcile` accept `-f` to allow the escaped add. ForceCraft's own
+  client keeps its existing no-`-f` add path and gets the same escaped depot
+  name.
+- Refuse to overwrite a legacy raw file whose depot spelling collides with a
+  newly escaped name (and the raw `@`/`#` spelling of the same local name).
 - Keep raw legacy depot names reachable: do not rewrite them, and prefer a
   known literal file path when splitting a typed operand.
 - Query inputs use the depot spelling; `%2A` matches a literal `*` and `*`
@@ -92,6 +109,13 @@ file; existing references stop resolving.
 - Adding `a@b`, `a#b`, `a%b` or `a*b` produces `a%40b`, `a%23b`, `a%25b` and
   `a%2Ab` in the depot while the workspace keeps the original file names.
 - A local `a%40b` and a local `a@b` remain distinct depot names
-  (`a%2540b` and `a%40b`).
-- Tests cover encoding, decoding, foreign refusal wording, exact and wildcard
-  queries, restart persistence and legacy raw-name reachability.
+  (`a%2540b` and `a%40b`), while an existing raw legacy `%40` name blocks the
+  colliding new add instead of being replaced.
+- Snapshots written before the marker was introduced treat stored paths as
+  legacy raw names (no automatic decode). Because this decision ships in the
+  same unmerged #748 change, no released encoding exists to migrate; any
+  development snapshot that already created encoded names without the marker
+  needs an explicit follow-up migration or a fresh add.
+- Tests cover encoding inside a special-character workspace root, marker
+  persistence and decoding, foreign refusal wording and `-f`, exact and
+  wildcard queries, legacy raw reachability and collision refusal.
