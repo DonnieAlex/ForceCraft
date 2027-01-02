@@ -18,8 +18,17 @@ Case or form                       Reference behavior and after #749
 --tab=N                            accepted; implies alignment and sets N; the
                                    first of -T/--tab sets the width (later one
                                    ignored)
---tab=N range                      N=1..80 accepted; 0, non-numeric, negative
-                                   and >80 fall back to 8; bare --tab uses 8
+--tab=N parsing                    leading blanks skipped, optional sign, then
+                                   leading digits with trailing junk ignored.
+                                   Positive 1..80 accepted; zero, no digits and
+                                   positive >80 fall back to 8. Negative values
+                                   are accepted and used by absolute-width
+                                   modulo padding (-1 gives no padding; -81,
+                                   -100 and -1000 pad), while -0 falls back to
+                                   8. 20-digit signed overflow matches the
+                                   reference too (positive overflow has no pad,
+                                   negative overflow falls back to 8); bare
+                                   --tab uses 8
 Align field width                  plain label padding = (tab - 2 - label_len)
                                    mod tab, so font-line labels can wrap for
                                    very small tabs
@@ -37,22 +46,41 @@ Tagged header with -q              tagged rows still carry depotFile/rev/change/
 Tagged -I chain                    fields follow data in the same line record:
                                    depotFile0/upper0/lower0, depotFile1/...;
                                    suffix 0 is the annotated file, then each
-                                   integration source recursively; upper/lower
-                                   are revision numbers within each file
-Repeated equal lines               old x/y/x/y to new y/x/y/x pairs the earliest
-                                   old lines with the latest new lines:
-                                   reference `2: y, 1: x, 1: y, 1: x` and
-                                   -a `2-2 y, 1-2 x, 1-2 y, 1-2 x, 1-1 y`;
-                                   before #749 ForceCraft paired the latest old
-                                   lines and produced the mirror attribution
+                                   integration source recursively. Without -c,
+                                   bounds are revision numbers within each file;
+                                   with -c, bounds are change numbers. The
+                                   target entry is the target line's first/last
+                                   revision or change, and source entries carry
+                                   their own recursive bounds
+Merged shared lines                -I keeps a pre-existing target line's own
+                                   attribution and chain when the merge source
+                                   has identical text; only newly introduced
+                                   target lines take the source attribution and
+                                   source chain. An existing chain entry for the
+                                   source depot refreshes its upper bound when
+                                   the source later changes
+-I recursion depth                 no fixed 32-child cap; a 40-file branch chain
+                                   attributes to the original change and emits
+                                   depotFile0..depotFile39; visited-key cycle
+                                   protection remains
+Repeated equal lines               old x/y/x/y to new y/x/y/x matches the
+                                   reference `2: y, 1: x, 1: y, 1: x` and -a
+                                   `2-2 y, 1-2 x, 1-2 y, 1-2 x, 1-1 y`; the
+                                   c3 fixture c/a/c/a/c/b -> a/c matches the
+                                   reference middle-split duplicate choice.
+                                   All 16 curated pair fixtures and all 517
+                                   single-line/short tie probes match; residual
+                                   duplicate ties in randomized inputs are
+                                   listed below
 Repeated a/a/a                     a/a/a -> a -> a/a matches the reference
                                    rev/gone ordering (`1-3 a, 3-3 a, 1-1 a,
                                    1-1 a` with -a)
 Moves, branches, merges            -i follows branch/move source history;
                                    -I additionally follows merges/copies and
                                    attributes each line to its origin change; copy
-                                   chains and two-level branch/merge fixtures
-                                   match plain, -a, -q, -u and tagged output
+                                   chains, move chains, branch+merge fixtures and
+                                   shared-text merge fixtures match plain, -a,
+                                   -q, -u, -c and tagged output
 Multiple files                     one header per file in operand order, then
                                    that file's lines; -q omits only headers;
                                    missing operands report `path - no such
@@ -66,33 +94,66 @@ Type per revision                  a file changed from text to binary via
                                    reopen -t and submit reports `(text)` for #1
                                    (and prints lines) and `(binary)` for #2;
                                    default #2 prints `(... files differ ...)`,
-                                   -t prints the binary lines; tagged type field
-                                   follows the selected revision. Stores a
-                                   revision file_type on submit/reopen paths and
-                                   falls back to head_type for legacy records.
-Before #749                      -I and -T were refused; repeated-line
+                                   -t prints the binary lines. Per-selected-
+                                   revision types match reference for annotate
+                                   (including header), grep, print (plain, -q
+                                   and tagged), tagged describe,
+                                   filelog (plain and tagged), files (plain and
+                                   tagged, including #rev selection), and fstat
+                                   (plain, -T and tagged, including #rev and
+                                   #=rev). Unsubmit restores the previous head
+                                   type on the file and keeps the removed
+                                   revision's type on the shelf; resubmit appends
+                                   edits and new adds using the shelf type for
+                                   both the revision and head type, with head or
+                                   text fallback for legacy shelves. Stores a
+                                   revision file_type on submit/reopen/branch/
+                                   integrate/archive/shelf paths and falls back to
+                                   head_type for legacy records.
+Before #749                        -I and -T were refused; repeated-line
                                    alignment used the opposite tie-break;
                                    per-revision type was always head_type;
-                                   tagged -q dropped header fields.
+                                   filelog/files/fstat treated selected revisions
+                                   as head type; tagged -q dropped header fields.
 
 Grep matrix
 -----------
 Case                               Reference behavior and after #749
-NUL in a line                      bytes before the first NUL of the file form
-                                   the searchable prefix; a nonempty line prefix
-                                   before that NUL is processed truncated at NUL,
-                                   and the rest of the line/file is ignored
+NUL in a line                      bytes before the first NUL are the searchable
+                                   prefix; a nonempty line prefix is processed
+                                   truncated at NUL. Subsequent physical lines
+                                   after the first NUL are not matched or
+                                   emitted, except the final unterminated tail
+                                   described below, but all raw post-NUL physical
+                                   lines are still length-checked. A line over
+                                   4096 bytes reports `depotFile#rev - line N:
+                                   maximum line length of 4096 exceeded` with N
+                                   equal to prefix processed lines + 1, even if
+                                   the line is after a NUL. -s suppresses the
+                                   error while keeping already emitted output;
+                                   -v can emit prefix lines before the error
 Unterminated tail after NUL        when the file does not end with a newline and
                                    a newline occurs after the first NUL, the bytes
                                    after the last newline are processed as one
                                    final line, truncated at its first NUL and
-                                   numbered after the prefix lines
+                                   numbered after the prefix lines; an overlong
+                                   final tail also reports the 4096 error. Reading
+                                   is bounded by the maximum line length (no
+                                   unbounded tail drain)
 Trailing-newline case              a file ending with a newline after NUL has no
                                    final tail line
+Names modes with long/NUL files    -l/-L stop early after a match on an ordinary
+                                   line, so a later long line does not report an
+                                   error. A match on a NUL-truncated prefix line
+                                   continues scanning the post-NUL content, so a
+                                   later overlong raw line still reports its
+                                   error; -l already emitted the filename while
+                                   -L emits nothing
 NUL + -t                           -t enables binary types as well as searching
                                    NUL-bearing text; default binary file reports
                                    `path - no file(s) of type text.` on stderr
-                                   with exit 0 and no tagged rows
+                                   with exit 0 and no tagged rows; selected
+                                   revisions use their own text/binary type
 -F -i -e ''                        matches nothing (exit 0): no plain rows, no
                                    tagged rows, -l lists no file, -L lists the
                                    file, -v prints every line with no match
@@ -105,13 +166,21 @@ NUL + -t                           -t enables binary types as well as searching
                                    ...; context adds type before/match/after
                                    only when after+before > 0
 -ztag position iteration           after a match at [b,e), the next search
-                                   starts at e+1; empty matches advance by one:
-                                   a on aaaa -> (0,1),(2,3); ab on ababab ->
-                                   (0,2),(4,6); empty pattern -> all 0..len
-                                   positions; -i reports original-line offsets;
-                                   -v and context non-match rows have no
-                                   positions; before #749 only matchBegin0/End0
-                                   at the first place were emitted
+                                   starts at e+1 on the suffix window (empty
+                                   matches likewise advance by one): a on aaaa ->
+                                   (0,1),(2,3); ab on ababab -> (0,2),(4,6);
+                                   empty pattern -> all 0..len positions; -i
+                                   reports original-line offsets; -v and context
+                                   non-match rows have no positions. A pattern
+                                   whose raw text starts with `^` reports only
+                                   the first match on the full line per line
+                                   (`^` on aaaa -> (0,0), `^a` -> (0,1),
+                                   `^a|x` on aaxa -> only (0,1)); other patterns
+                                   use suffix windows so `\<`, `\<a`, `a|^` and
+                                   `x|^a` reset window anchors as the reference
+                                   does (`a|^` on aaaa -> (0,1),(2,3),(4,4)).
+                                   Before #749 only matchBegin0/End0 at the
+                                   first place were emitted
 Refusals and exit status            invalid regex/options/flags, missing operand
                                    or empty filename, context over 1000 and
                                    missing files keep the reference code/status
@@ -122,31 +191,35 @@ Before #749                        NUL bytes were searched as content and later
                                    every line; tagged rows lacked later match
                                    pairs.
 
-Differential results (reference vs working, normalized run dates/times only)
-----------------------------------------------------------------------------
+Differential results (reference vs working, normalized run dates/times/paths)
+-----------------------------------------------------------------------------
 - 98 annotate scenarios (basic, repeated lines, -a, -q, -u, -c, tags, -T,
   --tab variants and ordering, -I branch/move/copy/chain/limit/deleted/tagged,
-  type changes, multiple files): all matched except intentional original
-  usage prose on the -I+-i refusal.
-- 16 extra annotate chain/no-trailing-newline/tagged cases: all matched.
-- 19 zero-padding/tab/user cases: content matched (only raw epoch seconds
-  differed between sequential servers in one tagged case).
-- 72 randomized repeated-line scenarios over a/b/c with -q/-qa/-qc/-d: all
-  matched.
-- 1056 grep NUL/tail/pattern/flag/tagged comparisons: all matched.
-- 324 grep plain/tagged position cases across 18 patterns and -F/-i/-n/-C/-v/
-  -l/-L: all matched.
-- 55 grep edge/refusal/exit cases: all matched. The annotate/grep
-  error-option matrix matched codes and exit statuses throughout; the only
-  text differences were ForceCraft's original usage lines on annotate option
-  refusals, kept clean-room as required.
+  type changes, multiple files): 96 matched; 2 differed only in clean-room
+  original usage prose on the -i/-I conflict (exit status and codes matched).
+- 76 focused review comparisons: 7 shared-text merge annotate outputs, 35
+  per-revision type read outputs (print/describe/filelog/files/fstat/annotate/
+  grep), 25 --tab parse outputs and 9 shelf unsubmit type-bearing outputs all
+  matched after normalizing dates, clocks and disposable workspace paths.
+- 1056 grep NUL/tail/pattern/flag/tagged comparisons, 324 grep plain/tagged
+  position cases across 18 patterns and -F/-i/-n/-C/-v/-l/-L, and 55 grep
+  edge/refusal/exit cases all matched.
+- 2325 review-round grep comparisons (2233 NUL/long-line/names cases across
+  34 file fixtures and 92 tagged anchor-window cases) all matched.
+- Alignment oracle: all 16 curated repeated-line pair fixtures matched; 148
+  priority/order fixtures, 205 short-match fixtures and 164 old-duplicate tie
+  fixtures (517 total) matched. On randomized duplicate-heavy histories, 219
+  of 228 two-revision outputs (q/qa/qc: 2/5/2 diffs on 5 of 76 pairs) and 86
+  of 90 three-revision outputs (qa-only diffs on 4 of 30 triples) matched.
 - 0 known labels added; scripts/parity-server.known stays empty.
 
 Residual boundaries
 -------------------
-- `filelog` still reports the head file type on older revisions of a
-  type-changed file; #749 scoped the type report to `annotate` and stores the
-  per-revision type needed for it.
+- The recursive alignment matches all curated fixtures, all 517 single-line
+  ranking probes and most randomized duplicate-heavy histories, but duplicate
+  tie selection still differs from the reference on 5 of 76 randomized
+  two-revision pairs (9 of 228 q/qa/qc outputs) and 4 of 30 randomized
+  three-revision triples (4 of 90 q/qa/qc outputs).
 - The client-side `retype` command (`user-retype`) remains unimplemented on
   the server; type changes exercised here use `reopen -t` and submit, which
   produces revision records with file_type. Legacy revision rows without a
@@ -154,8 +227,12 @@ Residual boundaries
 - `-I` maps integrated lines by content alignment against the integrated
   source revisions, skipping ignored/delete/undid credits; a manually edited
   conflict line that no longer matches the source is attributed to the target
-  change. Multiple sources integrated in one revision apply in sorted source
+  change. Pre-existing target lines keep their attribution across shared
+  merges; multiple sources integrated in one revision apply in sorted source
   order.
+- Reference `resubmit` is a client-driven workflow (-l/-e/-m/-i); #749 fixes
+  the server-side shelf type stored by unsubmit and applied by the local
+  resubmit path, tested directly; it does not add a new client resubmit mode.
 - Usage lines keep ForceCraft's own clean-room wording (with the option tokens
   updated for -I/-T) rather than the reference prose; codes and exit statuses
   match.

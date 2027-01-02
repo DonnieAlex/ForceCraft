@@ -31,9 +31,50 @@ struct Asked {
 }
 
 fn tab_stop(value: &str) -> i64 {
-    match value.parse::<i64>() {
-        Ok(number) if number != 0 && number.abs() <= 80 => number,
-        _ => 8,
+    let text = value.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let mut chars = text.chars().peekable();
+    let negative = match chars.peek() {
+        Some('+') => {
+            chars.next();
+            false
+        }
+        Some('-') => {
+            chars.next();
+            true
+        }
+        _ => false,
+    };
+    let mut digits = String::new();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return 8;
+    }
+    // The reference reads a signed 64-bit value (saturating on overflow) and
+    // keeps the low 32 bits as the tab width.
+    let limit = if negative { 1u64 << 63 } else { i64::MAX as u64 };
+    let magnitude = digits.bytes().fold(0u64, |value, byte| {
+        value
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'))
+            .min(limit)
+    });
+    let signed = if negative {
+        if magnitude >= 1u64 << 63 { i64::MIN } else { -(magnitude as i64) }
+    } else {
+        magnitude as i64
+    };
+    let number = i64::from(signed as i32);
+    if number == 0 || number > 80 {
+        8
+    } else {
+        number
     }
 }
 
@@ -114,8 +155,10 @@ struct Step {
 #[derive(Clone)]
 struct ChainEntry {
     depot: String,
-    lower: u32,
-    upper: u32,
+    lower_rev: u32,
+    upper_rev: u32,
+    lower_change: u32,
+    upper_change: u32,
 }
 
 struct Line {
@@ -125,6 +168,8 @@ struct Line {
     gone: bool,
     first_rev: u32,
     last_rev: u32,
+    first_change: u32,
+    fresh_here: bool,
     chain: Vec<ChainEntry>,
 }
 
@@ -135,13 +180,162 @@ struct SourceLine {
     chain: Vec<ChainEntry>,
 }
 
-/// Equal line pairs, choosing the earliest old lines when either answer fits.
-fn line_matches<T: Eq + std::hash::Hash>(old: &[T], new: &[T]) -> Vec<(usize, usize)> {
-    let mut pairs: Vec<(usize, usize)> = linediff::matches(new, old)
-        .into_iter()
-        .map(|(new_at, old_at)| (old_at, new_at))
-        .collect();
-    pairs.sort_unstable();
+/// Prefix LCS lengths: row[j] is the LCS of `a` and `b[..j]`.
+fn lcs_row<T: Eq>(a: &[T], b: &[T]) -> Vec<u32> {
+    let mut row = vec![0u32; b.len() + 1];
+    for item in a {
+        let mut next = vec![0u32; b.len() + 1];
+        for j in 0..b.len() {
+            next[j + 1] = if *item == b[j] {
+                row[j] + 1
+            } else {
+                row[j + 1].max(next[j])
+            };
+        }
+        row = next;
+    }
+    row
+}
+
+/// Suffix LCS lengths: row[j] is the LCS of `a` and `b[j..]`.
+fn lcs_row_suffix<T: Eq>(a: &[T], b: &[T]) -> Vec<u32> {
+    let mut row = vec![0u32; b.len() + 1];
+    for item in a.iter().rev() {
+        let mut next = vec![0u32; b.len() + 1];
+        for j in (0..b.len()).rev() {
+            next[j] = if *item == b[j] {
+                row[j + 1] + 1
+            } else {
+                row[j].max(next[j + 1])
+            };
+        }
+        row = next;
+    }
+    row
+}
+
+fn base_pick_range<T: Eq>(slice: &[T], target: &T, lo: usize, hi: usize) -> Option<usize> {
+    if lo > hi {
+        return None;
+    }
+    let mid = (lo + hi + 1) / 2;
+    if slice[mid] == *target {
+        return Some(mid);
+    }
+    let left_size = mid - lo;
+    let right_size = hi - mid;
+    let (first, second) = if right_size >= left_size {
+        ((mid + 1, hi), (lo, mid.saturating_sub(1)))
+    } else {
+        ((lo, mid.saturating_sub(1)), (mid + 1, hi))
+    };
+    if let Some(found) = base_pick_range(slice, target, first.0, first.1) {
+        return Some(found);
+    }
+    base_pick_range(slice, target, second.0, second.1)
+}
+
+/// The reference's preference among equal old lines before the middle split.
+fn base_pick<T: Eq>(slice: &[T], target: &T) -> Option<usize> {
+    if slice.is_empty() {
+        return None;
+    }
+    if slice[0] == *target {
+        return Some(0);
+    }
+    if slice[slice.len() - 1] == *target {
+        return Some(slice.len() - 1);
+    }
+    if slice.len() <= 2 {
+        return None;
+    }
+    base_pick_range(slice, target, 1, slice.len() - 2)
+}
+
+fn align_region<T: Eq>(
+    old: &[T],
+    new: &[T],
+    old_at: usize,
+    new_at: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    if old.is_empty() || new.is_empty() {
+        return;
+    }
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        out.push((old_at + prefix, new_at + prefix));
+        prefix += 1;
+    }
+    if prefix > 0 {
+        align_region(&old[prefix..], &new[prefix..], old_at + prefix, new_at + prefix, out);
+        return;
+    }
+    let mut suffix = 0;
+    while suffix < old.len()
+        && suffix < new.len()
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    if suffix > 0 {
+        align_region(
+            &old[..old.len() - suffix],
+            &new[..new.len() - suffix],
+            old_at,
+            new_at,
+            out,
+        );
+        for at in 0..suffix {
+            out.push((
+                old_at + old.len() - suffix + at,
+                new_at + new.len() - suffix + at,
+            ));
+        }
+        return;
+    }
+    if old.len() == 1 {
+        if let Some(j) = base_pick(new, &old[0]) {
+            out.push((old_at, new_at + j));
+        }
+        return;
+    }
+    if new.len() == 1 {
+        if let Some(i) = base_pick(old, &new[0]) {
+            out.push((old_at + i, new_at));
+        }
+        return;
+    }
+    let mid = new.len() / 2;
+    let left_new = &new[..mid];
+    let right_new = &new[mid..];
+    let left = lcs_row(left_new, old);
+    let right = lcs_row_suffix(right_new, old);
+    let best = (0..=old.len()).map(|i| left[i] + right[i]).max().unwrap_or(0);
+    let candidates: Vec<usize> = (0..=old.len()).filter(|&i| left[i] + right[i] == best).collect();
+    let all_same = candidates
+        .iter()
+        .all(|&i| (left[i], right[i]) == (left[candidates[0]], right[candidates[0]]));
+    let split = if new.len() == 2 && old.len() > 2 * new.len() && all_same {
+        *candidates.last().unwrap()
+    } else {
+        let mut chosen = candidates[0];
+        for &i in &candidates[1..] {
+            if right[i] > right[chosen] {
+                chosen = i;
+            }
+        }
+        chosen
+    };
+    align_region(&old[..split], left_new, old_at, new_at, out);
+    align_region(&old[split..], right_new, old_at + split, new_at + mid, out);
+}
+
+/// Equal line pairs following the reference alignment, including common
+/// prefix/suffix runs and its middle-split duplicate tie-break.
+fn line_matches<T: Eq>(old: &[T], new: &[T]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    align_region(old, new, 0, 0, &mut pairs);
     pairs
 }
 
@@ -175,6 +369,8 @@ fn advance_inner(lines: Vec<Line>, text: &str, number: u32, rev: u32, ignore: Op
         gone: false,
         first_rev: rev,
         last_rev: rev,
+        first_change: number,
+        fresh_here: true,
         chain: Vec::new(),
     };
     let mut out: Vec<Line> = Vec::with_capacity(lines.len() + new.len());
@@ -192,6 +388,7 @@ fn advance_inner(lines: Vec<Line>, text: &str, number: u32, rev: u32, ignore: Op
                 done = same + 1;
                 line.last = number;
                 line.last_rev = rev;
+                line.fresh_here = false;
             }
             None => line.gone = true,
         }
@@ -273,8 +470,16 @@ impl Annotator<'_> {
             let source_keys: Vec<String> = found.iter().map(|line| key(&line.text, ignore).into_owned()).collect();
             for (target, source_at) in line_matches(&target_keys, &source_keys) {
                 let line = &mut lines[living[target]];
-                line.first = found[source_at].change;
-                line.chain = found[source_at].chain.clone();
+                let source_line = &found[source_at];
+                if line.fresh_here {
+                    line.first = source_line.change;
+                    line.chain = source_line.chain.clone();
+                } else if let Some(entry) = line.chain.iter_mut().find(|entry| entry.depot == source) {
+                    if let Some(source_entry) = source_line.chain.first() {
+                        entry.upper_rev = source_entry.upper_rev;
+                        entry.upper_change = source_entry.upper_change;
+                    }
+                }
             }
         }
     }
@@ -284,7 +489,7 @@ impl Annotator<'_> {
         if let Some(found) = self.cache.get(&key) {
             return found.clone();
         }
-        if self.active.contains(&key) || self.active.len() >= 32 {
+        if self.active.contains(&key) {
             return None;
         }
         self.active.insert(key.clone());
@@ -329,7 +534,13 @@ impl Annotator<'_> {
         let mut out = Vec::new();
         for line in lines.into_iter().filter(|line| !line.gone) {
             let mut chain = Vec::with_capacity(line.chain.len() + 1);
-            chain.push(ChainEntry { depot: depot.to_string(), lower: line.first_rev, upper: line.last_rev });
+            chain.push(ChainEntry {
+                depot: depot.to_string(),
+                lower_rev: line.first_rev,
+                upper_rev: line.last_rev,
+                lower_change: line.first_change,
+                upper_change: line.last,
+            });
             chain.extend(line.chain);
             out.push(SourceLine { text: line.text, change: line.first, chain });
         }
@@ -376,28 +587,6 @@ fn follow(state: &Arc<RwLock<State>>, root: &str, user: &str, mut steps: Vec<Ste
     }
     steps.append(&mut newer);
     steps
-}
-
-fn revision_kind<'a>(file: &'a FileRecord, revision: &'a Revision) -> &'a str {
-    if revision.file_type.is_empty() {
-        file.head_type.as_str()
-    } else {
-        revision.file_type.as_str()
-    }
-}
-
-fn kind_at(file: &FileRecord, rev: u32) -> String {
-    let found = file.revisions.iter().find(|known| known.rev == rev);
-    found.map_or_else(
-        || file.head_type.clone(),
-        |revision| {
-            if revision.file_type.is_empty() {
-                file.head_type.clone()
-            } else {
-                revision.file_type.clone()
-            }
-        },
-    )
 }
 
 /// The text of one revision, or why there is none.
@@ -538,6 +727,7 @@ fn records(
     stream: &mut impl Write,
     depot: &str,
     follow_all: bool,
+    use_changes: bool,
     lines: &[Line],
     authors: &HashMap<u32, (String, String, i64)>,
     charset: Charset,
@@ -560,14 +750,24 @@ fn records(
         };
         m.put("data", data);
         if follow_all {
+            let (upper, lower) = if use_changes {
+                (line.last, line.first_change)
+            } else {
+                (line.last_rev, line.first_rev)
+            };
             m.put("depotFile0", depot)
-                .put("upper0", line.last_rev.to_string())
-                .put("lower0", line.first_rev.to_string());
+                .put("upper0", upper.to_string())
+                .put("lower0", lower.to_string());
             for (at, entry) in line.chain.iter().enumerate() {
                 let suffix = at + 1;
+                let (upper, lower) = if use_changes {
+                    (entry.upper_change, entry.lower_change)
+                } else {
+                    (entry.upper_rev, entry.lower_rev)
+                };
                 m.put(format!("depotFile{suffix}"), entry.depot.as_str())
-                    .put(format!("upper{suffix}"), entry.upper.to_string())
-                    .put(format!("lower{suffix}"), entry.lower.to_string());
+                    .put(format!("upper{suffix}"), upper.to_string())
+                    .put(format!("lower{suffix}"), lower.to_string());
             }
         }
         m.put("func", "client-FstatInfo");
@@ -636,7 +836,7 @@ pub(super) fn answer(
                     ("depotRev", format!("#{rev}")),
                     ("action", action.to_string()),
                     ("change", format!("change {change}")),
-                    ("type", kind_at(file, rev)),
+                    ("type", file_type_at(file, rev)),
                     ("+time", file.revisions.iter().find(|known| known.rev == rev).map_or(0, |known| known.time).to_string()),
                 ];
                 revs.retain(|(_, action, _)| !deletes_file(action));
@@ -661,7 +861,7 @@ pub(super) fn answer(
             }
             let found = file(state, root, user, &depot, &asked, steps);
             if let (true, Ok((lines, authors))) = (tagged::on(), &found) {
-                records(stream, &depot, asked.follow_all, lines, authors, charset)?;
+                records(stream, &depot, asked.follow_all, asked.changes, lines, authors, charset)?;
                 continue;
             }
             let displayed = if by_change {
@@ -998,6 +1198,13 @@ mod tests {
         frame.get_str("type").map(str::to_string)
     }
 
+    fn tagged_line<'a>(frames: &'a [Message], data: &str) -> &'a Message {
+        frames
+            .iter()
+            .find(|frame| frame.get_str("data") == Some(data))
+            .unwrap_or_else(|| panic!("line record {data:?} missing"))
+    }
+
     #[test]
     fn repeated_equal_lines_take_the_earlier_old_lines() {
         assert_eq!(
@@ -1008,6 +1215,210 @@ mod tests {
             shown(&["a\na\na\n", "a\n", "a\na\n"], None),
             "1-3 a, 3-3 a, 1-1 a, 1-1 a"
         );
+        // The reference's middle split and priority tree pick the later a and c
+        // pair of this repeated history, not the earliest.
+        assert_eq!(
+            shown(&["c\na\nc\na\nc\nb\n", "a\nc\n"], None),
+            "1-1 c, 1-1 a, 1-1 c, 1-2 a, 1-2 c, 1-1 b"
+        );
+    }
+
+    #[test]
+    fn follow_all_preserves_shared_merge_lines_and_change_chains() {
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/base.txt".into(),
+            test_file("text", &[(1, 1, "add", "text", "x\n")]),
+        );
+        st.files.insert(
+            "//depot/t.txt".into(),
+            test_file(
+                "text",
+                &[
+                    (1, 2, "branch", "text", "x\n"),
+                    (2, 4, "edit", "text", "x\nsame\n"),
+                    (3, 6, "integrate", "text", "x\nsame\nBonly\n"),
+                ],
+            ),
+        );
+        st.files.insert(
+            "//depot/b.txt".into(),
+            test_file(
+                "text",
+                &[
+                    (1, 3, "branch", "text", "x\n"),
+                    (2, 5, "edit", "text", "x\nsame\nBonly\n"),
+                ],
+            ),
+        );
+        for (depot, rev, source) in [
+            ("//depot/t.txt", 1, "//depot/base.txt"),
+            ("//depot/b.txt", 1, "//depot/base.txt"),
+        ] {
+            integrate::record(
+                &mut st,
+                depot,
+                rev,
+                integrate::Credit {
+                    how: "branch".into(),
+                    file: source.into(),
+                    file_start: 1,
+                    file_end: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        integrate::record(
+            &mut st,
+            "//depot/t.txt",
+            3,
+            integrate::Credit {
+                how: "copy".into(),
+                file: "//depot/b.txt".into(),
+                file_start: 2,
+                file_end: 2,
+                ..Default::default()
+            },
+        );
+        let state = Arc::new(RwLock::new(st));
+        assert_eq!(
+            plain_data(&run_frames(&state, &["-q", "-I", "//depot/t.txt"])),
+            "1: x\n4: same\n5: Bonly\n"
+        );
+        tagged::start();
+        let mut ask = Message::new();
+        ask.put("tag", "").put("func", "user-annotate");
+        tagged::heard(&ask);
+        let frames = run_frames(&state, &["-I", "//depot/t.txt"]);
+        let x = tagged_line(&frames, "x\n");
+        assert_eq!(x.get_str("upper"), Some("6"));
+        assert_eq!(x.get_str("lower"), Some("1"));
+        assert_eq!(x.get_str("depotFile0"), Some("//depot/t.txt"));
+        assert_eq!(x.get_str("upper0"), Some("3"));
+        assert_eq!(x.get_str("lower0"), Some("1"));
+        assert_eq!(x.get_str("depotFile1"), Some("//depot/base.txt"));
+        assert_eq!(x.get_str("upper1"), Some("1"));
+        assert_eq!(x.get_str("lower1"), Some("1"));
+        let same = tagged_line(&frames, "same\n");
+        assert_eq!(same.get_str("upper"), Some("6"));
+        assert_eq!(same.get_str("lower"), Some("4"));
+        assert_eq!(same.get_str("depotFile0"), Some("//depot/t.txt"));
+        assert_eq!(same.get_str("upper0"), Some("3"));
+        assert_eq!(same.get_str("lower0"), Some("2"));
+        assert_eq!(same.get_str("depotFile1"), None);
+        let bonly = tagged_line(&frames, "Bonly\n");
+        assert_eq!(bonly.get_str("upper"), Some("6"));
+        assert_eq!(bonly.get_str("lower"), Some("5"));
+        assert_eq!(bonly.get_str("depotFile0"), Some("//depot/t.txt"));
+        assert_eq!(bonly.get_str("upper0"), Some("3"));
+        assert_eq!(bonly.get_str("lower0"), Some("3"));
+        assert_eq!(bonly.get_str("depotFile1"), Some("//depot/b.txt"));
+        assert_eq!(bonly.get_str("upper1"), Some("2"));
+        assert_eq!(bonly.get_str("lower1"), Some("2"));
+        let frames = run_frames(&state, &["-I", "-c", "//depot/t.txt"]);
+        let x = tagged_line(&frames, "x\n");
+        assert_eq!(x.get_str("upper0"), Some("6"));
+        assert_eq!(x.get_str("lower0"), Some("2"));
+        assert_eq!(x.get_str("depotFile1"), Some("//depot/base.txt"));
+        assert_eq!(x.get_str("upper1"), Some("1"));
+        assert_eq!(x.get_str("lower1"), Some("1"));
+        let same = tagged_line(&frames, "same\n");
+        assert_eq!(same.get_str("upper0"), Some("6"));
+        assert_eq!(same.get_str("lower0"), Some("4"));
+        assert_eq!(same.get_str("depotFile1"), None);
+        let bonly = tagged_line(&frames, "Bonly\n");
+        assert_eq!(bonly.get_str("upper0"), Some("6"));
+        assert_eq!(bonly.get_str("lower0"), Some("6"));
+        assert_eq!(bonly.get_str("depotFile1"), Some("//depot/b.txt"));
+        assert_eq!(bonly.get_str("upper1"), Some("5"));
+        assert_eq!(bonly.get_str("lower1"), Some("5"));
+        tagged::start();
+    }
+
+    #[test]
+    fn follow_all_handles_a_deep_branch_chain_and_multiple_sources() {
+        let mut st = default_state();
+        for at in 0..40u32 {
+            let action = if at == 0 { "add" } else { "branch" };
+            st.files.insert(
+                format!("//depot/f{at}.txt"),
+                test_file("text", &[(1, at + 1, action, "text", "x\n")]),
+            );
+            if at > 0 {
+                integrate::record(
+                    &mut st,
+                    &format!("//depot/f{at}.txt"),
+                    1,
+                    integrate::Credit {
+                        how: "branch".into(),
+                        file: format!("//depot/f{}.txt", at - 1),
+                        file_start: 1,
+                        file_end: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        st.files.insert(
+            "//depot/a.txt".into(),
+            test_file("text", &[(1, 1, "add", "text", "A\n")]),
+        );
+        st.files.insert(
+            "//depot/b.txt".into(),
+            test_file("text", &[(1, 2, "add", "text", "B\n")]),
+        );
+        st.files.insert(
+            "//depot/t.txt".into(),
+            test_file("text", &[(1, 3, "add", "text", "A\nB\n")]),
+        );
+        for (source, end) in [("//depot/a.txt", 1), ("//depot/b.txt", 2)] {
+            integrate::record(
+                &mut st,
+                "//depot/t.txt",
+                1,
+                integrate::Credit {
+                    how: "branch".into(),
+                    file: source.into(),
+                    file_start: 1,
+                    file_end: 1,
+                    ..Default::default()
+                },
+            );
+            let _ = end;
+        }
+        let state = Arc::new(RwLock::new(st));
+        assert_eq!(
+            plain_data(&run_frames(&state, &["-q", "-I", "//depot/f39.txt"])),
+            "1: x\n"
+        );
+        assert_eq!(
+            plain_data(&run_frames(&state, &["-q", "-I", "//depot/t.txt"])),
+            "1: A\n2: B\n"
+        );
+        tagged::start();
+        let mut ask = Message::new();
+        ask.put("tag", "").put("func", "user-annotate");
+        tagged::heard(&ask);
+        let frames = run_frames(&state, &["-I", "//depot/f39.txt"]);
+        let line = tagged_line(&frames, "x\n");
+        assert_eq!(line.get_str("depotFile0"), Some("//depot/f39.txt"));
+        assert_eq!(line.get_str("depotFile39"), Some("//depot/f0.txt"));
+        assert_eq!(line.get_str("depotFile40"), None);
+        assert_eq!(line.get_str("upper"), Some("40"));
+        assert_eq!(line.get_str("lower"), Some("1"));
+        let frames = run_frames(&state, &["-I", "//depot/t.txt"]);
+        let a = tagged_line(&frames, "A\n");
+        assert_eq!(a.get_str("depotFile0"), Some("//depot/t.txt"));
+        assert_eq!(a.get_str("upper0"), Some("1"));
+        assert_eq!(a.get_str("lower0"), Some("1"));
+        assert_eq!(a.get_str("depotFile1"), Some("//depot/a.txt"));
+        assert_eq!(a.get_str("upper1"), Some("1"));
+        assert_eq!(a.get_str("lower1"), Some("1"));
+        let b = tagged_line(&frames, "B\n");
+        assert_eq!(b.get_str("depotFile1"), Some("//depot/b.txt"));
+        assert_eq!(b.get_str("upper1"), Some("1"));
+        assert_eq!(b.get_str("lower1"), Some("1"));
+        tagged::start();
     }
 
     #[test]
@@ -1080,10 +1491,7 @@ mod tests {
         ask.put("tag", "").put("func", "user-annotate");
         tagged::heard(&ask);
         let frames = run_frames(&state, &["-I", "//depot/br.txt"]);
-        let line = frames
-            .iter()
-            .find(|frame| frame.get_str("data") == Some("a\n"))
-            .expect("line record");
+        let line = tagged_line(&frames, "a\n");
         assert_eq!(line.get_str("upper"), Some("4"));
         assert_eq!(line.get_str("lower"), Some("1"));
         assert_eq!(line.get_str("depotFile0"), Some("//depot/br.txt"));
@@ -1091,6 +1499,13 @@ mod tests {
         assert_eq!(line.get_str("lower0"), Some("1"));
         assert_eq!(line.get_str("depotFile1"), Some("//depot/base.txt"));
         assert_eq!(line.get_str("upper1"), Some("2"));
+        assert_eq!(line.get_str("lower1"), Some("1"));
+        let frames = run_frames(&state, &["-I", "-c", "//depot/br.txt"]);
+        let line = tagged_line(&frames, "a\n");
+        assert_eq!(line.get_str("upper0"), Some("4"));
+        assert_eq!(line.get_str("lower0"), Some("2"));
+        assert_eq!(line.get_str("depotFile1"), Some("//depot/base.txt"));
+        assert_eq!(line.get_str("upper1"), Some("3"));
         assert_eq!(line.get_str("lower1"), Some("1"));
         tagged::start();
         // -I cannot be combined with -i; the usage line is the refusal.
@@ -1163,12 +1578,16 @@ mod tests {
             gone: false,
             first_rev: first,
             last_rev: first,
+            first_change: first,
+            fresh_here: false,
             chain: Vec::new(),
         };
         let asked = Asked { tab: Some(8), ..Default::default() };
         assert_eq!(plain(&asked, &[line(9, "x\n")], &HashMap::new(), 2), "    09: x\n");
         let asked = Asked { tab: Some(2), ..Default::default() };
         assert_eq!(plain(&asked, &[line(3, "x\n")], &HashMap::new(), 1), " 3: x\n");
+        let asked = Asked { tab: Some(-81), ..Default::default() };
+        assert_eq!(plain(&asked, &[line(1, "x\n")], &HashMap::new(), 1), format!("{}1: x\n", " ".repeat(78)));
         let time = 1_788_000_000;
         let date = fmt_date(time);
         let authors = HashMap::from([(1, ("bob".to_string(), "ws".to_string(), time))]);
@@ -1187,6 +1606,23 @@ mod tests {
         assert_eq!(parse(&["--tab=2", "-T", "f"]).unwrap().tab, Some(2));
         assert_eq!(parse(&["--tab=81", "f"]).unwrap().tab, Some(8));
         assert_eq!(parse(&["--tab", "f"]).unwrap().tab, Some(8));
+        assert_eq!(parse(&["--tab=-81", "f"]).unwrap().tab, Some(-81));
+        assert_eq!(parse(&["--tab=-1000", "f"]).unwrap().tab, Some(-1000));
+        assert_eq!(parse(&["--tab=2x", "f"]).unwrap().tab, Some(2));
+        assert_eq!(parse(&["--tab= 2", "f"]).unwrap().tab, Some(2));
+        assert_eq!(parse(&["--tab=+2", "f"]).unwrap().tab, Some(2));
+        assert_eq!(parse(&["--tab=2 ", "f"]).unwrap().tab, Some(2));
+        assert_eq!(parse(&["--tab=0002", "f"]).unwrap().tab, Some(2));
+        assert_eq!(parse(&["--tab=-2x", "f"]).unwrap().tab, Some(-2));
+        assert_eq!(parse(&["--tab=  -4", "f"]).unwrap().tab, Some(-4));
+        assert_eq!(parse(&["--tab=-0", "f"]).unwrap().tab, Some(8));
+        assert_eq!(parse(&["--tab=+90", "f"]).unwrap().tab, Some(8));
+        assert_eq!(parse(&["--tab=x2", "f"]).unwrap().tab, Some(8));
+        assert_eq!(parse(&["--tab=", "f"]).unwrap().tab, Some(8));
+        assert_eq!(parse(&["--tab=99999999999999999999", "f"]).unwrap().tab, Some(-1));
+        assert_eq!(parse(&["--tab=-99999999999999999999", "f"]).unwrap().tab, Some(8));
+        let asked = Asked { tab: Some(-1), ..Default::default() };
+        assert_eq!(plain(&asked, &[line(1, "x\n")], &HashMap::new(), 1), "1: x\n");
         assert!(parse(&["-Ii", "f"]).is_err());
     }
 }

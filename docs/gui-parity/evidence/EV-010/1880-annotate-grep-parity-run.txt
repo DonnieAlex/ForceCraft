@@ -9,17 +9,28 @@ Command:
 Result:
   parity-server: 355 passed, 0 failed, 0 known differences, 355 total
   exit status 0
-  kept sandbox: /tmp/forcecraft-parity-server.dG2R3d
+  kept sandbox: /tmp/forcecraft-parity-server.LnIb0m
   scripts/parity-server.known remains empty; no known labels were added.
 
 Differential probes (reference vs working server through the reference client)
 ------------------------------------------------------------------------------
-- Annotate: 98 scenario matrix + 16 chain/no-newline + 19 zero/tab/user +
-  72 randomized repeated-line comparisons matched; only intentional original
-  usage wording differed on option refusals, and one raw tagged epoch second
-  differed between sequential server setups before normalization.
+- Annotate: 98 scenario matrix had 96 exact matches and 2 intentional
+  clean-room usage-wording differences on the -i/-I conflict; 7 shared-merge
+  annotate comparisons matched including -I and -I -c chains; 25 --tab parse
+  cases (signed, whitespace, trailing junk, zero, overflow, negative padding)
+  matched.
+- Per-revision types: 35 reference commands across print, describe, filelog,
+  files, fstat, annotate and grep matched, including text/binary/text history
+  and #rev selection. Reference unsubmit showed previous head type restored;
+  9 type-bearing shelf comparisons matched and local resubmit type tests pass.
 - Grep: 1056 NUL/tail/pattern/flag/tagged comparisons, 324 match-position
-  comparisons across 18 patterns and option sets, 55 edge/refusal/exit cases
-  and the grep error/option cases matched.
+  comparisons across 18 patterns and option sets, 55 edge/refusal/exit cases,
+  2233 review-round NUL/long-line/names comparisons and 92 tagged anchor-window
+  position comparisons all matched.
+- Alignment: 16 curated repeated-line pairs and 517 single-line/order/tie
+  probes matched; randomized duplicate-heavy histories matched 219/228
+  two-revision outputs and 86/90 three-revision outputs, with the remaining
+  duplicate tie choices documented as a residual in 1878.
 - Release binary built from final source; no residual test or parity failures
-  in the compared scope. Remaining boundaries are recorded in 1878.
+  in the compared scope beyond the documented alignment tie differences and
+  intentional usage wording.

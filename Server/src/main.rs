@@ -435,6 +435,26 @@ impl FileRecord {
     }
 }
 
+/// A revision's recorded file type, falling back to the head type for older
+/// records that predate per-revision storage.
+fn revision_kind<'a>(file: &'a FileRecord, revision: &'a Revision) -> &'a str {
+    if revision.file_type.is_empty() {
+        file.head_type.as_str()
+    } else {
+        revision.file_type.as_str()
+    }
+}
+
+fn file_type_at(file: &FileRecord, rev: u32) -> String {
+    file.revisions
+        .iter()
+        .find(|known| known.rev == rev)
+        .map_or_else(
+            || file.head_type.clone(),
+            |revision| revision_kind(file, revision).to_string(),
+        )
+}
+
 fn files_metadata(state: &State) -> HashMap<String, FileRecord> {
     state
         .files
@@ -25363,12 +25383,13 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                     }
                     for sf in &c.shelved {
                         if sf.action == "add" || !st.files.contains_key(&sf.depot_file) {
+                            let kind = if sf.file_type.is_empty() { "text".to_string() } else { sf.file_type.clone() };
                             st.files.insert(
                                 sf.depot_file.clone(),
                                 FileRecord {
                                     head_rev: 1,
                                     head_action: "add".to_string(),
-                                    head_type: "text".to_string(),
+                                    head_type: kind.clone(),
                                     head_time: now,
                                     head_change: c.number,
                                     head_mod_time: now,
@@ -25386,7 +25407,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                         content_id: sf.content_id.clone(),
                                         content_size: sf.content_size,
                                         content_digest: sf.content_digest.clone(),
-                                        file_type: "text".to_string(),
+                                        file_type: kind,
                                     }],
                                     history_lazy: false,
                                 },
@@ -25396,6 +25417,7 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                             let kind = if sf.file_type.is_empty() { f.head_type.clone() } else { sf.file_type.clone() };
                             f.head_rev = rev;
                             f.head_action = sf.action.clone();
+                            f.head_type = kind.clone();
                             f.head_change = c.number;
                             f.head_time = now;
                             f.head_mod_time = now;
@@ -25530,19 +25552,29 @@ fn handle_client_until_shutdown<S: ClientIo + Send>(
                                 content_size: rv.content_size,
                                 content_digest: rv.content_digest.clone(),
                                 base_rev: rv.rev - 1,
-                                file_type: file.head_type.clone(),
+                                file_type: if rv.file_type.is_empty() {
+                                    file.head_type.clone()
+                                } else {
+                                    rv.file_type.clone()
+                                },
                                 moved: String::new(),
                             });
                             integrate::forget(&mut st, depot, Some(rv.rev));
                             let prev = file.revisions.iter().filter(|r| r.rev < rv.rev).max_by_key(|r| r.rev).cloned();
                             match prev {
                                 Some(p) => {
+                                    let restored_kind = if p.file_type.is_empty() {
+                                        file.head_type.clone()
+                                    } else {
+                                        p.file_type.clone()
+                                    };
                                     if let Some(f) = st.files.get_mut(depot) {
                                         f.head_rev = p.rev;
                                         f.head_action = p.action.clone();
                                         f.head_change = p.change;
                                         f.head_time = p.time;
                                         f.head_mod_time = p.time;
+                                        f.head_type = restored_kind;
                                         f.content = p.content.clone();
                                         f.content_id = p.content_id.clone();
                                         f.content_size = p.content_size;
@@ -39123,6 +39155,10 @@ fn send_fstat_marked(
             view.head_action = action.to_string();
             view.head_change = change;
             view.head_time = time;
+            view.head_type = stored.map_or_else(
+                || rec.head_type.clone(),
+                |stored| revision_kind(rec, stored).to_string(),
+            );
             if let Some(stored) = stored {
                 view.content = stored.content.clone();
                 view.content_id = stored.content_id.clone();
@@ -40255,8 +40291,9 @@ fn send_describe(
             continue;
         }
         let prev = f.revisions.iter().find(|r| r.rev + 1 == cur.rev);
-        let binary = f.head_type.starts_with("binary");
-        send_output_text(stream, &format!("\n==== {}#{} ({}) ====\n\n", depot, cur.rev, f.head_type))?;
+        let kind = revision_kind(f, cur);
+        let binary = kind.starts_with("binary");
+        send_output_text(stream, &format!("\n==== {}#{} ({}) ====\n\n", depot, cur.rev, kind))?;
         if !show_summary && !show_diff {
             continue;
         }
@@ -40939,7 +40976,8 @@ fn send_print_revision(
         revision.change
     };
     let change = format!("change {}", change_no);
-    let binary = wire_binary_type(&rec.head_type);
+    let kind = revision_kind(rec, revision);
+    let binary = wire_binary_type(kind);
     if !binary && !charset.is_utf8() {
         if let Err(error) = check_text_body_encodable(
             charset,
@@ -40985,7 +41023,7 @@ fn send_print_revision(
                 ("depotRev", &rev),
                 ("action", &action),
                 ("change", &change),
-                ("type", &rec.head_type),
+                ("type", kind),
                 ("trait", trait_name),
             ],
         )?;
@@ -41022,7 +41060,7 @@ fn send_print_revision(
                 ("depotRev", &rev),
                 ("action", &action),
                 ("change", &change),
-                ("type", &rec.head_type),
+                ("type", kind),
                 ("+time", &revision.time.to_string()),
                 ("+fileSize", &size),
             ],
@@ -41045,10 +41083,10 @@ fn send_print_revision(
             let size_text = size.to_string();
             let mut of = Message::new();
             of.put("path", target)
-                .put("perms", filetype_download_perms(&rec.head_type))
-                .put("fileType", rec.head_type.as_str())
+                .put("perms", filetype_download_perms(kind))
+                .put("fileType", kind)
                 .put("mtime", rec.head_mod_time.to_string())
-                .put("type", wire_file_type(&rec.head_type))
+                .put("type", wire_file_type(kind))
                 .put("serverSize", size_text.as_str())
                 .put("fileSize", size_text.as_str())
                 .put("digest", digest.as_str())
@@ -41813,6 +41851,11 @@ fn send_filelog(
                     ),
                     None => (String::new(), String::new(), String::new()),
                 };
+                let kind = if rev.file_type.is_empty() {
+                    section.head_type.as_str()
+                } else {
+                    rev.file_type.as_str()
+                };
                 send_message_line(
                     stream,
                     "402725097",
@@ -41824,7 +41867,7 @@ fn send_filelog(
                         ("date", &date),
                         ("user", &cu),
                         ("client", &cc),
-                        ("type", section.head_type.as_str()),
+                        ("type", kind),
                         ("description", &cdesc),
                     ],
                 )?;
@@ -71799,6 +71842,189 @@ mod lazy_write_tests {
             assert!(change.shelved.is_empty());
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn resubmit_keeps_shelved_file_types_for_edits_and_adds() {
+        let root = scratch("resubmit-types");
+        let root_s = root.to_string_lossy().into_owned();
+        let edited = "//depot/a.txt";
+        let added = "//depot/n.txt";
+        let fallback = "//depot/t.txt";
+        let state = loaded_for_write(&root_s, false, |state| {
+            let mut existing = file_with_blob(&root_s, "one", "add", 1);
+            existing.revisions[0].file_type = "text".to_string();
+            state.files.insert(edited.to_string(), existing);
+            for (number, depot, action, bytes, size, digest, file_type) in [
+                (7u32, edited, "edit", b"two".as_slice(), 3u64, md5_hex(b"two"), "binary"),
+                (8, added, "add", b"new".as_slice(), 3, md5_hex(b"new"), "binary"),
+                (9, fallback, "add", b"plain".as_slice(), 5, md5_hex(b"plain"), ""),
+            ] {
+                let content_id = write_blob(&root_s, bytes).unwrap();
+                state.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".to_string(),
+                        client: "ws1".to_string(),
+                        time: number as i64,
+                        description: format!("shelf {number}"),
+                        files: vec![depot.to_string()],
+                        status: "shelved".to_string(),
+                        shelved: vec![ShelvedFile {
+                            depot_file: depot.to_string(),
+                            action: action.to_string(),
+                            content: Vec::new(),
+                            content_id,
+                            content_size: size,
+                            content_digest: digest.to_string(),
+                            base_rev: if action == "edit" { 1 } else { 0 },
+                            file_type: file_type.to_string(),
+                            moved: String::new(),
+                        }],
+                        unsubmitted: true,
+                        shelf_specs: Vec::new(),
+                        global: false,
+                    },
+                );
+            }
+        });
+
+        run(&root_s, &state, &[message("user-resubmit", "alice", "ws1", "/ws")]);
+
+        let loaded = metadata::load(&root_s).expect("resubmit persisted");
+        let a = loaded.files.get(edited).unwrap();
+        assert_eq!(revs(a), vec![1, 2]);
+        assert_eq!(a.head_type, "binary");
+        assert_eq!(a.revisions[1].file_type, "binary");
+        assert_eq!(a.head_change, 7);
+        let n = loaded.files.get(added).unwrap();
+        assert_eq!(n.head_type, "binary");
+        assert_eq!(n.revisions[0].file_type, "binary");
+        assert_eq!(n.revisions[0].action, "add");
+        let t = loaded.files.get(fallback).unwrap();
+        assert_eq!(t.head_type, "text");
+        assert_eq!(t.revisions[0].file_type, "text");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unsubmit_restores_the_previous_type_and_resubmits_it() {
+        let root = scratch("unsubmit-types");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/a.txt";
+        let state = loaded_for_write(&root_s, false, |state| {
+            let one = write_blob(&root_s, b"one").unwrap();
+            let two = write_blob(&root_s, b"two").unwrap();
+            state.files.insert(
+                depot.to_string(),
+                FileRecord {
+                    head_rev: 2,
+                    head_action: "edit".to_string(),
+                    head_type: "binary".to_string(),
+                    head_time: 2,
+                    head_change: 8,
+                    head_mod_time: 2,
+                    client_file: String::new(),
+                    content: Vec::new(),
+                    content_id: two.clone(),
+                    content_size: 3,
+                    content_digest: md5_hex(b"two"),
+                    revisions: vec![
+                        Revision {
+                            rev: 1,
+                            action: "add".to_string(),
+                            change: 1,
+                            time: 1,
+                            content: Vec::new(),
+                            content_id: one,
+                            content_size: 3,
+                            content_digest: md5_hex(b"one"),
+                            file_type: "text".to_string(),
+                        },
+                        Revision {
+                            rev: 2,
+                            action: "edit".to_string(),
+                            change: 8,
+                            time: 2,
+                            content: Vec::new(),
+                            content_id: two,
+                            content_size: 3,
+                            content_digest: md5_hex(b"two"),
+                            file_type: "binary".to_string(),
+                        },
+                    ],
+                    history_lazy: false,
+                },
+            );
+            state.changes.insert(
+                8,
+                ChangeRecord {
+                    number: 8,
+                    user: "alice".to_string(),
+                    client: "ws1".to_string(),
+                    time: 2,
+                    description: "binary".to_string(),
+                    files: vec![depot.to_string()],
+                    status: "submitted".to_string(),
+                    shelved: Vec::new(),
+                    unsubmitted: false,
+                    shelf_specs: Vec::new(),
+                    global: false,
+                },
+            );
+            state.config.insert("server.allowrewrite".to_string(), "1".to_string());
+            state.protects = "super user alice * //...\n".to_string();
+        });
+
+        let mut unsubmit = message("user-unsubmit", "alice", "ws1", "/ws");
+        unsubmit.put("", "@8");
+        run(&root_s, &state, &[unsubmit]);
+
+        let loaded = metadata::load(&root_s).expect("unsubmit persisted");
+        let record = loaded.files.get(depot).unwrap();
+        assert_eq!(revs(record), vec![1]);
+        assert_eq!(record.head_rev, 1);
+        assert_eq!(record.head_type, "text");
+        assert_eq!(record.revisions[0].file_type, "text");
+        assert_eq!(loaded.changes.get(&8).unwrap().shelved[0].file_type, "binary");
+
+        run(&root_s, &state, &[message("user-resubmit", "alice", "ws1", "/ws")]);
+        let loaded = metadata::load(&root_s).expect("resubmit persisted");
+        let record = loaded.files.get(depot).unwrap();
+        assert_eq!(revs(record), vec![1, 2]);
+        assert_eq!(record.head_rev, 2);
+        assert_eq!(record.head_type, "binary");
+        assert_eq!(record.revisions[1].file_type, "binary");
+        let change = loaded.changes.get(&8).unwrap();
+        assert_eq!(change.status, "submitted");
+        assert!(change.shelved.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revision_kind_uses_revision_type_with_head_fallback() {
+        let file = FileRecord {
+            head_type: "binary".to_string(),
+            revisions: vec![
+                Revision {
+                    rev: 1,
+                    file_type: "text".to_string(),
+                    ..Default::default()
+                },
+                Revision {
+                    rev: 2,
+                    file_type: String::new(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(revision_kind(&file, &file.revisions[0]), "text");
+        assert_eq!(revision_kind(&file, &file.revisions[1]), "binary");
+        assert_eq!(file_type_at(&file, 1), "text");
+        assert_eq!(file_type_at(&file, 2), "binary");
+        assert_eq!(file_type_at(&file, 99), "binary");
     }
 
     #[test]

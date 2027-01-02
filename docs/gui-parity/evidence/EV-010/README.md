@@ -5294,6 +5294,6 @@ testing-only build not for production or important data.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| [`1878-annotate-grep-behavior.txt`](1878-annotate-grep-behavior.txt) | #749 | Per-command reference matrix for annotate -I/-T/--tab, repeated lines, moves, multiple files, type changes and tagged chains, plus grep NUL/tail, -t, -F -i -e '', -ztag match positions and refusals; before/after behavior, differential counts and residual boundaries. |
-| [`1879-annotate-grep-tests-and-checks.txt`](1879-annotate-grep-tests-and-checks.txt) | #749 | Focused annotate/grep tests, full server test counts, release build, original-prose, evidence-index and diff checks, with changed files. |
-| [`1880-annotate-grep-parity-run.txt`](1880-annotate-grep-parity-run.txt) | #749 | Final server parity run after the fixes, retained empty known list, and differential probe summary. |
+| [`1878-annotate-grep-behavior.txt`](1878-annotate-grep-behavior.txt) | #749 | Per-command reference matrix for annotate -I/-T/--tab (signed and overflow parsing), repeated-line alignment, shared merges, chains, multiple files, per-revision types across read commands and shelf type preservation, plus grep NUL/long-line/tail, -t, -F -i -e '', -ztag anchor windows and refusals; before/after behavior, differential counts and residual boundaries. |
+| [`1879-annotate-grep-tests-and-checks.txt`](1879-annotate-grep-tests-and-checks.txt) | #749 | Focused annotate/grep/shelf tests, full server test counts, release build, original-prose, evidence-index and diff checks, with changed files. |
+| [`1880-annotate-grep-parity-run.txt`](1880-annotate-grep-parity-run.txt) | #749 | Final server parity run after the review fixes, retained empty known list, and differential probe summary. |
