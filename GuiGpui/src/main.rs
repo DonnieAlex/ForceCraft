@@ -8,10 +8,12 @@
 mod act;
 mod editor;
 mod history;
+mod integrate;
 mod path_input;
 mod preview;
 mod query;
 mod shell;
+mod streams;
 mod tree;
 
 use forcecraft_client::net::{CancelToken, ProxyConfig, CANCELLED};
@@ -75,6 +77,14 @@ struct Browser {
     tree: tree::Tree,
     /// Takes the place of the file list while it is open.
     editor: Option<editor::Editor>,
+    /// Takes the place of the stream list while a stream is edited.
+    stream_editor: Option<streams::Editor>,
+    /// Branch specification for an integration.
+    branch: Entity<PathInput>,
+    /// New stream path for the streams list.
+    stream_new: Entity<PathInput>,
+    /// Parent override for a stream copy or merge.
+    stream_parent: Entity<PathInput>,
     /// Connections to switch between: the first one, each remembered one and
     /// each that answered.
     known: Vec<Connection>,
@@ -164,6 +174,13 @@ impl Browser {
         let fields = Fields::new(first.clone(), cx);
         let path = cx.new(|cx| PathInput::new("path", "Depot path", path, cx));
         cx.subscribe(&path, Self::path_event).detach();
+        let branch = cx.new(|cx| PathInput::new("branch", "Branch spec", String::new(), cx));
+        cx.subscribe(&branch, Self::branch_event).detach();
+        let stream_new =
+            cx.new(|cx| PathInput::new("stream-new", "New stream path", String::new(), cx));
+        let stream_parent =
+            cx.new(|cx| PathInput::new("stream-parent", "Parent override", String::new(), cx));
+        cx.subscribe(&stream_parent, Self::parent_event).detach();
         Self {
             cfg,
             proxy,
@@ -171,6 +188,10 @@ impl Browser {
             found: None,
             tree: tree::Tree::new(cx),
             editor: None,
+            stream_editor: None,
+            branch,
+            stream_new,
+            stream_parent,
             known: vec![first],
             remembered: Vec::new(),
             history: PathBuf::new(),
@@ -335,6 +356,9 @@ impl Browser {
         if self.editor.is_some() {
             return self.refuse("Save or close the workspace first".into(), cx);
         }
+        if self.stream_editor.is_some() {
+            return self.refuse("Save or close the stream first".into(), cx);
+        }
         let cfg = match self.fields.read(cx).config(&self.cfg) {
             Ok(cfg) => cfg,
             Err(reason) => return self.refuse(reason, cx),
@@ -415,7 +439,7 @@ impl Browser {
             cx.notify();
         } else if self.moving.take().is_some() {
             self.say("Not moved", cx);
-        } else if self.from.take().is_some() {
+        } else if self.from.is_some() || matches!(self.ask, Some(act::Ask::Integrate(_))) {
             self.stop_integration(cx);
         } else if self.labelling.is_some() {
             self.stop_labelling(cx);
@@ -851,11 +875,13 @@ impl Render for Browser {
                             .flex_1()
                             .min_w_0()
                             .child(shell::fields(self, cx).px_4().py_3().bg(rgb(PANEL)))
-                            .map(|s| match &self.editor {
-                                Some(editor) => {
-                                    s.child(editor::render(editor, self.running.is_some(), cx))
+                            .map(|s| {
+                                let busy = self.running.is_some();
+                                match (&self.editor, &self.stream_editor) {
+                                    (Some(editor), _) => s.child(editor::render(editor, busy, cx)),
+                                    (_, Some(stream)) => s.child(streams::render(stream, busy, cx)),
+                                    _ => s.child(self.header(cx)).child(self.table(cx)),
                                 }
-                                None => s.child(self.header(cx)).child(self.table(cx)),
                             }),
                     ),
             )
@@ -3675,6 +3701,969 @@ mod tests {
             assert_eq!(this.status, CONNECTION_CHANGED);
             assert!(this.running.is_none() && !this.listing.truncated);
         });
+    }
+
+    #[gpui::test]
+    fn any_two_revisions_compare_older_first_and_authors_follow_the_revision(
+        cx: &mut TestAppContext,
+    ) {
+        use query::tests::{message, serve_all, Reply};
+        let print = |spec: &'static str, data: &'static str| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-print"));
+                assert_eq!(command.args(), [&b"-q"[..], spec.as_bytes()]);
+                let text = [("data", data), ("func", "client-OutputText")];
+                send(stream, &message(&text));
+            })
+        };
+        let (port, server) = serve_all(vec![
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-files"));
+                let row = [
+                    ("code0", "352327915"),
+                    ("fmt0", "%depotFile%%depotRev%"),
+                    ("depotFile", "//depot/a"),
+                    ("depotRev", "#3"),
+                    ("action", "edit"),
+                    ("change", "change 9"),
+                    ("type", "text"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&row));
+            }),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-filelog"));
+                for (rev, action, change) in [
+                    ("#3", "edit", "change 9"),
+                    ("#2", "edit", "change 7"),
+                    ("#1", "add", "change 6"),
+                ] {
+                    let row = [
+                        ("code0", "402725097"),
+                        ("fmt0", "%depotRev%"),
+                        ("depotRev", rev),
+                        ("action", action),
+                        ("change", change),
+                        ("date", "2026/12/31"),
+                        ("user", "ann"),
+                        ("client", "ws"),
+                        ("description", " 'why'"),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            }),
+            print("//depot/a#1", "one\n"),
+            print("//depot/a#3", "three\n"),
+            print("//depot/a#1", "one\n"),
+            print("//depot/a#2", "two\n"),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-annotate"));
+                assert_eq!(command.args(), [&b"-q"[..], b"-i", b"-u", b"//depot/a#2"]);
+                let text = [
+                    ("data", "7: ann 2026/12/31 two\n8: bo 2026/12/31 three\n"),
+                    ("func", "client-OutputText"),
+                ];
+                send(stream, &message(&text));
+            }),
+        ]);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            Browser::new(test_config(port), None, "//depot/a".into(), window, cx)
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "history");
+        view.read_with(cx, |this, _| assert_eq!(this.listing.rows.len(), 3));
+
+        // Mark the newer #3, then compare the older #1: the older stays left.
+        view.update(cx, |this, cx| {
+            this.cursor = 0;
+            cx.notify();
+        });
+        click(cx, "mark");
+        view.update(cx, |this, cx| {
+            this.cursor = 2;
+            cx.notify();
+        });
+        click(cx, "compare-marked");
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.status,
+                "//depot/a#3 against #1: lines added 1, removed 1"
+            );
+            assert!(this.preview.is_some());
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let minus = tree.find("-one").unwrap_or(usize::MAX);
+        let plus = tree.find("+three").unwrap_or(usize::MAX);
+        assert!(minus < plus, "{tree}");
+
+        // Mark the older #1 and choose #2: the older is still the left side.
+        view.update(cx, |this, cx| {
+            this.cursor = 2;
+            cx.notify();
+        });
+        click(cx, "mark");
+        view.update(cx, |this, cx| {
+            this.cursor = 1;
+            cx.notify();
+        });
+        click(cx, "compare-marked");
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.status,
+                "//depot/a#2 against #1: lines added 1, removed 1"
+            );
+            assert!(this.preview.is_some());
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let minus = tree.find("-one").unwrap_or(usize::MAX);
+        let plus = tree.find("+two").unwrap_or(usize::MAX);
+        assert!(minus < plus, "{tree}");
+
+        // The line authors are for the shown revision, not the newest one.
+        click(cx, "authors");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "//depot/a#2 with authors, 2 lines");
+        });
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        assert!(
+            tree.contains("7  ann  2026/12/31  two") && tree.contains("8  bo   2026/12/31  three"),
+            "{tree}"
+        );
+        server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn history_integrates_only_the_chosen_revision_or_change(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-rev-int-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n", base.display());
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                assert_eq!(command.args(), [&b"-o"[..], b"ws"]);
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let integrate = |args: Vec<&'static str>| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-integrate"));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", "//new/a#1 - branch/sync from //depot/a#2"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let open = || -> Vec<Reply> {
+            vec![
+                Box::new(|command, _| {
+                    assert_eq!(command.func(), Some("user-changes"));
+                }),
+                Box::new(|command, _| {
+                    assert_eq!(command.func(), Some("user-changes"));
+                }),
+                Box::new(|command, _| {
+                    assert_eq!(command.func(), Some("user-opened"));
+                }),
+            ]
+        };
+        let mut replies: Vec<Reply> = vec![
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-files"));
+                let row = [
+                    ("code0", "352327915"),
+                    ("fmt0", "%depotFile%"),
+                    ("depotFile", "//depot/a"),
+                    ("depotRev", "#2"),
+                    ("action", "edit"),
+                    ("change", "change 7"),
+                    ("type", "text"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&row));
+            }),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-filelog"));
+                for (rev, action, change) in [("#2", "edit", "change 7"), ("#1", "add", "change 6")]
+                {
+                    let row = [
+                        ("code0", "402725097"),
+                        ("fmt0", "%depotRev%"),
+                        ("depotRev", rev),
+                        ("action", action),
+                        ("change", change),
+                        ("date", "2026/12/31"),
+                        ("user", "ann"),
+                        ("client", "ws"),
+                        ("description", " 'why'"),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            }),
+            workspace(),
+            workspace(),
+            integrate(vec!["-n", "//depot/a#2", "//new/a"]),
+            workspace(),
+            integrate(vec!["-n", "//depot/a@7,7", "//new/a"]),
+            workspace(),
+            integrate(vec!["//depot/a@7,7", "//new/a"]),
+        ];
+        replies.extend(open());
+        let (port, server) = serve_all(replies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/a".into(), window, cx)
+        });
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let target = |to: &'static str, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |this, window, cx| {
+                this.path
+                    .update(cx, |field, cx| field.set_text(to, window, cx));
+            });
+            cx.run_until_parked();
+        };
+        view.update(cx, |this, cx| this.load(cx));
+        cx.run_until_parked();
+        click(cx, "history");
+
+        // The chosen revision is requested, not the whole file.
+        click(cx, "integrate-rev");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.from.as_deref() == Some("//depot/a#2"),
+                "{}",
+                this.status
+            );
+            assert!(this.status.contains("//depot/a#2"), "{}", this.status);
+        });
+        target("//new/a", cx);
+        click(cx, "integrate-here");
+        view.read_with(cx, |this, _| {
+            assert!(this.status.contains("workspace is in"), "{}", this.status);
+        });
+        click(cx, "act");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file new. Integrate into //new/a?");
+            assert!(matches!(this.ask, Some(act::Ask::Integrate(_))));
+        });
+        click(cx, "integrate-stop");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Not integrated");
+            assert!(this.from.is_none() && this.ask.is_none() && this.preview.is_none());
+        });
+
+        // The chosen change is limited to that change on the shown file.
+        click(cx, "integrate-change");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.from.as_deref() == Some("//depot/a@7,7"),
+                "{}",
+                this.status
+            );
+        });
+        target("//new/a", cx);
+        click(cx, "integrate-here");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file new. Integrate into //new/a?");
+        });
+        click(cx, "integrate-here");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status
+                    .starts_with("1 file new. Look at the open files"),
+                "{}",
+                this.status
+            );
+            assert!(this.listed.is_none() && this.from.is_none() && !this.failed);
+        });
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_branch_spec_is_integrated_after_a_look_and_a_refusal(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-branch-int-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n", base.display());
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let plan = |args: Vec<&'static str>| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-integrate"));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", "//new/a#1 - branch/sync from //depot/a#1"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let refusal = || -> Reply {
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-integrate"));
+                assert_eq!(command.args(), [&b"-n"[..], b"-b", b"missing"]);
+                let said = [
+                    ("code0", "822220069"),
+                    (
+                        "fmt0",
+                        "Branch 'missing' unknown - use 'branch' command to create it.",
+                    ),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let open = || -> Vec<Reply> {
+            vec![
+                Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+                Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+                Box::new(|command, _| assert_eq!(command.func(), Some("user-opened"))),
+            ]
+        };
+        let mut replies: Vec<Reply> = vec![
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-files"));
+                let row = [
+                    ("code0", "352327915"),
+                    ("fmt0", "%depotFile%"),
+                    ("depotFile", "//depot/a"),
+                    ("depotRev", "#2"),
+                    ("action", "edit"),
+                    ("change", "change 7"),
+                    ("type", "text"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&row));
+            }),
+            workspace(),
+            workspace(),
+            plan(vec!["-n", "-b", "br"]),
+            workspace(),
+            refusal(),
+            workspace(),
+            plan(vec!["-n", "-b", "br", "-r"]),
+            workspace(),
+            plan(vec!["-b", "br", "-r"]),
+        ];
+        replies.extend(open());
+        let (port, server) = serve_all(replies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/...".into(), window, cx)
+        });
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        let branch = |text: &'static str, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |this, window, cx| {
+                this.branch
+                    .update(cx, |field, cx| field.set_text(text, window, cx));
+            });
+            cx.run_until_parked();
+        };
+        view.update(cx, |this, cx| this.load(cx));
+        cx.run_until_parked();
+        branch("br", cx);
+        click(cx, "integrate-branch");
+        view.read_with(cx, |this, _| {
+            assert!(this.status.contains("workspace is in"), "{}", this.status);
+        });
+        click(cx, "act");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file new. Integrate branch br?");
+            assert!(matches!(this.ask, Some(act::Ask::Integrate(_))));
+        });
+        click(cx, "cancel-integration");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Not integrated");
+            assert!(this.ask.is_none() && this.preview.is_none());
+        });
+
+        // A server refusal stays visible, with nothing pending.
+        branch("missing", cx);
+        click(cx, "integrate-branch");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("Branch 'missing' unknown"),
+                "{}",
+                this.status
+            );
+            assert!(this.ask.is_none() && this.preview.is_none());
+        });
+
+        branch("br", cx);
+        click(cx, "integrate-branch-reverse");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file new. Integrate branch br backwards?");
+        });
+        click(cx, "confirm-integration");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status
+                    .starts_with("1 file new. Look at the open files"),
+                "{}",
+                this.status
+            );
+            assert!(this.listed.is_none() && this.from.is_none() && !this.failed);
+        });
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_submitted_changelist_integrates_only_within_its_listed_scope(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-change-int-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!("Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n", base.display());
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let integrate = |args: Vec<&'static str>| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-integrate"));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", "//new/a#1 - branch/sync from //depot/a#1"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let replies: Vec<Reply> = vec![
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-changes"));
+                let row = [
+                    ("code0", "352327886"),
+                    ("fmt0", "%change% by %user%"),
+                    ("change", "Change 7"),
+                    ("user", "ann"),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&row));
+            }),
+            workspace(),
+            workspace(),
+            integrate(vec!["-n", "//depot/...@7,7", "//new/..."]),
+            workspace(),
+            integrate(vec!["//depot/...@7,7", "//new/..."]),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-opened"))),
+        ];
+        let (port, server) = serve_all(replies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//depot/...".into(), window, cx)
+        });
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "submitted");
+        view.update(cx, |this, cx| {
+            this.cursor = 0;
+            cx.notify();
+        });
+        click(cx, "integrate-changelist");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.from.as_deref() == Some("//depot/...@7,7"),
+                "{}",
+                this.status
+            );
+        });
+        view.update_in(cx, |this, window, cx| {
+            this.path
+                .update(cx, |field, cx| field.set_text("//new", window, cx));
+        });
+        cx.run_until_parked();
+        click(cx, "integrate-here");
+        view.read_with(cx, |this, _| {
+            assert!(this.status.contains("workspace is in"), "{}", this.status);
+        });
+        click(cx, "act");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "1 file new. Integrate into //new/...?");
+        });
+        click(cx, "integrate-here");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status
+                    .starts_with("1 file new. Look at the open files"),
+                "{}",
+                this.status
+            );
+            assert!(this.listed.is_none() && this.from.is_none() && !this.failed);
+        });
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn streams_are_created_edited_and_deleted_in_the_window(cx: &mut TestAppContext) {
+        use forcecraft_client::protocol::decode;
+        use query::tests::{message, serve_all, Reply};
+        let ws = || -> Reply {
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                let form = "Client:\tws\n\nUpdate:\tnow\n\nRoot:\t/w\n\nStream:\t//st/dev\n";
+                let fields = [("data", form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let list = |rows: &'static [(&'static str, &'static str, &'static str)]| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-streams"));
+                for (name, kind, parent) in rows {
+                    let row = [
+                        ("code0", "352328178"),
+                        ("fmt0", "Stream %stream%"),
+                        ("stream", name),
+                        ("type", kind),
+                        ("parent", parent),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            })
+        };
+        let new_form = "# A ForceCraft Stream Specification.\n#\n\nStream:\t//st/new\n\nOwner:\tann\n\nName:\tnew\n\nParent:\tnone\n\nType:\tmainline\n\nDescription:\n\tCreated by ann.\n\nOptions:\tallsubmit unlocked notoparent nofromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n";
+        let dev_form = "Stream:\t//st/dev\n\nUpdate:\t2027/01/01 00:00:00\n\nAccess:\t2027/01/01 00:00:00\n\nOwner:\tann\n\nName:\tdev\n\nParent:\t//st/main\n\nType:\tdevelopment\n\nDescription:\n\told line\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n";
+        let child_form = "# A ForceCraft Stream Specification.\n#\n\nStream:\t//st/child\n\nOwner:\tann\n\nName:\tchild\n\nParent:\t//st/main\n\nType:\tdevelopment\n\nDescription:\n\tCreated by ann.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n";
+        let replies: Vec<Reply> = vec![
+            ws(),
+            list(&[
+                ("//st/dev", "development", "//st/main"),
+                ("//st/main", "mainline", "none"),
+            ]),
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(
+                    command.args(),
+                    [&b"-o"[..], b"-t", b"mainline", b"//st/new"]
+                );
+                let fields = [("data", new_form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            }),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(command.args(), [&b"-i"[..]]);
+                let ask = [
+                    ("confirm", "dm-UpdateStreamSpec"),
+                    ("func", "client-InputData"),
+                ];
+                send(stream, &message(&ask));
+                let sent = decode(stream).unwrap().unwrap();
+                let text = sent.get_str("data").unwrap();
+                assert!(text.contains("Stream:\t//st/new\n"), "{text}");
+                assert!(text.contains("Description:\n\tCreated now\n"), "{text}");
+                let said = [
+                    ("code0", "301996258"),
+                    ("fmt0", "Stream //st/new saved."),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            }),
+            ws(),
+            list(&[
+                ("//st/dev", "development", "//st/main"),
+                ("//st/main", "mainline", "none"),
+                ("//st/new", "mainline", "none"),
+            ]),
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(command.args(), [&b"-o"[..], b"//st/dev"]);
+                let fields = [("data", dev_form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            }),
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(command.args(), [&b"-o"[..], b"//st/dev"]);
+                let fields = [("data", dev_form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            }),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(command.args(), [&b"-i"[..]]);
+                let ask = [
+                    ("confirm", "dm-UpdateStreamSpec"),
+                    ("func", "client-InputData"),
+                ];
+                send(stream, &message(&ask));
+                let sent = decode(stream).unwrap().unwrap();
+                let text = sent.get_str("data").unwrap();
+                assert!(text.contains("Description:\n\tchanged line\n"), "{text}");
+                let said = [
+                    ("code0", "805379470"),
+                    (
+                        "fmt0",
+                        "Stream not saved: Parent stream '//st/none' doesn't exist.",
+                    ),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            }),
+            ws(),
+            list(&[
+                ("//st/dev", "development", "//st/main"),
+                ("//st/main", "mainline", "none"),
+                ("//st/new", "mainline", "none"),
+            ]),
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(command.args(), [&b"-d"[..], b"//st/dev"]);
+                let said = [
+                    ("code0", "301996260"),
+                    ("fmt0", "Stream //st/dev deleted."),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            }),
+            ws(),
+            list(&[
+                ("//st/main", "mainline", "none"),
+                ("//st/new", "mainline", "none"),
+            ]),
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-stream"));
+                assert_eq!(
+                    command.args(),
+                    [
+                        &b"-o"[..],
+                        b"-t",
+                        b"development",
+                        b"-P",
+                        b"//st/main",
+                        b"//st/child"
+                    ]
+                );
+                let fields = [("data", child_form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            }),
+        ];
+        let (port, server) = serve_all(replies);
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "streams");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "2 streams"));
+
+        // New stream: template, edit description, save.
+        view.update_in(cx, |this, window, cx| {
+            this.stream_new
+                .update(cx, |field, cx| field.set_text("//st/new", window, cx));
+        });
+        click(cx, "new-stream");
+        view.read_with(cx, |this, _| {
+            assert!(this.stream_editor.is_some(), "{}", this.status);
+            assert!(this.status.contains("New stream"), "{}", this.status);
+        });
+        click(cx, "stream-description");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Created now");
+        click(cx, "streams-save");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Stream //st/new saved.");
+            assert!(this.stream_editor.is_none() && !this.failed);
+            assert_eq!(this.listing.rows.len(), 3);
+        });
+
+        // Edit: a refusal keeps the panel and is visible.
+        view.update(cx, |this, cx| {
+            this.cursor = 0;
+            cx.notify();
+        });
+        click(cx, "edit-stream");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Stream opened");
+            assert!(this.stream_editor.is_some());
+        });
+        click(cx, "stream-description");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("changed line");
+        click(cx, "streams-save");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("Stream not saved"),
+                "{}",
+                this.status
+            );
+            assert!(this.stream_editor.is_some());
+        });
+
+        // Delete asks once, then deletes and closes the panel.
+        click(cx, "streams-delete");
+        view.read_with(cx, |this, _| {
+            assert!(
+                !this.failed && this.status.contains("Delete stream //st/dev"),
+                "{}",
+                this.status
+            );
+            assert!(this.stream_editor.is_some());
+        });
+        click(cx, "streams-delete");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Stream //st/dev deleted.");
+            assert!(this.stream_editor.is_none() && !this.failed);
+            assert_eq!(this.listing.rows.len(), 2);
+        });
+
+        // A child template names the chosen parent; closing drops nothing.
+        view.update_in(cx, |this, window, cx| {
+            this.cursor = 0;
+            this.stream_new
+                .update(cx, |field, cx| field.set_text("//st/child", window, cx));
+            cx.notify();
+        });
+        click(cx, "new-child-stream");
+        view.read_with(cx, |this, _| {
+            assert!(this.stream_editor.is_some(), "{}", this.status);
+        });
+        click(cx, "streams-close");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Stream closed");
+            assert!(this.stream_editor.is_none());
+        });
+        server.join().unwrap();
+    }
+
+    #[gpui::test]
+    fn streams_copy_and_merge_after_a_look_and_refusal(cx: &mut TestAppContext) {
+        use query::tests::{message, serve_all, Reply};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("fc-gpui-stream-ops-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let form = format!(
+            "Client:\tws\n\nUpdate:\tnow\n\nRoot:\t{}\n\nStream:\t//st/dev\n",
+            base.display()
+        );
+        let workspace = || -> Reply {
+            let form = form.clone();
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some("user-client"));
+                let fields = [("data", &*form), ("func", "client-OutputData")];
+                send(stream, &message(&fields));
+            })
+        };
+        let list = || -> Reply {
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-streams"));
+                for (name, kind, parent) in [
+                    ("//st/dev", "development", "//st/main"),
+                    ("//st/main", "mainline", "none"),
+                ] {
+                    let row = [
+                        ("code0", "352328178"),
+                        ("fmt0", "Stream %stream%"),
+                        ("stream", name),
+                        ("type", kind),
+                        ("parent", parent),
+                        ("func", "client-Message"),
+                    ];
+                    send(stream, &message(&row));
+                }
+            })
+        };
+        let plan = |func: &'static str, args: Vec<&'static str>, line: &'static str| -> Reply {
+            Box::new(move |command, stream| {
+                assert_eq!(command.func(), Some(func));
+                let args: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+                assert_eq!(command.args(), args);
+                let said = [
+                    ("code0", "318773544"),
+                    ("fmt0", line),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let refusal = || -> Reply {
+            Box::new(|command, stream| {
+                assert_eq!(command.func(), Some("user-copy"));
+                assert_eq!(command.args(), [&b"-n"[..], b"-S", b"//st/dev", b"-r"]);
+                let said = [
+                    ("code0", "822220069"),
+                    (
+                        "fmt0",
+                        "Stream //st/dev needs 'merge' not 'copy' in this direction.",
+                    ),
+                    ("func", "client-Message"),
+                ];
+                send(stream, &message(&said));
+            })
+        };
+        let replies: Vec<Reply> = vec![
+            workspace(),
+            list(),
+            workspace(),
+            workspace(),
+            plan(
+                "user-copy",
+                vec!["-n", "-S", "//st/dev", "-P", "//st/main"],
+                "//st/main/a#1 - branch/sync from //st/dev/a#1",
+            ),
+            workspace(),
+            refusal(),
+            workspace(),
+            plan(
+                "user-merge",
+                vec!["-n", "-S", "//st/dev"],
+                "//st/main/a#1 - branch/sync from //st/dev/a#1",
+            ),
+            workspace(),
+            plan(
+                "user-merge",
+                vec!["-n", "-S", "//st/dev", "-r"],
+                "//st/dev/a#1 - branch/sync from //st/main/a#1",
+            ),
+            workspace(),
+            plan(
+                "user-merge",
+                vec!["-S", "//st/dev", "-r"],
+                "//st/dev/a#1 - integrate from //st/main/a#1",
+            ),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-changes"))),
+            Box::new(|command, _| assert_eq!(command.func(), Some("user-opened"))),
+        ];
+        let (port, server) = serve_all(replies);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut cfg = test_config(port);
+            cfg.client = "ws".into();
+            Browser::new(cfg, None, "//...".into(), window, cx)
+        });
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let at = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "streams");
+        view.update(cx, |this, cx| {
+            this.cursor = 0;
+            cx.notify();
+        });
+        // Copy to the chosen parent: preview, then cancel visibly.
+        view.update_in(cx, |this, window, cx| {
+            this.stream_parent
+                .update(cx, |field, cx| field.set_text("//st/main", window, cx));
+        });
+        click(cx, "copy-to-parent");
+        view.read_with(cx, |this, _| {
+            assert!(this.status.contains("workspace is in"), "{}", this.status);
+        });
+        click(cx, "act");
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.status,
+                "1 file new. Copy stream //st/dev to //st/main?"
+            );
+            assert!(matches!(this.ask, Some(act::Ask::Integrate(_))));
+        });
+        click(cx, "cancel-integration");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.status, "Not copied");
+            assert!(this.ask.is_none() && this.preview.is_none());
+        });
+
+        // The server refuses the wrong direction; the reason stays visible.
+        view.update_in(cx, |this, window, cx| {
+            this.stream_parent
+                .update(cx, |field, cx| field.set_text("", window, cx));
+        });
+        click(cx, "copy-from-parent");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.failed && this.status.contains("needs 'merge' not 'copy'"),
+                "{}",
+                this.status
+            );
+            assert!(this.ask.is_none() && this.preview.is_none());
+        });
+
+        // Merge to parent: preview and cancel without broadening.
+        click(cx, "merge-to-parent");
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.status,
+                "1 file new. Merge stream //st/dev to its parent?"
+            );
+        });
+        click(cx, "cancel-integration");
+        view.read_with(cx, |this, _| assert_eq!(this.status, "Not merged"));
+
+        // Merge from parent: preview, confirm, and land on the open files.
+        click(cx, "merge-from-parent");
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.status,
+                "1 file new. Merge stream //st/dev from its parent?"
+            );
+        });
+        click(cx, "confirm-integration");
+        view.read_with(cx, |this, _| {
+            assert!(
+                this.status.starts_with("1 file") && this.status.contains("Look at the open files"),
+                "{}",
+                this.status
+            );
+            assert!(this.listed.is_none() && this.from.is_none() && !this.failed);
+        });
+        server.join().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[gpui::test]

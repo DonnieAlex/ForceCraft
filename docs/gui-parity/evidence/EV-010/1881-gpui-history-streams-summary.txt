@@ -1,0 +1,69 @@
+Native-window history, diff, stream and integration summary (issue #752)
+Date: 2027-01-02
+
+Acceptance checklist
+--------------------
+[x] Compare any two revisions with the older side on the left: Mark to
+    compare + Compare with #N; tested in both marking directions and with
+    old-name/move-aware title; previous/next comparison remains unchanged.
+[x] Show per-revision annotation/line-author data: Who changed each line uses
+    the shown revision spec and displays change, user, date and line text;
+    tested on #1 and #2 (and existing moved/version cases remain green).
+[x] Integrate chosen revisions/changes: history revision uses path#rev,
+    history change uses path@N,N (one change), submitted changelist uses the
+    listed depot scope with @N,N; every path asks for the target, previews the
+    server plan, and only confirms the exact shown request; stop/cancel states
+    and refusals are visible.
+[x] Integrate branch specifications: Branch spec field, forward/reverse
+    actions, -b/-r exact arguments, plan before confirm, cancel state, server
+    refusal visible; a branch-field edit withdraws the pending plan.
+[x] Integrate streams through the window: Copy/Merge to/from parent buttons
+    with -S, optional -P override and -r, plan via -n, confirm only shown
+    request, visible Not copied/Not merged and server refusals, open files
+    after a real action.
+[x] Create, edit and delete streams: mainline and child templates use -o with
+    -t/-P, form editor covers fields, safe stale re-read before saving, server
+    refusal keeps the editor open, delete asks twice then reloads, close asks
+    before discarding; exact commands tested.
+[x] No operation silently broadened beyond shown selection: tests assert the
+    exact revision/change/scope/stream/parent arguments and no extra paths;
+    existing file/folder integration behaviour is unchanged.
+[x] Existing 55 GPUI tests remain green; total 63 passed, 0 failed, 0 ignored.
+[x] No default feature changes; Cargo.toml untouched; no Server/Client/Gui/
+    release/README/plan edits.
+[x] Evidence records 1878-1881 added and indexed; prose/diff/evidence checks
+    pass.
+
+Residual differences and boundaries
+-----------------------------------
+- No real display screenshots were captured in this run; interaction notes
+  come from the headless GPUI ui-tests and the same client operations were
+  exercised live against ForceCraft and reference servers (1879). Visual
+  parity remains explicitly unclaimed by the GPUI mapping.
+- Reference and ForceCraft server wording differs for merge/copy preview of a
+  development stream from parent ("sync/delete ... must resolve branch" vs
+  "branch/sync") and reference did not materialize the local file in the
+  probe fixture; the window shows the server's own plan lines and opens the
+  files whichever server answers.
+- Stream deletion wording and flow remain server-owned; ForceCraft checks for
+  child streams, the reference also checks active clients, so refusals can
+  differ by server and are shown as returned.
+- The stream editor is bounded to the shown fields (short name, parent, type,
+  description, options, parent view, paths); it does not rename an existing
+  stream path, edit Owner/Update/Access, or use component/remap/ignore
+  fields beyond preserving their bytes. Streams over 64 KiB, fields over the
+  multi-line input cap, and control characters outside newline/tab are
+  refused with fcc stream guidance.
+- Branch integration sends the whole branch mapping; it does not narrow by
+  Depot path. Copy/merge with -P uses the typed parent override; a stream
+  workspace with a static view still gets the server's direction/flow
+  refusal.
+- Stale-form detection re-reads the stream before saving existing streams;
+  the server has no conditional save, so a writer can still slip between that
+  re-read and the -i send (same known gap as the workspace editor).
+- Templates and forms are read through forcecraft-client Session from
+  GuiGpui because Client was off-limits for this issue; no client helper was
+  added. The operations stay in the window crate and use the existing
+  configured proxy/cancel/session path, never a direct connection.
+- Every release tag remains a testing-only build not for production or
+  important data.

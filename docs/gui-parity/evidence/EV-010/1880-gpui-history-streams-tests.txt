@@ -1,0 +1,72 @@
+GPUI history, stream and integration tests and checks (issue #752)
+Date: 2027-01-02
+
+Baseline on origin/master 76858a2:
+  cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+  55 passed; 0 failed; 0 ignored. All 55 remained untouched and green.
+
+After this branch:
+  cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests
+  63 passed; 0 failed; 0 ignored (55 existing + 8 new).
+
+New tests:
+- integrate::tests::selectors_stay_attached_to_their_source
+  #rev, @change,@change, @change,change, invalid selectors and folders.
+- integrate::tests::requests_hold_exactly_the_chosen_selection
+  Exact file/revision/change arguments, folder/file consistency, branch
+  arguments and reverse flag, stream copy/merge arguments with -S/-P/-r,
+  labels/questions and refusal of unsafe names.
+- tests::any_two_revisions_compare_older_first_and_authors_follow_the_revision
+  Older side left whichever revision is marked, requested print order old then
+  new, moved-name title and per-revision annotate columns.
+- tests::history_integrates_only_the_chosen_revision_or_change
+  Integrate revision sets path#rev, integrates change as path@7,7, blocks
+  until folder consent, previews plan, stops visibly, then confirms actual and
+  lands on open files; asserts exact user-integrate arguments.
+- tests::a_branch_spec_is_integrated_after_a_look_and_a_refusal
+  Branch field, trial, folder consent, cancel state, server unknown-branch
+  refusal visible, reverse branch trial and confirm; exact -b/-r arguments.
+- tests::a_submitted_changelist_integrates_only_within_its_listed_scope
+  Submitted change 7 integrated as //depot/...@7,7 into //new/... only after
+  plan and folder consent; exact arguments.
+- tests::streams_are_created_edited_and_deleted_in_the_window
+  New stream template (-o -t mainline //st/new), description edit and save
+  form contents, edit read/stale re-read/refusal keeping the panel, delete
+  confirmation then -d and list reload, child template (-o -t development -P
+  //st/main //st/child) and close.
+- tests::streams_copy_and_merge_after_a_look_and_refusal
+  Copy to parent with -P override, cancel "Not copied", copy from parent
+  refusal "needs 'merge' not 'copy'", merge to parent cancel "Not merged",
+  merge from parent confirm with -r and open-files view; exact arguments for
+  every command.
+Expanded existing unit test:
+- act::an_integration_target_is_a_file_or_folder_like_its_source adds
+  selector-bearing targets (#rev and @change) keeping the target name clean.
+
+Checks run on the branch:
+- cargo +1.100.0 test --locked -p forcecraft-gpui --features ui-tests:
+  63 passed, 0 failed, 0 ignored.
+- cargo +1.100.0 build --locked -p forcecraft-gpui --features desktop:
+  passed.
+- git diff --check: clean.
+- ./scripts/check-original-prose.sh: ok.
+- scripts/check-evidence-index.sh: ok after records 1878-1881.
+- Temporary live probes (removed before commit) used target/debug/forcecraft
+  and target/debug/fcc built from the same tree against fresh disposable
+  ForceCraft and reference servers; results recorded in 1879.
+
+Changed files:
+  GuiGpui/src/main.rs
+  GuiGpui/src/act.rs
+  GuiGpui/src/editor.rs
+  GuiGpui/src/shell.rs
+  GuiGpui/src/integrate.rs (new)
+  GuiGpui/src/streams.rs (new)
+  docs/gui-parity/evidence/EV-010/README.md
+  docs/gui-parity/evidence/EV-010/1878-gpui-history-streams-workflow.txt
+  docs/gui-parity/evidence/EV-010/1879-gpui-history-streams-reference.txt
+  docs/gui-parity/evidence/EV-010/1880-gpui-history-streams-tests.txt
+  docs/gui-parity/evidence/EV-010/1881-gpui-history-streams-summary.txt
+
+No Server/**, Client/**, Gui/**, release files, root README, PARITY docs,
+GuiGpui/Cargo.toml or default features were changed.
