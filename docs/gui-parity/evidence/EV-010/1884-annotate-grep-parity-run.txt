@@ -9,8 +9,10 @@ Command:
 Result:
   parity-server: 355 passed, 0 failed, 0 known differences, 355 total
   exit status 0
-  kept sandbox: /tmp/forcecraft-parity-server.LnIb0m
+  kept sandbox: /tmp/forcecraft-parity-server.yVoVvZ
   scripts/parity-server.known remains empty; no known labels were added.
+  Run on the tree merged with origin/master 364edc9 (issue #752 GPUI and
+  evidence 1878-1881 preserved; #749 evidence renumbered 1882-1884).
 
 Differential probes (reference vs working server through the reference client)
 ------------------------------------------------------------------------------
@@ -31,6 +33,6 @@ Differential probes (reference vs working server through the reference client)
   probes matched; randomized duplicate-heavy histories matched 219/228
   two-revision outputs and 86/90 three-revision outputs, with the remaining
   duplicate tie choices documented as a residual in 1882.
-- Release binary built from final source; no residual test or parity failures
+- Release binary built from merged source; no residual test or parity failures
   in the compared scope beyond the documented alignment tie differences and
   intentional usage wording.

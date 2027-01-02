@@ -65,6 +65,10 @@ Targeted tests
 
 Full server suite
 -----------------
+Merged origin/master 364edc9 (issue #752 GPUI and evidence 1878-1881)
+without Server source changes and renumbered #749 evidence to 1882-1884;
+the merged tree was re-verified with the counts below.
+
 - cargo test --locked -p forcecraft:
   lib 265 passed, 0 failed; main 799 passed, 0 failed, 1 ignored;
   replication_forward 23 passed; server_cli 5 passed.
@@ -88,7 +92,7 @@ Differential probes (reference vs working server through the reference client)
 
 Release build and checks
 ------------------------
-- cargo build --release --locked -p forcecraft --bins: passed from final
+- cargo build --release --locked -p forcecraft --bins: passed from merged
   source.
 - ./scripts/check-original-prose.sh: original-prose: ok.
 - ./scripts/check-evidence-index.sh: evidence-index: ok: 1884 numbered files,
