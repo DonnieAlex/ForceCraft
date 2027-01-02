@@ -1002,7 +1002,7 @@ pub(super) fn files(
                     found = true;
                     if rows.len() < left {
                         let time = file.revisions.iter().find(|known| known.rev == rev).map_or(file.head_time, |known| known.time);
-                        let kind = file.head_type.clone();
+                        let kind = file_type_at(file, rev);
                         rows.push((depot.to_string(), rev, action.to_string(), change, kind, time.to_string()));
                     }
                 }

@@ -159,7 +159,7 @@ fn compile(text: &str, fixed: bool, fold: bool) -> Result<Regex, String> {
     regex.map_err(|error| error.to_string())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Asked {
     every: bool,
     fold: bool,
@@ -172,6 +172,10 @@ struct Asked {
     after: usize,
     before: usize,
     files: Vec<String>,
+    /// An empty fixed pattern with case folding matches nothing.
+    never: bool,
+    /// A pattern starting with `^` reports only its first match per line.
+    anchored: bool,
 }
 
 type Wrong = (&'static str, &'static str, Vec<(&'static str, String)>, bool);
@@ -252,6 +256,8 @@ fn asked(args: &[String]) -> Result<(Asked, Regex), Wrong> {
     if asked.files.iter().any(String::is_empty) {
         return Err(("805378144", "An empty string is not allowed as a file name.", Vec::new(), false));
     }
+    asked.never = fixed && asked.fold && pattern.is_empty();
+    asked.anchored = !fixed && pattern.starts_with('^');
     let regex = compile(&pattern, fixed, asked.fold)
         .map_err(|text| ("822150174", "Regular expression error: %text%", vec![("text", text)], false))?;
     Ok((asked, regex))
@@ -293,17 +299,43 @@ struct Search<'s, W: Write> {
 impl<W: Write> Search<'_, W> {
     fn show(&mut self, depot: &str, rev: &str, number: usize, line: &[u8], kind: &str) -> std::io::Result<()> {
         let mark = if kind == "match" { ":" } else { "-" };
-        let mut m = Message::new();
         if tagged::on() {
+            let mut m = Message::new();
+            let rev = rev.strip_prefix('#').unwrap_or(rev);
+            m.put("depotFile", depot).put("rev", rev);
+            if self.asked.numbers {
+                m.put("line", number.to_string());
+            }
             if self.asked.after + self.asked.before > 0 {
-                m.put("+type", kind);
+                m.put("type", kind);
             }
-            // ponytail: only the first place in the line is told.
-            let line = if self.asked.fold { line.to_ascii_uppercase() } else { line.to_vec() };
-            if let Some(place) = self.regex.find(&line).filter(|_| kind == "match" && !self.asked.invert) {
-                m.put("+matchBegin0", place.start().to_string()).put("+matchEnd0", place.end().to_string());
+            m.put("matchedLine", line);
+            if kind == "match" && !self.asked.invert && !self.asked.never {
+                let searched = if self.asked.fold { line.to_ascii_uppercase() } else { line.to_vec() };
+                if self.asked.anchored {
+                    if let Some(found) = self.regex.find(&searched) {
+                        m.put("matchBegin0", found.start().to_string());
+                        m.put("matchEnd0", found.end().to_string());
+                    }
+                } else {
+                    let mut at = 0usize;
+                    let mut place = 0usize;
+                    while at <= searched.len() {
+                        let Some(found) = self.regex.find(&searched[at..]) else { break };
+                        let begin = at + found.start();
+                        let end = at + found.end();
+                        m.put(format!("matchBegin{place}"), begin.to_string());
+                        m.put(format!("matchEnd{place}"), end.to_string());
+                        place += 1;
+                        at = end + 1;
+                    }
+                }
             }
+            m.put("func", "client-FstatInfo");
+            self.shown = true;
+            return send(self.stream, &m);
         }
+        let mut m = Message::new();
         if self.asked.numbers {
             m.put("code0", "369105429")
                 .put("fmt0", "%depotFile%%depotRev%%separator1%%linenumber%%separator2%%linecontent%")
@@ -334,17 +366,22 @@ impl<W: Write> Search<'_, W> {
         let mut waiting: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
         let (mut left, mut last) = (0, None);
         let mut found = false;
-        for number in 1.. {
-            let mut line = Vec::new();
-            if let Err(error) = (&mut body).take(LONGEST as u64).read_until(b'\n', &mut line) {
+        let mut processed = 0usize;
+        let mut offset = 0usize;
+        let mut skip_until: Option<usize> = None;
+        loop {
+            let start = offset;
+            let mut raw = Vec::new();
+            if let Err(error) = (&mut body).take(LONGEST as u64).read_until(b'\n', &mut raw) {
                 return self.unreadable(depot, &rev, &error);
             }
-            if line.is_empty() {
+            if raw.is_empty() {
                 break;
             }
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            } else if line.len() == LONGEST {
+            offset += raw.len();
+            let has_newline = raw.last() == Some(&b'\n');
+            if !has_newline && raw.len() == LONGEST {
+                let number = processed + 1;
                 if self.asked.quiet {
                     return Ok(());
                 }
@@ -357,13 +394,50 @@ impl<W: Write> Search<'_, W> {
                 let text = "%depotFile%%depotRev% - line %linenumber%: maximum line length of %maxlinelength% exceeded";
                 return send_message_line(self.stream, "603986454", text, &values);
             }
-            let hit = match self.asked.fold {
-                true => self.regex.is_match(&line.to_ascii_uppercase()),
-                false => self.regex.is_match(&line),
-            } != self.asked.invert;
+            if has_newline {
+                let newline_at = start + raw.len() - 1;
+                if let Some(threshold) = skip_until {
+                    if newline_at < threshold {
+                        continue;
+                    }
+                    skip_until = None;
+                }
+            }
+            let mut nul_line = false;
+            let line = if let Some(nul) = raw.iter().position(|&byte| byte == 0) {
+                nul_line = true;
+                if has_newline {
+                    let newline_at = start + raw.len() - 1;
+                    let block_end = (start / LONGEST + 1) * LONGEST;
+                    let threshold = if newline_at >= block_end { start + LONGEST } else { block_end };
+                    skip_until = Some(threshold);
+                }
+                let prefix = raw[..nul].to_vec();
+                if prefix.is_empty() {
+                    continue;
+                }
+                prefix
+            } else if has_newline {
+                raw.pop();
+                raw
+            } else {
+                raw
+            };
+            let number = processed + 1;
+            processed += 1;
+            let matched = !self.asked.never
+                && match self.asked.fold {
+                    true => self.regex.is_match(&line.to_ascii_uppercase()),
+                    false => self.regex.is_match(&line),
+                };
+            let hit = matched != self.asked.invert;
+            if hit && !found && self.asked.names == Some(true) {
+                let values = [("depotFile", depot), ("depotRev", rev.as_str())];
+                send_message_line(self.stream, "301996564", "%depotFile%%depotRev%", &values)?;
+            }
             found |= hit;
             if self.asked.names.is_some() {
-                if hit {
+                if hit && !nul_line {
                     break;
                 }
                 continue;
@@ -391,7 +465,7 @@ impl<W: Write> Search<'_, W> {
             self.show(depot, &rev, number, &line, if hit { "match" } else { "after" })?;
             last = Some(number);
         }
-        if self.asked.names == Some(found) {
+        if self.asked.names == Some(false) && !found {
             let values = [("depotFile", depot), ("depotRev", rev.as_str())];
             send_message_line(self.stream, "301996564", "%depotFile%%depotRev%", &values)?;
         }
@@ -451,8 +525,8 @@ pub(super) fn answer(
         let exact = !is_pattern(&pick.pattern) && !pick.anywhere;
         // Whether there was a file at all, one that may be read, and one to search.
         let (mut known, mut readable, mut text) = (false, false, false);
-        let mut one = |search: &mut Search<_>, depot: &str, kind: &str, revisions: &[Revision]| {
-            for revision in revisions.iter().filter(|revision| !deletes_file(&revision.action)) {
+        let mut one = |search: &mut Search<_>, depot: &str, revisions: &[(Revision, String)]| {
+            for (revision, kind) in revisions.iter().filter(|(revision, _)| !deletes_file(&revision.action)) {
                 known = true;
                 if !has_read_access(&state.read_ok(), user, depot) {
                     return Ok(());
@@ -468,7 +542,9 @@ pub(super) fn answer(
         let from_store = (plain && metadata_store_reads()).then(|| {
             let named = [if pick.anywhere { typed.clone() } else { pick.pattern.clone() }];
             for_each_store_record(root, &named, false, |depot| pick.matches(depot), |depot, file| {
-                one(&mut search, &depot, &file.head_type, &[file.head_revision()])
+                let revision = file.head_revision();
+                let kind = revision_kind(&file, &revision).to_string();
+                one(&mut search, &depot, &[(revision, kind)])
             })
         });
         if let Some(result) = from_store.flatten() {
@@ -478,15 +554,20 @@ pub(super) fn answer(
             pick.load(state, root, asked.every);
             let depots: Vec<String> = pick.files(&state.read_ok()).into_iter().map(|(depot, _)| depot.clone()).collect();
             for depot in depots {
-                let (kind, revisions) = {
+                let revisions = {
                     let st = state.read_ok();
                     let Some(file) = st.files.get(&depot) else { continue };
                     let stored = |rev: u32| file.revisions.iter().find(|known| known.rev == rev).cloned();
                     let picked = pick.revisions(&st, &depot, file, asked.every).into_iter();
-                    let picked = picked.map(|(rev, ..)| stored(rev).unwrap_or_else(|| file.head_revision()));
-                    (file.head_type.clone(), picked.collect::<Vec<_>>())
+                    picked
+                        .map(|(rev, ..)| {
+                            let revision = stored(rev).unwrap_or_else(|| file.head_revision());
+                            let kind = revision_kind(file, &revision).to_string();
+                            (revision, kind)
+                        })
+                        .collect::<Vec<_>>()
                 };
-                one(&mut search, &depot, &kind, &revisions)?;
+                one(&mut search, &depot, &revisions)?;
             }
         }
         let shown = [("argc", typed.as_str())];
@@ -541,5 +622,418 @@ mod tests {
         assert!(!compile("a.b", true, false).unwrap().is_match(b"axb"));
         // Upper case is compared, so this set has no `_`.
         assert!(!compile("[A-z]", false, true).unwrap().is_match(b"_"));
+    }
+
+    fn grep_state(files: &[(&str, &str, &[u8])]) -> Arc<RwLock<State>> {
+        let mut st = default_state();
+        for (depot, kind, content) in files {
+            let mut revision = Revision {
+                rev: 1,
+                action: "add".into(),
+                change: 1,
+                time: 1,
+                content: content.to_vec(),
+                content_size: content.len() as u64,
+                content_digest: md5_hex(content),
+                ..Default::default()
+            };
+            let file = FileRecord {
+                head_rev: 1,
+                head_action: "add".into(),
+                head_type: (*kind).to_string(),
+                head_time: 1,
+                head_change: 1,
+                content: revision.content.clone(),
+                content_size: revision.content_size,
+                content_digest: revision.content_digest.clone(),
+                revisions: Vec::new(),
+                ..Default::default()
+            };
+            revision.rev = 1;
+            let mut file = file;
+            file.revisions.push(revision);
+            st.files.insert((*depot).to_string(), file);
+        }
+        Arc::new(RwLock::new(st))
+    }
+
+    fn grep_frames(state: &Arc<RwLock<State>>, args: &[&str], tagged: bool) -> Vec<Message> {
+        tagged::start();
+        if tagged {
+            let mut ask = Message::new();
+            ask.put("tag", "").put("func", "user-grep");
+            tagged::heard(&ask);
+        }
+        let mut msg = Message::new();
+        for arg in args {
+            if tagged && arg.to_string() == "-ztag" {
+                continue;
+            }
+            msg.put("", *arg);
+        }
+        let mut out = Vec::new();
+        answer(&mut out, state, "/nonexistent", ("ws", "alice", "/ws"), &msg).unwrap();
+        let mut rest = &out[..];
+        let mut frames = Vec::new();
+        while let Some(message) = decode(&mut rest).unwrap() {
+            frames.push(message);
+        }
+        tagged::start();
+        frames
+    }
+
+    fn shown_lines(frames: &[Message]) -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|frame| frame.get_str("linecontent").map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn nul_lines_truncate_stop_the_file_and_keep_the_unterminated_tail() {
+        let state = grep_state(&[
+            ("//depot/nul.txt", "text", b"alpha\x00beta\nsecond\n"),
+            ("//depot/nul2.txt", "text", b"\x00\ntwo\nend"),
+            ("//depot/nul3.txt", "text", b"alpha\x00beta\nsecond"),
+            ("//depot/nul4.txt", "text", b"alpha\x00beta\nsecond\n"),
+            ("//depot/bin.dat", "binary", b"alpha\n"),
+        ]);
+        let frames = grep_frames(&state, &["-t", "-e", "alpha", "//depot/nul.txt"], false);
+        assert_eq!(shown_lines(&frames), ["alpha"]);
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "second", "//depot/nul.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "end", "//depot/nul2.txt"], false);
+        assert_eq!(shown_lines(&frames), ["end"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("1"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "two", "//depot/nul2.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "second", "//depot/nul3.txt"], false);
+        assert_eq!(shown_lines(&frames), ["second"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("2"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "second", "//depot/nul4.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-e", "alpha", "//depot/bin.dat"], false);
+        assert!(shown_lines(&frames).is_empty());
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("554768924")));
+        assert_eq!(
+            shown_lines(&grep_frames(&state, &["-t", "-e", "alpha", "//depot/bin.dat"], false)),
+            ["alpha"]
+        );
+    }
+
+    #[test]
+    fn nul_lines_resume_search_at_the_next_block_boundary() {
+        let mut data = vec![0, b'\n'];
+        let mut skipped = b"SKIPME".to_vec();
+        skipped.resize(4093, b'f');
+        skipped.push(b'\n');
+        data.extend_from_slice(&skipped);
+        assert_eq!(data.len(), 4096);
+        data.extend_from_slice(b"first\nsecond\nlate\n");
+        let state = grep_state(&[("//depot/multi.txt", "text", &data)]);
+
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "first", "//depot/multi.txt"], false);
+        assert_eq!(shown_lines(&frames), ["first"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("1"));
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "late", "//depot/multi.txt"], false);
+        assert_eq!(shown_lines(&frames), ["late"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("3"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "SKIPME", "//depot/multi.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-n", "-v", "-e", "first", "//depot/multi.txt"], false);
+        assert_eq!(shown_lines(&frames), ["second", "late"]);
+        let numbers: Vec<_> = frames.iter().filter_map(|frame| frame.get_str("linenumber")).collect();
+        assert_eq!(numbers, ["2", "3"]);
+
+        let named = |args: &[&str]| {
+            grep_frames(&state, args, false)
+                .iter()
+                .any(|frame| frame.get_str("code0") == Some("301996564"))
+        };
+        assert!(named(&["-t", "-l", "-e", "first", "//depot/multi.txt"]));
+        assert!(!named(&["-t", "-l", "-e", "SKIPME", "//depot/multi.txt"]));
+        assert!(named(&["-t", "-L", "-e", "SKIPME", "//depot/multi.txt"]));
+        assert!(!named(&["-t", "-L", "-e", "first", "//depot/multi.txt"]));
+
+        let frames = grep_frames(&state, &["-ztag", "-t", "-n", "-e", "late", "//depot/multi.txt"], true);
+        let line = frames.iter().find(|frame| frame.get_str("matchedLine").is_some()).unwrap();
+        assert_eq!(line.get_str("matchedLine"), Some("late"));
+        assert_eq!(line.get_str("line"), Some("3"));
+    }
+
+    #[test]
+    fn nul_crossing_and_contained_lines_choose_their_skip_threshold() {
+        // A NUL line starting in block 0 and ending in block 1 skips through
+        // 4096 bytes from its start, not merely through the next block end.
+        let mut crossing = vec![b'f'; 3999];
+        crossing.push(b'\n');
+        assert_eq!(crossing.len(), 4000);
+        crossing.push(0);
+        crossing.extend(std::iter::repeat(b'x').take(199));
+        crossing.push(b'\n');
+        assert_eq!(crossing.len(), 4201);
+        let mut skipped = b"SKIP2".to_vec();
+        skipped.resize(3894, b'g');
+        skipped.push(b'\n');
+        crossing.extend_from_slice(&skipped);
+        assert_eq!(crossing.len(), 8096);
+        crossing.extend_from_slice(b"resume\n");
+
+        // A contained NUL line resumes at the next block boundary.
+        let mut contained = vec![b'f'; 3999];
+        contained.push(b'\n');
+        contained.push(0);
+        contained.extend(std::iter::repeat(b'x').take(48));
+        contained.push(b'\n');
+        assert_eq!(contained.len(), 4050);
+        let mut skipped_c = b"SKIP3".to_vec();
+        skipped_c.resize(45, b'h');
+        skipped_c.push(b'\n');
+        contained.extend_from_slice(&skipped_c);
+        assert_eq!(contained.len(), 4096);
+        contained.extend_from_slice(b"resumeC\n");
+
+        let mut long_skip = b"\x00\n".to_vec();
+        long_skip.extend(std::iter::repeat(b'z').take(5000));
+        let state = grep_state(&[
+            ("//depot/cross.txt", "text", &crossing),
+            ("//depot/contained.txt", "text", &contained),
+            ("//depot/longskip.txt", "text", &long_skip),
+            ("//depot/tail.txt", "text", b"\x00\ntail"),
+        ]);
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "resume", "//depot/cross.txt"], false);
+        assert_eq!(shown_lines(&frames), ["resume"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("2"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "SKIP2", "//depot/cross.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "resumeC", "//depot/contained.txt"], false);
+        assert_eq!(shown_lines(&frames), ["resumeC"]);
+        assert_eq!(frames.iter().find_map(|frame| frame.get_str("linenumber")), Some("2"));
+        assert!(shown_lines(&grep_frames(&state, &["-t", "-e", "SKIP3", "//depot/contained.txt"], false)).is_empty());
+        let frames = grep_frames(&state, &["-t", "-e", "tail", "//depot/tail.txt"], false);
+        assert_eq!(shown_lines(&frames), ["tail"]);
+        let frames = grep_frames(&state, &["-t", "-e", "z", "//depot/longskip.txt"], false);
+        let error = frames.iter().find(|frame| frame.get_str("code0") == Some("603986454")).expect("long skipped line error");
+        assert_eq!(error.get_str("linenumber"), Some("1"));
+    }
+
+    #[test]
+    fn fixed_fold_empty_pattern_matches_nothing() {
+        let state = grep_state(&[("//depot/p.txt", "text", b"Alpha\nbeta\n")]);
+        assert!(shown_lines(&grep_frames(&state, &["-F", "-i", "-e", "", "//depot/p.txt"], false)).is_empty());
+        assert_eq!(
+            shown_lines(&grep_frames(&state, &["-F", "-i", "-v", "-e", "", "//depot/p.txt"], false)),
+            ["Alpha", "beta"]
+        );
+        let frames = grep_frames(&state, &["-F", "-i", "-L", "-e", "", "//depot/p.txt"], false);
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("301996564")));
+        let frames = grep_frames(&state, &["-F", "-i", "-l", "-e", "", "//depot/p.txt"], false);
+        assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("301996564")));
+        assert_eq!(
+            shown_lines(&grep_frames(&state, &["-F", "-i", "-e", "ALPHA", "//depot/p.txt"], false)),
+            ["Alpha"]
+        );
+        assert!(shown_lines(&grep_frames(&state, &["-i", "-e", "", "//depot/p.txt"], false)).len() == 2);
+    }
+
+    fn positions(frame: &Message) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let (Some(begin), Some(end)) = (
+            frame.get_str(&format!("matchBegin{at}")),
+            frame.get_str(&format!("matchEnd{at}")),
+        ) {
+            out.push((begin.parse().unwrap(), end.parse().unwrap()));
+            at += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn tagged_match_positions_find_every_reference_place() {
+        let state = grep_state(&[
+            ("//depot/p.txt", "text", b"aaaa\nAlpha beta\nababab\n"),
+            ("//depot/abc.txt", "text", b"abc\n"),
+        ]);
+        let frames = grep_frames(&state, &["-ztag", "-e", "a", "//depot/p.txt"], true);
+        let lines: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame.get_str("matchedLine").is_some())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].get_str("matchedLine"), Some("aaaa"));
+        assert_eq!(positions(lines[0]), [(0, 1), (2, 3)]);
+        assert_eq!(lines[1].get_str("matchedLine"), Some("Alpha beta"));
+        assert_eq!(positions(lines[1]), [(4, 5), (9, 10)]);
+        assert_eq!(lines[2].get_str("matchedLine"), Some("ababab"));
+        assert_eq!(positions(lines[2]), [(0, 1), (2, 3), (4, 5)]);
+        let frames = grep_frames(&state, &["-ztag", "-e", "ab", "//depot/abc.txt"], true);
+        let line = frames.iter().find(|frame| frame.get_str("matchedLine").is_some()).unwrap();
+        assert_eq!(positions(line), [(0, 2)]);
+        let frames = grep_frames(&state, &["-ztag", "-e", "", "//depot/abc.txt"], true);
+        let line = frames.iter().find(|frame| frame.get_str("matchedLine").is_some()).unwrap();
+        assert_eq!(positions(line), [(0, 0), (1, 1), (2, 2), (3, 3)]);
+        let frames = grep_frames(&state, &["-ztag", "-i", "-e", "alpha", "//depot/p.txt"], true);
+        let line = frames.iter().find(|frame| frame.get_str("matchedLine").is_some()).unwrap();
+        assert_eq!(line.get_str("matchedLine"), Some("Alpha beta"));
+        assert_eq!(positions(line), [(0, 5)]);
+        let frames = grep_frames(&state, &["-ztag", "-F", "-i", "-e", "", "//depot/p.txt"], true);
+        assert!(frames.iter().all(|frame| frame.get_str("matchedLine").is_none()));
+        let frames = grep_frames(&state, &["-ztag", "-n", "-C", "1", "-e", "Alpha", "//depot/p.txt"], true);
+        let records: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame.get_str("matchedLine").is_some())
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].get_str("type"), Some("before"));
+        assert_eq!(records[0].get_str("line"), Some("1"));
+        assert!(positions(records[0]).is_empty());
+        assert_eq!(records[1].get_str("type"), Some("match"));
+        assert_eq!(records[1].get_str("line"), Some("2"));
+        assert_eq!(positions(records[1]), [(0, 5)]);
+        assert_eq!(records[2].get_str("type"), Some("after"));
+        assert!(positions(records[2]).is_empty());
+        let frames = grep_frames(&state, &["-ztag", "-v", "-e", "Alpha", "//depot/p.txt"], true);
+        let line = frames.iter().find(|frame| frame.get_str("matchedLine").is_some()).unwrap();
+        assert!(positions(line).is_empty());
+    }
+
+    #[test]
+    fn tagged_positions_keep_reference_anchor_windows() {
+        let state = grep_state(&[("//depot/pos.txt", "text", b"aaaa\naaxa\nfoo bar\nax\n")]);
+        let positions_for = |pattern: &str, line: &str| {
+            let frames = grep_frames(&state, &["-ztag", "-e", pattern, "//depot/pos.txt"], true);
+            let frame = frames
+                .iter()
+                .find(|frame| frame.get_str("matchedLine") == Some(line))
+                .unwrap_or_else(|| panic!("no record for {line:?} with {pattern:?}"));
+            positions(frame)
+        };
+        assert_eq!(positions_for("^", "aaaa"), [(0, 0)]);
+        assert_eq!(positions_for("^a", "aaaa"), [(0, 1)]);
+        assert_eq!(positions_for("a|^", "aaaa"), [(0, 1), (2, 3), (4, 4)]);
+        assert_eq!(positions_for("\\<", "foo bar"), [(0, 0), (1, 1), (2, 2), (4, 4), (5, 5), (6, 6)]);
+        assert_eq!(positions_for("^a|x", "aaxa"), [(0, 1)]);
+        assert_eq!(positions_for("x|^a", "aaaa"), [(0, 1), (2, 3)]);
+        assert_eq!(positions_for("^z|x", "ax"), [(1, 2)]);
+    }
+
+    #[test]
+    fn nul_long_lines_keep_length_errors_in_plain_and_names_modes() {
+        let mut lc = b"pre\x00junk\nshort\n".to_vec();
+        lc.extend(std::iter::repeat(b'z').take(5000));
+        lc.push(b'\n');
+        let mut n1 = b"one\npre\x00junk\n".to_vec();
+        n1.extend(std::iter::repeat(b'z').take(5000));
+        n1.push(b'\n');
+        let mut normal = b"one\n".to_vec();
+        normal.extend(std::iter::repeat(b'x').take(4096));
+        let state = grep_state(&[
+            ("//depot/lc.txt", "text", &lc),
+            ("//depot/n1.txt", "text", &n1),
+            ("//depot/normal.txt", "text", &normal),
+        ]);
+        let error = |frames: &[Message]| {
+            frames
+                .iter()
+                .find(|frame| frame.get_str("code0") == Some("603986454"))
+                .cloned()
+        };
+        let named = |frames: &[Message]| {
+            frames
+                .iter()
+                .any(|frame| frame.get_str("code0") == Some("301996564"))
+        };
+
+        let frames = grep_frames(&state, &["-t", "-n", "-e", "pre", "//depot/lc.txt"], false);
+        assert_eq!(shown_lines(&frames), ["pre"]);
+        let frame = error(&frames).expect("long post-NUL line error");
+        assert_eq!(frame.get_str("linenumber"), Some("2"));
+        assert_eq!(frame.get_str("maxlinelength"), Some("4096"));
+        let frames = grep_frames(&state, &["-t", "-s", "-n", "-e", "pre", "//depot/lc.txt"], false);
+        assert_eq!(shown_lines(&frames), ["pre"]);
+        assert!(error(&frames).is_none());
+        let frames = grep_frames(&state, &["-t", "-l", "-e", "pre", "//depot/lc.txt"], false);
+        assert!(named(&frames));
+        assert_eq!(error(&frames).and_then(|frame| frame.get_str("linenumber").map(str::to_string)).as_deref(), Some("2"));
+        let frames = grep_frames(&state, &["-t", "-L", "-e", "pre", "//depot/lc.txt"], false);
+        assert!(!named(&frames));
+        assert!(error(&frames).is_some());
+        let frames = grep_frames(&state, &["-t", "-l", "-e", "z", "//depot/lc.txt"], false);
+        assert!(!named(&frames));
+        assert!(error(&frames).is_some());
+
+        let frames = grep_frames(&state, &["-t", "-l", "-e", "one", "//depot/normal.txt"], false);
+        assert!(named(&frames));
+        assert!(error(&frames).is_none());
+        let frames = grep_frames(&state, &["-t", "-l", "-e", "x", "//depot/normal.txt"], false);
+        assert!(!named(&frames));
+        assert_eq!(error(&frames).and_then(|frame| frame.get_str("linenumber").map(str::to_string)).as_deref(), Some("2"));
+        let frames = grep_frames(&state, &["-t", "-l", "-e", "one", "//depot/n1.txt"], false);
+        assert!(named(&frames));
+        assert!(error(&frames).is_none());
+        let frames = grep_frames(&state, &["-t", "-L", "-e", "one", "//depot/n1.txt"], false);
+        assert!(!named(&frames));
+        assert!(error(&frames).is_none());
+        let frames = grep_frames(&state, &["-t", "-l", "-e", "pre", "//depot/n1.txt"], false);
+        assert!(named(&frames));
+        assert_eq!(error(&frames).and_then(|frame| frame.get_str("linenumber").map(str::to_string)).as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn grep_uses_the_selected_revisions_file_type() {
+        let one = b"one\n";
+        let two = b"one\x00two\n";
+        let mut st = default_state();
+        let revision = |rev: u32, change: u32, action: &str, bytes: &[u8], kind: &str| Revision {
+            rev,
+            change,
+            action: action.into(),
+            time: rev as i64,
+            content: bytes.to_vec(),
+            content_id: String::new(),
+            content_size: bytes.len() as u64,
+            content_digest: md5_hex(bytes),
+            file_type: kind.into(),
+        };
+        let rev1 = revision(1, 1, "add", one, "text");
+        let rev2 = revision(2, 2, "edit", two, "binary");
+        st.files.insert(
+            "//depot/t.txt".into(),
+            FileRecord {
+                head_rev: 2,
+                head_action: "edit".into(),
+                head_type: "binary".into(),
+                head_time: 2,
+                head_change: 2,
+                content: rev2.content.clone(),
+                content_size: rev2.content_size,
+                content_digest: rev2.content_digest.clone(),
+                revisions: vec![rev1, rev2],
+                ..Default::default()
+            },
+        );
+        let state = Arc::new(RwLock::new(st));
+        assert_eq!(
+            shown_lines(&grep_frames(&state, &["-e", "one", "//depot/t.txt#1"], false)),
+            ["one"]
+        );
+        let frames = grep_frames(&state, &["-e", "one", "//depot/t.txt#2"], false);
+        assert!(shown_lines(&frames).is_empty());
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("554768924")));
+        assert_eq!(
+            shown_lines(&grep_frames(&state, &["-t", "-e", "one", "//depot/t.txt#2"], false)),
+            ["one"]
+        );
+        let frames = grep_frames(&state, &["-e", "one", "//depot/t.txt"], false);
+        assert!(shown_lines(&frames).is_empty());
+        assert!(frames.iter().any(|frame| frame.get_str("code0") == Some("554768924")));
+    }
+
+    #[test]
+    fn grep_options_refuse_bad_operands_and_flags() {
+        let args = |items: &[&str]| Vec::from_iter(items.iter().map(|item| (*item).to_string()));
+        assert_eq!(asked(&args(&[])).unwrap_err().0, "805372935");
+        assert_eq!(asked(&args(&["-e", "[", "//depot/f"])).unwrap_err().0, "822150174");
+        assert_eq!(asked(&args(&["-F", "-G", "-e", "a", "//depot/f"])).unwrap_err().0, USAGE.0);
+        assert_eq!(asked(&args(&["-A", "1001", "-e", "a", "//depot/f"])).unwrap_err().0, "838867378");
+        assert_eq!(asked(&args(&["-e", "a", ""])).unwrap_err().0, "805378144");
+        let (checked, _) = asked(&args(&["-F", "-i", "-e", "", "//depot/f"])).unwrap();
+        assert!(checked.never);
     }
 }

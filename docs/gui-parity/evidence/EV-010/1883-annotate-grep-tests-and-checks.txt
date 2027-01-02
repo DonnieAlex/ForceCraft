@@ -1,0 +1,124 @@
+Annotate and grep tests and checks (issue #749)
+Date: 2027-01-02
+
+Changed files
+-------------
+- Server/src/annotate.rs: reference-like repeated-line alignment (prefix/
+  suffix trim, priority-tree base pick, recursive middle split and duplicate
+  tie rules), signed/leading-integer --tab parsing including overflow cases,
+  a 4096-space-per-field cap for extreme wrapped tab widths, -I shared-merge
+  preservation and chain refresh, revision and change bounds in chain entries
+  for -c, recursive depth without the prior 32-entry cap, selected-revision
+  types, alignment/zero-width/user padding, tagged header quiet handling and
+  same-record -I chain fields, and focused tests.
+- Server/src/grep.rs: bounded block-aware post-NUL reader that resumes at the
+  next 4096-byte boundary or start+4096 for crossing lines, with LONGEST
+  errors and processed-prefix line numbers, names-mode early stop versus
+  NUL-prefix continuation and resumed blocks, leading-^ first-match and
+  suffix-window -ztag match positions, -F -i empty pattern handling,
+  selected-revision types, and focused tests.
+- Server/src/main.rs: shared revision_kind/file_type_at helper used by
+  annotate, grep, print, describe, filelog, files and fstat; unsubmit restores
+  the previous head type and shelves the removed revision type; resubmit uses
+  shelf file_type for edits/adds and updates head type and revision file_type;
+  tests for shelf types and helper fallback.
+- Server/src/pick.rs, Server/src/tagged.rs: selected-revision types in files
+  listings and tagged describe/history.
+- docs/gui-parity/evidence/EV-010/1882-annotate-grep-behavior.txt,
+  1883-annotate-grep-tests-and-checks.txt,
+  1884-annotate-grep-parity-run.txt and README.md.
+
+Focused tests added or extended
+-------------------------------
+Annotate (annotate::tests, 11 tests):
+- lines_keep_the_number_they_came_with
+- lines_are_followed_through_moves_the_user_may_read
+- branches_and_move_chains_attribute_lines_and_legacy_moves_too
+- an_unreadable_first_credit_does_not_hide_a_readable_later_one
+- repeated_equal_lines_take_the_earlier_old_lines (includes c3 tie fixture)
+- follow_all_attributes_branch_and_merge_lines_and_emits_chains (plain/tagged
+  and -I -c bounds)
+- follow_all_preserves_shared_merge_lines_and_change_chains (shared merge text,
+  changed chain upper bounds, -c change bounds)
+- follow_all_handles_a_deep_branch_chain_and_multiple_sources (40-file chain
+  and two-source attribution)
+- revision_type_follows_each_selected_revision
+- multiple_files_emit_each_header_and_lines
+- tab_alignment_pads_labels_and_users_and_parses_options (signed, trailing
+  junk, whitespace, zero, overflow, negative padding and bounded extreme
+  wrapped-width cases)
+Grep (grep::tests, 10 tests):
+- a_pattern_means_what_other_servers_take_it_for
+- nul_lines_truncate_stop_the_file_and_keep_the_unterminated_tail
+- nul_lines_resume_search_at_the_next_block_boundary (multi-block resume,
+  numbering, -v, -l/-L and tagged output)
+- nul_crossing_and_contained_lines_choose_their_skip_threshold (same-block,
+  crossing-block, unterminated tail and skipped long-line error cases)
+- nul_long_lines_keep_length_errors_in_plain_and_names_modes
+- fixed_fold_empty_pattern_matches_nothing
+- tagged_match_positions_find_every_reference_place
+- tagged_positions_keep_reference_anchor_windows
+- grep_uses_the_selected_revisions_file_type
+- grep_options_refuse_bad_operands_and_flags
+Main (lazy_write_tests, new shelf/type tests):
+- resubmit_keeps_shelved_file_types_for_edits_and_adds
+- unsubmit_restores_the_previous_type_and_resubmits_it
+- revision_kind_uses_revision_type_with_head_fallback
+
+Targeted tests
+--------------
+- cargo test --locked -p forcecraft annotate::tests: 11 passed, 0 failed.
+- cargo test --locked -p forcecraft grep::tests: 10 passed, 0 failed.
+- cargo test --locked -p forcecraft lazy_write_tests:: 40 passed, 0 failed.
+
+Full server suite
+-----------------
+Merged origin/master 364edc9 (issue #752 GPUI and evidence 1878-1881)
+preserved; review follow-up adds two grep tests and the bounded tab test
+extensions.
+
+- cargo test --locked -p forcecraft:
+  lib 265 passed, 0 failed; main 801 passed, 0 failed, 1 ignored;
+  replication_forward 23 passed; server_cli 5 passed.
+  Total 1094 passed, 0 failed, 1 ignored.
+
+Differential probes (reference vs working server through the reference client)
+------------------------------------------------------------------------------
+- 98 annotate scenarios: 96 matched; 2 differed only in clean-room usage
+  prose on the -i/-I conflict (exit status and codes matched).
+- 76 focused review comparisons: 7 shared-merge annotate, 35 per-revision type
+  read commands, 25 --tab parse cases and 9 shelf unsubmit type outputs:
+  all matched after normalizing dates, clocks and disposable workspace paths.
+- 1056 NUL/tail/pattern/flag/tagged comparisons, 324 plain/tagged position
+  scenarios across 18 patterns and 55 edge/refusal/exit cases: all matched.
+- 2965 NUL block differential comparisons (multi-block resume,
+  NUL-line-relative thresholds, multiple NULs, tails, long-line errors,
+  names/invert/context and tagged modes, 22 boundary specs): 2965/2965
+  matched (0 diffs).
+- 2325 review-round grep comparisons (2233 NUL/long-line/names and 92 tagged
+  anchor-window cases): all matched.
+- Alignment oracle: 16 curated repeated-line pairs matched; 517 single-line/
+  order/tie probes matched; randomized duplicate-heavy histories matched 219
+  of 228 two-revision outputs and 86 of 90 three-revision outputs; remaining
+  duplicate tie choices are recorded in 1882.
+
+Release build and checks
+------------------------
+- cargo build --release --locked -p forcecraft --bins: passed.
+- ./scripts/check-original-prose.sh: original-prose: ok.
+- ./scripts/check-evidence-index.sh: evidence-index: ok: 1884 numbered files,
+  contiguous 1..1884, all indexed.
+- git diff --check: clean.
+- scripts/parity-server.sh --keep --timeout 20: 355 passed, 0 failed,
+  0 known differences, 355 total (recorded in 1884).
+
+Residual boundaries
+-------------------
+Alignment duplicate-tie differences (including 76 mismatches on the 900-case
+small-alphabet exhaustive comparison), the intentional 4096-space cap for
+extreme wrapped --tab widths, the unimplemented client retype command, legacy
+revision rows without a stored type falling back to head type,
+content-alignment limits for manually edited conflict lines, sorted
+multi-source integration application, client-driven reference resubmit
+workflow scope, and original usage wording remain as recorded in 1882.
+Exact duplicate-tie matching is blocked pending a maintainer decision.

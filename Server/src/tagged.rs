@@ -451,7 +451,14 @@ pub(super) fn describe(
                 let Some(file) = stored.get(depot) else { continue };
                 let Some(rev) = file.revisions.iter().find(|rev| rev.change == rec.number) else { continue };
                 let (size, digest) = stored_size_digest(&rev.content, rev.content_size, &rev.content_digest);
-                rows.push((depot.clone(), rev.action.clone(), file.head_type.clone(), rev.rev, size, digest));
+                rows.push((
+                    depot.clone(),
+                    rev.action.clone(),
+                    revision_kind(file, rev).to_string(),
+                    rev.rev,
+                    size,
+                    digest,
+                ));
             }
         }
         rows.retain(|row| has_list_access(&st, user, &row.0));
@@ -493,7 +500,7 @@ pub(super) fn history(
             put("rev", rev.rev.to_string());
             put("change", rev.change.to_string());
             put("action", rev.action.clone());
-            put("type", head_type.to_string());
+            put("type", if rev.file_type.is_empty() { head_type.to_string() } else { rev.file_type.clone() });
             put("time", rev.time.to_string());
             let change = st.changes.get(&rev.change);
             put("user", change.map(|change| change.user.clone()).unwrap_or_default());
