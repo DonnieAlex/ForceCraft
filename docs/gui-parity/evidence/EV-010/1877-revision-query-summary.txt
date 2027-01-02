@@ -48,7 +48,13 @@ Acceptance checklist
     # selectors, verify #<1,2/#<=1,2/#=head/#=have warnings, tagged diff2
     one-sided <none> fields, and status/reconcile warning filtering with
     plain unmatched message covered by tests and reference probes.
-[x] Full server tests 1073 passed, 0 failed, 1 ignored; release build passed;
+[x] Third review follow-up: #=head,N / #=have,N (and bare #head,N/#have,N)
+    compare N against each file's actual head/have revision (select when
+    N >= actual, below when N < actual, not on client only without a have
+    entry); every comma/#= selector is ranged so sync/undo never turn a
+    missing revision into a deletion; sync/undo and cross-command
+    fstat/sizes/filelog/annotate/grep/changes/verify regression tests added.
+[x] Full server tests 1075 passed, 0 failed, 1 ignored; release build passed;
     parity-server 355 passed, 0 failed, 0 known of 355; original-prose,
     evidence-index and git diff --check clean.
 [x] No Client/Gui/GuiGpui, release files, root README, PARITY/Server/PARITY

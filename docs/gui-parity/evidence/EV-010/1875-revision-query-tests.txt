@@ -74,10 +74,23 @@ Review follow-up focused tests (2027-01-02)
 Review follow-up 2 focused tests (2027-01-02)
 ---------------------------------------------
 - stream_creation_tests::hash_exact_and_mixed_revision_selectors_match_reference
-  files #=none plain/-a 554768782; #=none,2/#=0,2/#=2,#=3/#=head,4 554768782;
-  #=head,2/#head,2/#2,1/#2,#none/#=2,1/#<1,2 554768788 below; #=head and
-  #=have exact selections even with -a; #=head,3, #=1,2, #=2,3, #2,#=head,
-  #0,2/#none,2 (plain and -a), #<=1,2 selections.
+  files #=none plain/-a 554768782; #=none,2/#=0,2/#=2,#=3 554768782;
+  #=head,2/#=head,0/#=head,none/#head,2/#=have,1/#=have,2/#have,2/#2,1/
+  #2,#none/#=2,1/#<1,2 554768788 below; #=head and #=have exact selections
+  even with -a; #=head,3/#=head,4/#head,4 and #=have,3/#=have,4/#have,4
+  bounded selections (#3 for head/have #3), //depot/dir/a.txt#=have,2
+  (#1 when have #1), no-have #=have,4 -> 554768760 not on client; #=1,2,
+  #=2,3, #2,#=head, #0,2/#none,2 (plain and -a), #<=1,2 selections.
+- stream_creation_tests::sync_and_undo_bounded_hash_ranges_do_not_delete_held_files
+  sync (not preview-only) #=head,4/#=have,4/#=have,2(dir) up-to-date with no
+  client-DeleteFile/OpenFile and have state unchanged; #=head,2/#=have,2
+  below warning; #=none,2/#=0,2/#=2,#=3 no-file-at-revision warning; undo -n
+  #=head,4/#=have,4 preview integrate #3, #=head,2/#=have,2 below warning,
+  no opens and no deletion.
+- stream_creation_tests::bounded_head_have_selectors_apply_across_query_commands
+  fstat/sizes/filelog/annotate/grep/changes/verify select #3 for #=head,4 and
+  #=have,4; unmatched bounded/comma forms emit the selector warning and
+  never show revision #3 or change 3 (changes stays silent as reference).
 - stream_creation_tests::status_warnings_filter_to_the_operand_and_plain_unmatched
   untracked new@x.txt + new2*x.txt with status/reconcile -n new@x.txt warn
   only new@x.txt and emit plain 554769067 argc empty; no-operand status warns
@@ -110,15 +123,15 @@ Updated existing tests
 
 Commands and results
 --------------------
-cargo test --locked -p forcecraft (after review follow-up 2):
+cargo test --locked -p forcecraft (after bounded head/have follow-up):
   lib unittests: 265 passed, 0 failed, 0 ignored
-  server bin tests: 780 passed, 0 failed, 1 ignored
+  server bin tests: 782 passed, 0 failed, 1 ignored
   replication_forward: 23 passed, 0 failed
   server_cli: 5 passed, 0 failed
-  total: 1073 passed, 0 failed, 1 ignored (existing ignored test)
-  (all previous passing suites remain green; the new focused tests and the
-  updated diff2/status/stream/verify cases passed individually and in the
-  full run)
+  total: 1075 passed, 0 failed, 1 ignored (existing ignored test)
+  (all previous passing suites remain green; the new sync/undo and
+  cross-command bounded selector tests and updated hash/verify cases passed
+  individually and in the full run)
 
 cargo build --release --locked -p forcecraft: success.
 

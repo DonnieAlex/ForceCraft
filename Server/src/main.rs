@@ -47802,9 +47802,16 @@ mod stream_creation_tests {
                     ],
                 ),
             );
+            st.files.insert(
+                "//depot/dir/a.txt".into(),
+                move_history_record("text", &[(1, 4, "add", b"a-one\n".to_vec())]),
+            );
             let key = have_key("wsa", "//depot/file.txt");
             st.have.insert(key.clone(), format!("{ws}/file.txt"));
-            st.have_rev.insert(key, 2);
+            st.have_rev.insert(key, 3);
+            let key = have_key("wsa", "//depot/dir/a.txt");
+            st.have.insert(key.clone(), format!("{ws}/dir/a.txt"));
+            st.have_rev.insert(key, 1);
         }
         let go = |args: &[&str]| run(&root, &state, &[p4_args("user-files", &ws, args)]);
         let revs = |frames: &[Message]| -> Vec<String> {
@@ -47829,7 +47836,6 @@ mod stream_creation_tests {
             &["-a", "//depot/file.txt#=none"],
             &["//depot/file.txt#=none,2"],
             &["//depot/file.txt#=0,2"],
-            &["//depot/file.txt#=head,4"],
             &["//depot/file.txt#=2,#=3"],
         ] {
             let spec = args[args.len() - 1];
@@ -47843,7 +47849,12 @@ mod stream_creation_tests {
         }
         for args in [
             &["//depot/file.txt#=head,2"][..],
+            &["//depot/file.txt#=head,0"],
+            &["//depot/file.txt#=head,none"],
             &["//depot/file.txt#head,2"],
+            &["//depot/file.txt#=have,1"],
+            &["//depot/file.txt#=have,2"],
+            &["//depot/file.txt#have,2"],
             &["//depot/file.txt#2,1"],
             &["//depot/file.txt#2,#none"],
             &["//depot/file.txt#=2,1"],
@@ -47861,9 +47872,16 @@ mod stream_creation_tests {
         for (args, expected) in [
             (&["//depot/file.txt#=head"][..], vec!["#3"]),
             (&["-a", "//depot/file.txt#=head"], vec!["#3"]),
-            (&["//depot/file.txt#=have"], vec!["#2"]),
-            (&["-a", "//depot/file.txt#=have"], vec!["#2"]),
+            (&["//depot/file.txt#=have"], vec!["#3"]),
+            (&["-a", "//depot/file.txt#=have"], vec!["#3"]),
             (&["//depot/file.txt#=head,3"], vec!["#3"]),
+            (&["//depot/file.txt#=head,4"], vec!["#3"]),
+            (&["//depot/file.txt#head,4"], vec!["#3"]),
+            (&["//depot/file.txt#=have,3"], vec!["#3"]),
+            (&["//depot/file.txt#=have,4"], vec!["#3"]),
+            (&["//depot/file.txt#have,4"], vec!["#3"]),
+            (&["//depot/dir/a.txt#=have,1"], vec!["#1"]),
+            (&["//depot/dir/a.txt#=have,2"], vec!["#1"]),
             (&["//depot/file.txt#=1,2"], vec!["#1"]),
             (&["//depot/file.txt#=2,3"], vec!["#2"]),
             (&["//depot/file.txt#2,#=head"], vec!["#3"]),
@@ -47874,6 +47892,323 @@ mod stream_creation_tests {
         ] {
             let frames = go(args);
             assert_eq!(revs(&frames), expected, "{args:?}: {frames:#?}");
+        }
+        {
+            let mut st = state.write_ok();
+            let key = have_key("wsa", "//depot/file.txt");
+            st.have.remove(&key);
+            st.have_rev.remove(&key);
+            st.have_time.remove(&key);
+        }
+        let spec = "//depot/file.txt#=have,4";
+        let frames = go(&[spec]);
+        warning(
+            &frames,
+            "554768760",
+            "[%argc% - file(s)|File(s)] not on client.",
+            spec,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_and_undo_bounded_hash_ranges_do_not_delete_held_files() {
+        let (root, state, ws) =
+            ft_workspace("bounded-sync", &[("file.txt", b"three\n")]);
+        std::fs::create_dir_all(format!("{ws}/dir")).unwrap();
+        std::fs::write(format!("{ws}/dir/a.txt"), b"a-one\n").unwrap();
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/file.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                        (3, 3, "edit", b"three\n".to_vec()),
+                    ],
+                ),
+            );
+            st.files.insert(
+                "//depot/dir/a.txt".into(),
+                move_history_record("text", &[(1, 4, "add", b"a-one\n".to_vec())]),
+            );
+            for (number, files) in [
+                (1u32, vec!["//depot/file.txt"]),
+                (2, vec!["//depot/file.txt"]),
+                (3, vec!["//depot/file.txt"]),
+                (4, vec!["//depot/dir/a.txt"]),
+            ] {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + i64::from(number),
+                        description: format!("change {number}"),
+                        files: files.into_iter().map(str::to_string).collect(),
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            for (depot, local, rev) in [
+                ("//depot/file.txt", "file.txt", 3u32),
+                ("//depot/dir/a.txt", "dir/a.txt", 1),
+            ] {
+                let key = have_key("wsa", depot);
+                st.have.insert(key.clone(), format!("{ws}/{local}"));
+                st.have_rev.insert(key.clone(), rev);
+                st.have_time.insert(key, 1_700_000_000);
+            }
+        }
+        let sync = |spec: &str| run(&root, &state, &[p4_args("user-sync", &ws, &[spec])]);
+        let no_step = |frames: &[Message]| {
+            assert!(
+                !frames.iter().any(|frame| matches!(
+                    frame.func(),
+                    Some("client-DeleteFile" | "client-OpenFile")
+                )),
+                "{frames:#?}"
+            );
+        };
+        for spec in [
+            "//depot/file.txt#=head,4",
+            "//depot/file.txt#=have,4",
+            "//depot/dir/a.txt#=have,2",
+        ] {
+            let frames = sync(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("554768772")
+                        && frame.get_str("argc") == Some(spec)
+                }),
+                "{spec}: {frames:#?}"
+            );
+            no_step(&frames);
+        }
+        for (spec, code, fmt) in [
+            (
+                "//depot/file.txt#=head,2",
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+            ),
+            (
+                "//depot/file.txt#=have,2",
+                "554768788",
+                "[%argc% - no|No] revision(s) below that revision.",
+            ),
+            (
+                "//depot/file.txt#=none,2",
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+            ),
+            (
+                "//depot/file.txt#=0,2",
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+            ),
+            (
+                "//depot/file.txt#=2,#=3",
+                "554768782",
+                "[%argc% - no|No] file(s) at that revision.",
+            ),
+        ] {
+            let frames = sync(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some(code)
+                        && frame.get_str("fmt0") == Some(fmt)
+                        && frame.get_str("argc") == Some(spec)
+                }),
+                "{spec}: {frames:#?}"
+            );
+            no_step(&frames);
+        }
+        {
+            let st = state.read_ok();
+            assert_eq!(st.have_rev[&have_key("wsa", "//depot/file.txt")], 3);
+            assert_eq!(st.have_rev[&have_key("wsa", "//depot/dir/a.txt")], 1);
+            assert!(st.opened.is_empty());
+        }
+
+        let undo = |spec: &str| {
+            run(
+                &root,
+                &state,
+                &[p4_args("user-undo", &ws, &["-n", spec])],
+            )
+        };
+        for spec in ["//depot/file.txt#=head,4", "//depot/file.txt#=have,4"] {
+            let frames = undo(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("318773544")
+                        && frame.get_str("depotFile") == Some("//depot/file.txt")
+                        && frame.get_str("workRev") == Some("#3")
+                        && frame.get_str("action") == Some("integrate")
+                }),
+                "{spec}: {frames:#?}"
+            );
+            no_step(&frames);
+        }
+        for spec in ["//depot/file.txt#=head,2", "//depot/file.txt#=have,2"] {
+            let frames = undo(spec);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("code0") == Some("554768788")
+                        && frame.get_str("argc") == Some(spec)
+                }),
+                "{spec}: {frames:#?}"
+            );
+            assert!(!frames.iter().any(|frame| frame.get_str("code0") == Some("318773544")));
+            no_step(&frames);
+        }
+        assert!(state.read_ok().opened.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_head_have_selectors_apply_across_query_commands() {
+        let (root, state, ws) = ft_workspace("bounded-queries", &[("file.txt", b"three\n")]);
+        {
+            let mut st = state.write_ok();
+            st.files.insert(
+                "//depot/file.txt".into(),
+                move_history_record(
+                    "text",
+                    &[
+                        (1, 1, "add", b"one\n".to_vec()),
+                        (2, 2, "edit", b"two\n".to_vec()),
+                        (3, 3, "edit", b"three\n".to_vec()),
+                    ],
+                ),
+            );
+            for number in 1..=3u32 {
+                st.changes.insert(
+                    number,
+                    ChangeRecord {
+                        number,
+                        user: "alice".into(),
+                        client: "wsa".into(),
+                        time: 1_700_000_000 + i64::from(number),
+                        description: format!("change {number}"),
+                        files: vec!["//depot/file.txt".into()],
+                        status: "submitted".into(),
+                        shelved: Vec::new(),
+                        shelf_specs: Vec::new(),
+                        global: false,
+                        unsubmitted: false,
+                    },
+                );
+            }
+            let key = have_key("wsa", "//depot/file.txt");
+            st.have.insert(key.clone(), format!("{ws}/file.txt"));
+            st.have_rev.insert(key.clone(), 3);
+            st.have_time.insert(key, 1_700_000_003);
+        }
+        let go = |func: &str, args: &[&str]| run(&root, &state, &[p4_args(func, &ws, args)]);
+        for spec in ["//depot/file.txt#=head,4", "//depot/file.txt#=have,4"] {
+            let frames = go(
+                "user-fstat",
+                &["-T", "depotFile,headRev,headChange,headAction", spec],
+            );
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.get_str("depotFile") == Some("//depot/file.txt")
+                        && frame.get_str("headRev") == Some("3")
+                        && frame.get_str("headAction") == Some("edit")
+                }),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-sizes", &["-s", spec]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("fileSize") == Some("6")),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-filelog", &[spec]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("depotRev") == Some("#3")),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-annotate", &[spec]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame
+                        .fields
+                        .iter()
+                        .any(|(name, value)| {
+                            !name.starts_with(b"+")
+                                && String::from_utf8_lossy(value).contains("three")
+                        })
+                }),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-grep", &["-e", "three", spec]);
+            assert!(
+                frames.iter().any(|frame| {
+                    frame.fields.iter().any(|(_, value)| {
+                        String::from_utf8_lossy(value).contains("three")
+                    })
+                }),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-changes", &[spec]);
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.get_str("change") == Some("Change 3")),
+                "{spec}: {frames:#?}"
+            );
+            let frames = go("user-verify", &[spec]);
+            assert!(
+                verify_render(&frames)
+                    .iter()
+                    .any(|line| line.starts_with("//depot/file.txt#3 - edit change 3 (text)")),
+                "{spec}: {frames:#?}"
+            );
+        }
+        for (spec, code) in [
+            ("//depot/file.txt#=head,2", "554768788"),
+            ("//depot/file.txt#=have,2", "554768788"),
+            ("//depot/file.txt#=none,2", "554768782"),
+            ("//depot/file.txt#=0,2", "554768782"),
+            ("//depot/file.txt#=2,#=3", "554768782"),
+        ] {
+            for (func, args) in [
+                ("user-fstat", vec![spec]),
+                ("user-sizes", vec![spec]),
+                ("user-filelog", vec![spec]),
+                ("user-annotate", vec![spec]),
+                ("user-grep", vec!["-e", "three", spec]),
+                ("user-changes", vec![spec]),
+                ("user-verify", vec![spec]),
+            ] {
+                let frames = go(func, &args);
+                if func != "user-changes" {
+                    assert!(
+                        frames.iter().any(|frame| frame.get_str("code0") == Some(code)),
+                        "{func} {spec}: {frames:#?}"
+                    );
+                }
+                assert!(
+                    !frames.iter().any(|frame| {
+                        frame.get_str("depotRev") == Some("#3")
+                            || frame.get_str("headRev") == Some("3")
+                            || frame.get_str("change") == Some("Change 3")
+                    }),
+                    "{func} {spec}: {frames:#?}"
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -50834,6 +51169,9 @@ mod stream_creation_tests {
             ("#=have", "554768760", "file(s) not on client."),
             ("#=none,2", "554768782", "no file(s) at that revision."),
             ("#=head,2", "554768788", "no revision(s) below that revision."),
+            ("#=head,4", "554768788", "no revision(s) below that revision."),
+            ("#=have,2", "554768760", "file(s) not on client."),
+            ("#=have,4", "554768760", "file(s) not on client."),
             ("#=0,2", "554768782", "no file(s) at that revision."),
             ("#=2,3", "554768782", "no file(s) at that revision."),
             ("#2,3", "554768777", "no revision(s) above that revision."),

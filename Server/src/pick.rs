@@ -44,8 +44,9 @@ pub(super) struct Pick {
     bounded: bool,
     /// A no-revision answer chosen by a mixed `#` selector.
     empty_warning: Option<(&'static str, &'static str)>,
-    /// `#=head,N` reports below for N below head and exact otherwise.
-    hash_head_upper: Option<u32>,
+    /// Upper bound for `#=head,N` / `#=have,N` (and the bare forms):
+    /// select head/have when N is at least that revision, below otherwise.
+    hash_bound: Option<u32>,
     /// Whether the argument said more than a path.
     pub marked: bool,
     /// Also matches a file of this name in any folder.
@@ -220,7 +221,7 @@ impl Pick {
         let mut filters: Vec<(bool, Mark)> = Vec::new();
         let mut bounded = false;
         let mut empty_warning: Option<(&'static str, &'static str)> = None;
-        let mut hash_head_upper: Option<u32> = None;
+        let mut hash_bound: Option<u32> = None;
         if let Some(kind) = marks.chars().next() {
             let text = &marks[1..];
             let mut changes = None;
@@ -260,6 +261,7 @@ impl Pick {
                 low = Some(Mark::Change(lower));
                 high = Mark::Change(upper.expect("at least one later change part"));
             } else if (kind == '@' || kind == '#') && text.contains(',') {
+                bounded = true;
                 let parts: Vec<&str> = text.split(',').collect();
                 let normalized: Vec<&str> = parts
                     .iter()
@@ -298,14 +300,11 @@ impl Pick {
                                 if bound == exact || bound == "head" || bound == "have" {
                                     high = exact_mark;
                                 } else if bound == "none" || bound == "0" {
-                                    high = Mark::ExactNone;
-                                    empty_warning = Some(below);
+                                    high = exact_mark;
+                                    hash_bound = Some(0);
                                 } else if let Ok(number) = bound.parse::<u32>() {
                                     high = exact_mark;
-                                    filters.push((false, Mark::RevOp(Compare::Eq, number)));
-                                    if exact == "head" {
-                                        hash_head_upper = Some(number);
-                                    }
+                                    hash_bound = Some(number);
                                 } else {
                                     high = exact_mark;
                                 }
@@ -385,13 +384,28 @@ impl Pick {
                         high = mark(st, client, '#', normalized[exact_index])?;
                     }
                 } else if parts.len() == 2 && !has_comparison(&parts) {
-                    low = Some(mark(st, client, kind, parts[0])?);
                     let to = parts[1];
                     let (to_kind, to) = match to.strip_prefix(['#', '@']) {
                         Some(rest) => (to.chars().next().unwrap_or(kind), rest),
                         None => (kind, to),
                     };
-                    high = mark(st, client, to_kind, to)?;
+                    let first = parts[0].strip_prefix(['#', '@']).unwrap_or(parts[0]);
+                    let bound = if to == "none" || to == "0" {
+                        Some(0)
+                    } else {
+                        to.parse::<u32>().ok()
+                    };
+                    if kind == '#' && (first == "head" || first == "have") && bound.is_some() {
+                        high = if first == "head" {
+                            Mark::ExactHead
+                        } else {
+                            Mark::ExactHeld(held_rows(st, client))
+                        };
+                        hash_bound = bound;
+                    } else {
+                        low = Some(mark(st, client, kind, parts[0])?);
+                        high = mark(st, client, to_kind, to)?;
+                    }
                 } else {
                     for (index, raw) in parts.iter().enumerate() {
                         if raw.is_empty() {
@@ -473,7 +487,7 @@ impl Pick {
             filters,
             bounded,
             empty_warning,
-            hash_head_upper,
+            hash_bound,
             marked: !marks.is_empty(),
             anywhere: false,
         })
@@ -496,7 +510,11 @@ impl Pick {
     }
 
     pub fn ranged(&self) -> bool {
-        self.low.is_some() || self.bounded
+        self.low.is_some()
+            || self.bounded
+            || !self.filters.is_empty()
+            || self.empty_warning.is_some()
+            || self.hash_bound.is_some()
     }
 
     /// Whether no revision at all is asked for.
@@ -684,8 +702,13 @@ impl Pick {
         let below = |rev: &(u32, &str, u32)| match &self.high {
             Mark::Head => true,
             Mark::None | Mark::ExactNone => false,
-            Mark::ExactHead => rev.0 == file.head_rev,
-            Mark::ExactHeld(rows) => rows.get(depot).is_some_and(|bound| rev.0 == *bound),
+            Mark::ExactHead => {
+                rev.0 == file.head_rev
+                    && self.hash_bound.is_none_or(|upper| file.head_rev <= upper)
+            }
+            Mark::ExactHeld(rows) => rows.get(depot).is_some_and(|bound| {
+                rev.0 == *bound && self.hash_bound.is_none_or(|upper| *bound <= upper)
+            }),
             Mark::Rev(max) => rev.0 <= *max && (!exact || rev.0 == *max),
             Mark::RevOp(op, bound) => op.matches(i64::from(rev.0), i64::from(*bound)),
             Mark::Change(max) => rev.2 <= *max,
@@ -739,24 +762,50 @@ impl Pick {
             return ("838998116", words, vec![("path", path.to_string()), ("client", client.to_string())]);
         }
         if known {
-            if let Some(upper) = self.hash_head_upper {
-                let head = stored_key(&st.files, &self.pattern)
-                    .and_then(|key| st.files.get(&key))
-                    .map(|file| file.head_rev);
-                let code = match head {
-                    Some(head) if upper < head => "554768788",
-                    _ => "554768782",
-                };
-                let text = if code == "554768788" {
-                    "[%argc% - no|No] revision(s) below that revision."
-                } else {
-                    "[%argc% - no|No] file(s) at that revision."
-                };
-                return (
-                    nothing_code(code),
-                    text,
-                    vec![("argc", self.typed.clone())],
-                );
+            let below_text = "[%argc% - no|No] revision(s) below that revision.";
+            if let Some(upper) = self.hash_bound {
+                match &self.high {
+                    Mark::ExactHead => {
+                        let head = stored_key(&st.files, &self.pattern)
+                            .and_then(|key| st.files.get(&key))
+                            .map(|file| file.head_rev);
+                        if head.is_some_and(|head| upper < head) {
+                            return (
+                                nothing_code("554768788"),
+                                below_text,
+                                vec![("argc", self.typed.clone())],
+                            );
+                        }
+                    }
+                    Mark::ExactHeld(rows) => {
+                        let key = have_key(client, &self.pattern);
+                        let Some(stored_have) = stored_key(&st.have, &key) else {
+                            return (
+                                nothing_code("554768760"),
+                                "[%argc% - file(s)|File(s)] not on client.",
+                                vec![("argc", self.typed.clone())],
+                            );
+                        };
+                        let have_rev = st
+                            .have_rev
+                            .get(&stored_have)
+                            .copied()
+                            .or_else(|| rows.get(&self.pattern).copied())
+                            .or_else(|| {
+                                rows.iter()
+                                    .find(|(depot, _)| depot.eq_ignore_ascii_case(&self.pattern))
+                                    .map(|(_, rev)| *rev)
+                            });
+                        if have_rev.is_some_and(|have| upper < have) {
+                            return (
+                                nothing_code("554768788"),
+                                below_text,
+                                vec![("argc", self.typed.clone())],
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
             if let Some((code, text)) = self.empty_warning {
                 return (

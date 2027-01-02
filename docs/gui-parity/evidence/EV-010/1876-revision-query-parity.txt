@@ -62,3 +62,20 @@ Additional differential probes (not part of the parity matrix):
   as original clean-room wording; ./scripts/check-original-prose.sh and
   manual token checks pass.  Full server suite after follow-up 2: 1073
   passed, 0 failed, 1 ignored; parity rerun below remains 355/0/0.
+- Third review follow-up reference probes (bounded head/have): files
+  #=head,4 and #=have,4 select head/have #3; //depot/dir/a.txt#=have,2 selects
+  #1 when have is #1; #=head,2/#=have,2 and #=head,0/#=head,none report
+  554768788 below; no-have #=have,4 reports 554768760 not on client; -a
+  gives the same single exact selection.  sync -n #=head,4/#=have,4 and
+  dir/a #=have,2 report file(s) up-to-date; sync -n #=head,2/#=have,2 below;
+  #=none,2/#=0,2/#=2,#=3 no file(s) at that revision; all leave have state
+  unchanged (no DeleteFile/OpenFile step).  undo -n #=head,4/#=have,4
+  preview opened for integrate #3; #=head,2/#=have,2 below warning and no
+  opening.  fstat/sizes/filelog/annotate/grep/changes/verify selected #3
+  for bounded head/have and excluded it for unmatched bounded/comma forms
+  (changes silent for misses).  Corrected the prior #=head,4 probe note:
+  it selects head #3, not 554768782.  Bounded forms now compare N with each
+  file's actual head/have revision and every comma/#= form is ranged so
+  sync/undo cannot convert no matching revision into deletion.  Full server
+  suite after this follow-up: 1075 passed, 0 failed, 1 ignored; parity rerun
+  remains 355/0/0.

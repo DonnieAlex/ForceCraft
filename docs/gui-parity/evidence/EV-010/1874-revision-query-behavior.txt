@@ -325,11 +325,25 @@ Review follow-up 2: clean-room usage, hash selectors, tagged diff2, scans
 - Hash exact/mixed selectors: #=none is an exact miss (files and files -a
   report 554768782 "no file(s) at that revision.").  #=head selects only the
   head revision even with -a; #=have selects only the workspace revision even
-  with -a.  Mixed probes: #=none,2 / #=0,2 / #=2,#=3 report 554768782;
-  #=head,2 and #head,2 report 554768788 below; #=head,3 selects #3;
-  #=2,3 / #=1,2 select the exact first revision; #=2,1 reports below;
-  #2,1 and #2,#none report below; #0,2 / #none,2 select #2 (and #2,#1 with
-  -a); #<1,2 reports below; #<=1,2 selects #1; #2,#=head selects #3.
+  with -a.  Bounded head/have: #=head,N and #=have,N compare N with each
+  file's actual head/have revision (not exact equality): #=head,4 selects
+  head #3, #=have,4 selects have #3, //depot/dir/a.txt#=have,2 selects #1
+  when have is #1, and N below the actual revision (#=head,2/#=have,2 with
+  head/have #3, including 0/none bounds) reports 554768788 below.  No have
+  entry reports 554768760 "file(s) not on client."  Mixed probes: #=none,2 /
+  #=0,2 / #=2,#=3 report 554768782; #head,2 reports below; #=head,3/4 and
+  #head,4 select #3; #=2,3 / #=1,2 select the exact first revision; #=2,1
+  reports below; #2,1 and #2,#none report below; #0,2 / #none,2 select #2
+  (and #2,#1 with -a); #<1,2 reports below; #<=1,2 selects #1; #2,#=head
+  selects #3.
+- Sync/undo safety: every comma hash form sets the request as ranged (and
+  filters/empty/bound metadata also count as ranged), so an unmatched
+  revision never becomes a delete step.  Probes: sync -n #=head,4,
+  #=have,4 and //depot/dir/a.txt#=have,2 report file(s) up-to-date;
+  #=head,2/#=have,2 report 554768788 below; #=none,2/#=0,2/#=2,#=3 report
+  554768782 file(s) at that revision; no DeleteFile/OpenFile step and have
+  state unchanged.  undo -n #=head,4/#=have,4 preview opened for integrate
+  #3, while #=head,2/#=have,2 report 554768788 and open nothing.
 - verify -q -A hash warnings reorder Lt/Le before range and handle head/have:
   #<1,2, #<=1,2, #<N, #<=N, plain #N/#none/#0 report 554768788 below;
   #>N/#>=N and mixed numeric ranges report 554768777 above; #=N/#=0/#=none
@@ -337,7 +351,8 @@ Review follow-up 2: clean-room usage, hash selectors, tagged diff2, scans
   reports below for a numeric upper bound; #=head/#head report 554768758
   "file(s) already have digests." (argv-style argc); single #=have/#have
   report 554768760 "file(s) not on client."; #=head,#=have reports not on
-  client; #=head,=N reports 554768782.
+  client; #=head,=N reports 554768782; #=have,2/#=have,4 report not on client
+  for -A verification.
 - Tagged diff2 one-sided <none> records: 301996253 (left missing) becomes
   client-FstatInfo fields status="right only", depotFile2=right path,
   rev2=number without #, type2=right type; 301996252 (right missing) becomes
